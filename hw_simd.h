@@ -37,8 +37,20 @@ CONFIGURATION
     HWSIMD_FABSF          - override fabsf, required when setting HWSIMD_NO_CRT
 */
 
+#ifndef HSWIMD_NO_CRT
+#   include <assert.h>
+#   include <math.h>
+#   include <string.h>
+#endif
+
 #ifndef hwsimd_u16
 #   define hwsimd_u16 unsigned short
+#endif
+#ifndef hwsimd_u32
+#   define hwsimd_u32 unsigned int
+#endif
+#ifndef hwsimd_i32
+#   define hwsimd_i32 int
 #endif
 
 #ifndef HWSIMD_EXPORT
@@ -81,6 +93,9 @@ CONFIGURATION
 #       else
 #           define HWSIMD_ASSERT(condition) ((void)condition)
 #       endif
+#   endif
+#   ifndef HWSIMD_MEMCPY
+#       define HSWIMD_MEMCPY(dst, src, size) memcpy(dst, src, size)
 #   endif
 #else
 #   ifndef HWSIMD_ASSERT
@@ -134,6 +149,39 @@ extern "C" {
         hwsimd_u16 v[4];
     } hwsimd_f16x4;
 #endif
+
+HWSIMD_INLINE hwsimd_u16 hwsimd_float_to_half(float value)
+{
+    hwsimd_u32 x;
+    HSWIMD_MEMCPY(&x, &value, 4);
+    hwsimd_u16 sign = (x >> 16) & 0x8000;
+    hwsimd_i32 exp = ((x >> 23) & 0xFF) - 127 + 15;
+    hwsimd_u32 mant = x & 0x7FFFFF;
+    if (exp <= 0) return sign; // underflow -> zero
+    if (exp >= 31) return sign | 0x7C00; // overflow -> inf
+    return sign | (exp << 10) | (mant >> 13);
+}
+
+HWSIMD_INLINE float hwsimd_half_to_float(hwsimd_u16 value)
+{
+    hwsimd_u32 sign = (hwsimd_u32)(value & 0x8000) << 16;
+    hwsimd_i32 exp = (value >> 10) & 0x1F;
+    hwsimd_u32 mant = value & 0x03FF;
+
+    hwsimd_u32 x;
+    if (exp == 0) {
+        x = sign;
+    } else if (exp == 31) {
+        x = sign | 0x7F800000 | (mant << 13);
+    } else {
+        exp = exp - 15 + 127;
+        x = sign | (exp << 23) | (mant << 13);
+    }
+
+    float result;
+    HSWIMD_MEMCPY(&result, &x, 4);
+    return result;
+}
 
 #if defined(HWSIMD_NEON)
 
@@ -226,10 +274,6 @@ HWSIMD_INLINE hwsimd_f16x4 hwsimd_f16x4_load(const hwsimd_u16 p[4]) { return _mm
 HWSIMD_INLINE void hwsimd_f16x4_store(hwsimd_u16 p[4], const hwsimd_f16x4 v) { _mm_storel_epi64((__m128 *)p, v); }
 
 #else
-
-#ifndef HWSIMD_NO_CRT
-#   include <math.h>
-#endif
 
 #ifndef HWSIMD_NO_CRT
 #   ifndef HWSIMD_FMAF
@@ -398,48 +442,15 @@ HWSIMD_INLINE hwsimd_f32x4 hwsimd_f16x4_to_f32x4(hwsimd_f16x4 src) { return _mm_
 
 #else
 
-HWSIMD_INLINE uint16_t hwsimd__float_to_half(float value)
-{
-    uint32_t x;
-    memcpy(&x, &value, 4);
-    uint16_t sign = (x >> 16) & 0x8000;
-    int32_t exp = ((x >> 23) & 0xFF) - 127 + 15;
-    uint32_t mant = x & 0x7FFFFF;
-    if (exp <= 0) return sign; // underflow -> zero
-    if (exp >= 31) return sign | 0x7C00; // overflow -> inf
-    return sign | (exp << 10) | (mant >> 13);
-}
-
-HWSIMD_INLINE float hwsimd__half_to_float(uint16_t value)
-{
-    uint32_t sign = (uint32_t)(value & 0x8000) << 16;
-    int32_t exp = (value >> 10) & 0x1F;
-    uint32_t mant = value & 0x03FF;
-
-    uint32_t x;
-    if (exp == 0) {
-        x = sign;
-    } else if (exp == 31) {
-        x = sign | 0x7F800000 | (mant << 13);
-    } else {
-        exp = exp - 15 + 127;
-        x = sign | (exp << 23) | (mant << 13);
-    }
-
-    float result;
-    memcpy(&result, &x, 4);
-    return result;
-}
-
 HWSIMD_INLINE hwsimd_f16x4 hwsimd_f32x4_to_f16x4(hwsimd_f32x4 src) {
     hwsimd_f16x4 dst;
-    for (int i = 0; i < 4; i++) dst.v[i] = hwsimd__float_to_half(src.v[i]);
+    for (int i = 0; i < 4; i++) dst.v[i] = hwsimd_float_to_half(src.v[i]);
     return dst;
 }
 
 HWSIMD_INLINE hwsimd_f32x4 hwsimd_f16x4_to_f32x4(hwsimd_f16x4 src) {
     hwsimd_f32x4 dst;
-    for (int i = 0; i < 4; i++) dst.v[i] = hwsimd__half_to_float(src.v[i]);
+    for (int i = 0; i < 4; i++) dst.v[i] = hwsimd_half_to_float(src.v[i]);
     return dst;
 }
 
