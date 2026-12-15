@@ -1640,14 +1640,19 @@ HWDS_EXPORT HWDS_ITEM * HWDS_NAME_(get)(const HWDS_NAME * const list, const hwds
 
 HWDS_EXPORT HWDS_ITEM * HWDS_NAME_(get_last)(const HWDS_NAME * const list)
 {
-    return HWDS_NAME_(get)(list, list->len);
+    if (list->len == 0) return HWDS_NULL;
+
+    return HWDS_NAME_(get)(list, list->len - 1);
 }
 
 HWDS_EXPORT HWDS_ITEM * HWDS_NAME_(pop)(HWDS_NAME * const list)
 {
     if (list->len == 0) return HWDS_NULL;
 
-    return HWDS_NAME_(get)(list, --list->len);
+    HWDS_ITEM * const item = HWDS_NAME_(get)(list, list->len - 1);
+    list->len--;
+
+    return item;
 }
 
 HWDS_EXPORT void HWDS_NAME_(iter_init)(HWDS_NAME_(iter) * const iter, const HWDS_NAME * const list)
