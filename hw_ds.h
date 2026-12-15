@@ -1431,7 +1431,9 @@ HWDS_EXPORT hwds_u8 HWDS_NAME_(add_buffer_align)(
 
 HWDS_EXPORT HWDS_ITEM * HWDS_NAME_(append)(HWDS_NAME * list);
 HWDS_EXPORT hwds_bool HWDS_NAME_(append_many)(HWDS_NAME * list, hwds_size n, HWDS_NAME_(iter) * iter);
+HWDS_EXPORT hwds_bool HWDS_NAME_(append_list)(HWDS_NAME * list, const HWDS_NAME * other);
 HWDS_EXPORT HWDS_ITEM * HWDS_NAME_(get)(const HWDS_NAME * list, hwds_size index);
+HWDS_EXPORT HWDS_ITEM * HWDS_NAME_(get_last)(const HWDS_NAME * list);
 HWDS_EXPORT HWDS_ITEM * HWDS_NAME_(pop)(HWDS_NAME * list);
 
 HWDS_EXPORT void HWDS_NAME_(iter_init)(HWDS_NAME_(iter) * iter, const HWDS_NAME * list);
@@ -1458,6 +1460,8 @@ HWDS_EXPORT HWDS_ITEM * HWDS_NAME_(append_align_alloc)(HWDS_NAME * list, const m
 HWDS_EXPORT HWDS_ITEM * HWDS_NAME_(append_alloc)(HWDS_NAME * list, const mems_allocator * allocator);
 HWDS_EXPORT hwds_bool HWDS_NAME_(append_many_align_alloc)(HWDS_NAME * list, const mems_allocator * allocator, hwds_size alignment, hwds_size n, HWDS_NAME_(iter) * iter);
 HWDS_EXPORT hwds_bool HWDS_NAME_(append_many_alloc)(HWDS_NAME * list, const mems_allocator * allocator, hwds_size n, HWDS_NAME_(iter) * iter);
+HWDS_EXPORT hwds_bool HWDS_NAME_(append_list_align_alloc)(HWDS_NAME * list, const mems_allocator * allocator, hwds_size alignment, const HWDS_NAME * other);
+HWDS_EXPORT hwds_bool HWDS_NAME_(append_list_alloc)(HWDS_NAME * list, const mems_allocator * allocator, const HWDS_NAME * other);
 
 #endif // HWDS_MEMS_ENABLED
 
@@ -1601,6 +1605,29 @@ HWDS_EXPORT hwds_bool HWDS_NAME_(append_many)(
     return hwds_true;
 }
 
+HWDS_EXPORT hwds_bool HWDS_NAME_(append_list)(
+    HWDS_NAME * const list,
+    const HWDS_NAME * const other
+)
+{
+    HWDS_NAME_(iter) iter, other_iter;
+    if (!HWDS_NAME_(append_many)(list, other->len, &iter)) return hwds_false;
+    HWDS_NAME_(iter_init)(&other_iter, other);
+
+    HWDS_ITEM * el;
+    HWDS_ITEM * other_el;
+
+    for (hwds_size i = 0; i < other->len; i++)
+    {
+        HWDS_ASSERT(HWDS_NAME_(iter_next)(&iter, &el));
+        HWDS_ASSERT(HWDS_NAME_(iter_next)(&other_iter, &other_el));
+
+        *el = *other_el;
+    }
+
+    return hwds_true;
+}
+
 HWDS_EXPORT HWDS_ITEM * HWDS_NAME_(get)(const HWDS_NAME * const list, const hwds_size index)
 {
     if (index >= list->len) return HWDS_NULL;
@@ -1609,6 +1636,11 @@ HWDS_EXPORT HWDS_ITEM * HWDS_NAME_(get)(const HWDS_NAME * const list, const hwds
     const hwds_size slot = index - HWDS_NAME_(capacity_for_segments)(segment);
 
     return &(list->segments[segment][slot]);
+}
+
+HWDS_EXPORT HWDS_ITEM * HWDS_NAME_(get_last)(const HWDS_NAME * const list)
+{
+    return HWDS_NAME_(get)(list, list->len);
 }
 
 HWDS_EXPORT HWDS_ITEM * HWDS_NAME_(pop)(HWDS_NAME * const list)
@@ -1789,6 +1821,40 @@ HWDS_EXPORT hwds_bool HWDS_NAME_(append_many_alloc)(
         HWDS_ALIGNOF(HWDS_ITEM),
         n,
         iter
+    );
+}
+
+HWDS_EXPORT hwds_bool HWDS_NAME_(append_list_align_alloc)(
+    HWDS_NAME * list,
+    const mems_allocator * const allocator,
+    const hwds_size alignment,
+    const HWDS_NAME * const other
+)
+{
+    if (!HWDS_NAME_(ensure_capacity_align_alloc)(
+        list,
+        allocator,
+        alignment,
+        list->len + other->len
+    ))
+    {
+        return hwds_false;
+    }
+
+    return HWDS_NAME_(append_list)(list, other);
+}
+
+HWDS_EXPORT hwds_bool HWDS_NAME_(append_list_alloc)(
+    HWDS_NAME * const list,
+    const mems_allocator * const allocator,
+    const HWDS_NAME * const other
+)
+{
+    return HWDS_NAME_(append_list_align_alloc)(
+        list,
+        allocator,
+        HWDS_ALIGNOF(HWDS_ITEM),
+        other
     );
 }
 
