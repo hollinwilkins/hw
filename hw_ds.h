@@ -1387,6 +1387,13 @@ typedef struct HWDS_NAME_(iter)
     hwds_size slot;
 } HWDS_NAME_(iter);
 
+typedef struct HWDS_NAME_(segment_iter)
+{
+    const HWDS_NAME * list;
+    hwds_size segment_capacity;
+    hwds_size segment;
+} HWDS_NAME_(segment_iter);
+
 HWDS_INLINE hwds_u8 HWDS_NAME_(segment_for_slot)(const hwds_size slot)
 {
     return (hwds_u8)HWDS_LOG2F((float)((slot >> HWDS_SKIP_SEGMENTS) + 1));
@@ -1440,6 +1447,10 @@ HWDS_EXPORT void HWDS_NAME_(iter_init)(HWDS_NAME_(iter) * iter, const HWDS_NAME 
 HWDS_EXPORT void HWDS_NAME_(iter_init_end)(HWDS_NAME_(iter) * iter, const HWDS_NAME * list);
 HWDS_EXPORT void HWDS_NAME_(iter_init_at)(HWDS_NAME_(iter) * iter, const HWDS_NAME * list, hwds_size index);
 HWDS_EXPORT hwds_bool HWDS_NAME_(iter_next)(HWDS_NAME_(iter) * iter, HWDS_ITEM ** item);
+
+HWDS_EXPORT void HWDS_NAME_(segment_iter_init)(HWDS_NAME_(segment_iter) * iter, const HWDS_NAME * list);
+HWDS_EXPORT hwds_bool HWDS_NAME_(segment_iter_next)(HWDS_NAME_(segment_iter) * iter, hwds_size * len, HWDS_ITEM ** items);
+
 
 #ifdef HWDS_MEMS_ENABLED
 
@@ -1696,6 +1707,33 @@ HWDS_EXPORT hwds_bool HWDS_NAME_(iter_next)(HWDS_NAME_(iter) * const iter, HWDS_
         iter->slot = 0;
         iter->segment++;
         iter->segment_capacity = HWDS_NAME_(capacity_for_segment)(iter->segment);
+    }
+
+    return hwds_false;
+}
+
+HWDS_EXPORT void HWDS_NAME_(segment_iter_init)(HWDS_NAME_(segment_iter) * const iter, const HWDS_NAME * const list)
+{
+    *iter = (HWDS_NAME_(segment_iter)){
+        .list = list,
+        .segment_capacity = HWDS_NAME_(capacity_for_segments)(1),
+        .segment = 0,
+    };
+}
+
+HWDS_EXPORT hwds_bool HWDS_NAME_(segment_iter_next)(HWDS_NAME_(segment_iter) * const iter, hwds_size * const len, HWDS_ITEM ** const items)
+{
+    while (iter->segment < iter->list->used_segments)
+    {
+        const hwds_size start = HWDS_NAME_(capacity_for_segments)(iter->segment);
+        if (start >= iter->list->len) break;
+
+        *len = HWDS_MIN(iter->segment_capacity, iter->list->len - start);
+        *items = iter->list->segments[iter->segment];
+
+        iter->segment++;
+        iter->segment_capacity = HWDS_NAME_(capacity_for_segment)(iter->segment);
+        return hwds_true;
     }
 
     return hwds_false;
