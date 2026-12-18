@@ -1603,6 +1603,12 @@ HWDS_EXPORT hwds_bool HWDS_NAME_(append_many)(
     HWDS_NAME_(iter) * const iter
 )
 {
+    if (n == 0)
+    {
+        HWDS_NAME_(iter_init_at)(iter, list, list->len);
+        return hwds_true;
+    }
+
     const hwds_u8 end_segment = HWDS_NAME_(segment_for_slot)(list->len + n - 1);
 
     if (list->used_segments <= end_segment)

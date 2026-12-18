@@ -154,28 +154,64 @@ HWSIMD_INLINE hwsimd_u16 hwsimd_float_to_half(float value)
 {
     hwsimd_u32 x;
     HSWIMD_MEMCPY(&x, &value, 4);
-    hwsimd_u16 sign = (x >> 16) & 0x8000;
-    hwsimd_i32 exp = ((x >> 23) & 0xFF) - 127 + 15;
-    hwsimd_u32 mant = x & 0x7FFFFF;
-    if (exp <= 0) return sign; // underflow -> zero
-    if (exp >= 31) return sign | 0x7C00; // overflow -> inf
-    return sign | (exp << 10) | (mant >> 13);
+    const hwsimd_u32 sign = (x >> 16) & 0x8000u;
+    const hwsimd_u32 abs = x & 0x7FFFFFFFu;
+
+    if (abs >= 0x7F800000u)
+    {
+        if (abs == 0x7F800000u) return (hwsimd_u16)(sign | 0x7C00u);
+        return (hwsimd_u16)(sign | 0x7E00u | ((abs >> 13) & 0x03FFu));
+    }
+
+    if (abs >= 0x477FF000u) return (hwsimd_u16)(sign | 0x7C00u);
+
+    if (abs >= 0x38800000u)
+    {
+        const hwsimd_u32 rounded = abs + 0x0FFFu + ((abs >> 13) & 1u);
+        return (hwsimd_u16)(sign | ((rounded - 0x38000000u) >> 13));
+    }
+
+    if (abs <= 0x33000000u) return (hwsimd_u16)sign;
+
+    const hwsimd_u32 exponent = abs >> 23;
+    const hwsimd_u32 mant = (abs & 0x007FFFFFu) | 0x00800000u;
+    const hwsimd_u32 shift = 126u - exponent; // 14..24
+    hwsimd_u32 half = mant >> shift;
+    const hwsimd_u32 rest = mant & ((1u << shift) - 1u);
+    const hwsimd_u32 halfway = 1u << (shift - 1u);
+    if (rest > halfway || (rest == halfway && (half & 1u))) half++;
+
+    return (hwsimd_u16)(sign | half);
 }
 
 HWSIMD_INLINE float hwsimd_half_to_float(hwsimd_u16 value)
 {
-    hwsimd_u32 sign = (hwsimd_u32)(value & 0x8000) << 16;
-    hwsimd_i32 exp = (value >> 10) & 0x1F;
-    hwsimd_u32 mant = value & 0x03FF;
+    const hwsimd_u32 sign = (hwsimd_u32)(value & 0x8000u) << 16;
+    hwsimd_u32 exponent = (value >> 10) & 0x1Fu;
+    hwsimd_u32 mant = value & 0x03FFu;
 
     hwsimd_u32 x;
-    if (exp == 0) {
+    if (exponent == 0x1Fu)
+    {
+        x = mant == 0 ? sign | 0x7F800000u : sign | 0x7FC00000u | (mant << 13);
+    }
+    else if (exponent != 0)
+    {
+        x = sign | ((exponent + 127u - 15u) << 23) | (mant << 13);
+    }
+    else if (mant == 0)
+    {
         x = sign;
-    } else if (exp == 31) {
-        x = sign | 0x7F800000 | (mant << 13);
-    } else {
-        exp = exp - 15 + 127;
-        x = sign | (exp << 23) | (mant << 13);
+    }
+    else
+    {
+        exponent = 127u - 14u;
+        while ((mant & 0x0400u) == 0)
+        {
+            mant <<= 1;
+            exponent--;
+        }
+        x = sign | (exponent << 23) | ((mant & 0x03FFu) << 13);
     }
 
     float result;
@@ -442,16 +478,22 @@ HWSIMD_INLINE hwsimd_f32x4 hwsimd_f16x4_to_f32x4(hwsimd_f16x4 src) { return _mm_
 
 #else
 
+// scalar fallback, also used by WASM SIMD and SSE without F16C, so it goes
+// through load/store instead of touching the vector types directly
 HWSIMD_INLINE hwsimd_f16x4 hwsimd_f32x4_to_f16x4(hwsimd_f32x4 src) {
-    hwsimd_f16x4 dst;
-    for (int i = 0; i < 4; i++) dst.v[i] = hwsimd_float_to_half(src.v[i]);
-    return dst;
+    float f[4];
+    hwsimd_u16 h[4];
+    hwsimd_f32x4_store(f, src);
+    for (int i = 0; i < 4; i++) h[i] = hwsimd_float_to_half(f[i]);
+    return hwsimd_f16x4_load(h);
 }
 
 HWSIMD_INLINE hwsimd_f32x4 hwsimd_f16x4_to_f32x4(hwsimd_f16x4 src) {
-    hwsimd_f32x4 dst;
-    for (int i = 0; i < 4; i++) dst.v[i] = hwsimd_half_to_float(src.v[i]);
-    return dst;
+    float f[4];
+    hwsimd_u16 h[4];
+    hwsimd_f16x4_store(h, src);
+    for (int i = 0; i < 4; i++) f[i] = hwsimd_half_to_float(h[i]);
+    return hwsimd_f32x4_load(f);
 }
 
 #endif
