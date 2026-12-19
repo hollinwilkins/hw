@@ -14,4 +14,5 @@ size. Some libraries have optional integration with [hw_mems.h](./hw_mems.h) and
 - [hw_maxrect.h](./hw_maxrect.h) - [Maxrect](https://eatplayhate.me/2013/09/17/adventures-in-engine-construction-rectangle-packing/) packing algorithm and multi atlas
 - [hw_mems.h](./hw_mems.h) - bump allocator, system allocator, and abstract allocator types
 - [hw_simd.h](./hw_simd.h) - abstraction over SSE, NEON, WASM SIMD, and fallback to scalar math operations
+- [slugz.h](./slugz.h) - CPU side of [Slug](https://sluglibrary.com/) (Eric Lengyel): packs quadratic curves and bands for GPU rendering
 - [hw_strbuf.h](./hw_strbuf.h) - basic string buffer
