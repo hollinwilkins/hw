@@ -460,6 +460,14 @@ static hwds_size hwds__hm_get_required_size(
     const hwds_size value_size
 );
 
+static hwds_size hwds__round_pow2(hwds_size a) {
+    if (a <= 1) return 1;
+    a--;
+    a |= a >> 1; a |= a >> 2; a |= a >> 4;
+    a |= a >> 8; a |= a >> 16; a |= a >> 32;
+    return a + 1;
+}
+
 typedef enum hwds__hm_slot_state_enum
 {
     hwds__hm_slot_state_empty = 0x00000000,
@@ -643,14 +651,6 @@ static HWDS_KEY * HWDS_NAME_(get_keys)(const HWDS_NAME * const hm)
 static HWDS_VALUE * HWDS_NAME_(get_values)(const HWDS_NAME * const hm)
 {
     return (HWDS_VALUE *)((hwds_u8 *)hm->buffer + hwds__hm_get_values_offset(hm->capacity, HWDS_ALIGNOF(HWDS_KEY), sizeof(HWDS_KEY), HWDS_ALIGNOF(HWDS_VALUE)));
-}
-
-static hwds_size hwds__round_pow2(hwds_size a) {
-    if (a <= 1) return 1;
-    a--;
-    a |= a >> 1; a |= a >> 2; a |= a >> 4;
-    a |= a >> 8; a |= a >> 16; a |= a >> 32;
-    return a + 1;
 }
 
 HWDS_EXPORT hwds_result HWDS_NAME_(init)(
