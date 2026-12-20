@@ -238,7 +238,6 @@ EXAMPLES
 #   include <stdint.h>
 #   include <stdbool.h>
 #   include <string.h>
-#   include <math.h>
 #   include <assert.h>
 #endif
 
@@ -364,9 +363,6 @@ EXAMPLES
 #   ifndef HWDS_MEMSET
 #       define HWDS_MEMSET(ptr, value, size) memset(ptr, value, size)
 #   endif
-#   ifndef HWDS_LOG2F
-#       define HWDS_LOG2F(v) log2f(v)
-#   endif
 #   ifndef HWDS_ASSERT
 #       if defined(HWDS_NO_ASSERT) || defined(NDEBUG)
 #           define HWDS_ASSERT(condition) ((void)(condition))
@@ -459,6 +455,25 @@ static hwds_size hwds__hm_get_required_size(
     const hwds_size value_alignment,
     const hwds_size value_size
 );
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#   include <intrin.h>
+#endif
+
+static hwds_u8 hwds__top_bit(const unsigned long long n) {
+#if defined(__GNUC__) || defined(__clang__)
+    return (hwds_u8)(63 - __builtin_clzll(n));
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+    unsigned long i;
+    _BitScanReverse64(&i, n);
+    return (hwds_u8)i;
+#else
+    hwds_u8 b = 0;
+    unsigned long long v = n;
+    while (v >>= 1) b++;
+    return b;
+#endif
+}
 
 static hwds_size hwds__round_pow2(hwds_size a) {
     if (a <= 1) return 1;
@@ -1396,7 +1411,7 @@ typedef struct HWDS_NAME_(segment_iter)
 
 HWDS_INLINE hwds_u8 HWDS_NAME_(segment_for_slot)(const hwds_size slot)
 {
-    return (hwds_u8)HWDS_LOG2F((float)((slot >> HWDS_SKIP_SEGMENTS) + 1));
+    return hwds__top_bit((unsigned long long)(slot >> HWDS_SKIP_SEGMENTS) + 1u);
 }
 
 HWDS_INLINE hwds_size HWDS_NAME_(capacity_for_segments)(const hwds_size segments)
