@@ -73,6 +73,11 @@ PREFIX SUM
             other arguments are in: WebGPU forbids binding a dispatch's
             indirect buffer to it); reduced holds
             NAME_prefix_groups_n(capacity) monoids.
+        koi_result NAME_prefix_sum_indirect_dispatched(inputs, reduced,
+                                monoids, capacity, count, dispatch)
+            the same, its dispatch already written on the device by a
+            kernel before it (NAME_prefix_write_dispatch(n, dispatch, at),
+            n the count it sets, at most capacity): one launch fewer.
         KOI_ALGO_MONOID NAME_prefix_sum_sequential(inputs, monoids, n)
             the same exclusive scan as a host loop over host memory; returns
             the total. monoids may be NULL to only compute the total.
@@ -239,6 +244,15 @@ KOI_ALGO_EXPORT koi_result KOI_ALGO_NAME_(prefix_sum)(
 );
 
 KOI_ALGO_EXPORT koi_result KOI_ALGO_NAME_(prefix_sum_indirect)(
+    koi_dptr(KOI_ALGO_INPUT) inputs,
+    koi_dptr(KOI_ALGO_MONOID) reduced,
+    koi_dptr(KOI_ALGO_MONOID) monoids,
+    unsigned capacity,
+    koi_dptr(unsigned) count,
+    koi_dptr(koi_dispatch_indirect_args) dispatch
+);
+
+KOI_ALGO_EXPORT koi_result KOI_ALGO_NAME_(prefix_sum_indirect_dispatched)(
     koi_dptr(KOI_ALGO_INPUT) inputs,
     koi_dptr(KOI_ALGO_MONOID) reduced,
     koi_dptr(KOI_ALGO_MONOID) monoids,
@@ -496,9 +510,26 @@ __device__ static unsigned KOI_ALGO_NAME_(prefix_count)(const unsigned * const c
     return n < capacity ? n : capacity;
 }
 
-// dispatch[0]: the three-launch scan's workgroups (none when it's one
-// launch); dispatch[1]: its scan_reduced's one; dispatch[2]: the one-launch
-// scan's one
+// The indirect scan's three dispatches for n inputs (already at most its
+// capacity), from dispatch[at]: the three-launch scan's workgroups (none when
+// it's one launch); its scan_reduced's one; the one-launch scan's one. A
+// kernel that sets the count can write them itself, for
+// NAME_prefix_sum_indirect_dispatched.
+__device__ static void KOI_ALGO_NAME_(prefix_write_dispatch)(const unsigned n, unsigned * const dispatch, const unsigned at)
+{
+    const unsigned groups = koi_algo_groups_for(n, KOI_ALGO_WORKGROUP_SIZE);
+    const unsigned single = groups <= KOI_ALGO_SCAN_SINGLE_GROUPS ? 1u : 0u;
+    dispatch[at] = single != 0u ? 0u : groups;
+    dispatch[at + 1u] = 1u;
+    dispatch[at + 2u] = 1u;
+    dispatch[at + 3u] = 1u - single;
+    dispatch[at + 4u] = 1u;
+    dispatch[at + 5u] = 1u;
+    dispatch[at + 6u] = single;
+    dispatch[at + 7u] = 1u;
+    dispatch[at + 8u] = 1u;
+}
+
 __compute__ koi_workgroup_size(1, 1, 1)
 void KOI_ALGO_NAME_(prefix_setup)(
     const unsigned * const count,
@@ -506,17 +537,7 @@ void KOI_ALGO_NAME_(prefix_setup)(
     const unsigned capacity
 )
 {
-    const unsigned groups = koi_algo_groups_for(KOI_ALGO_NAME_(prefix_count)(count, capacity), KOI_ALGO_WORKGROUP_SIZE);
-    const unsigned single = groups <= KOI_ALGO_SCAN_SINGLE_GROUPS ? 1u : 0u;
-    dispatch[0] = single != 0u ? 0u : groups;
-    dispatch[1] = 1u;
-    dispatch[2] = 1u;
-    dispatch[3] = 1u - single;
-    dispatch[4] = 1u;
-    dispatch[5] = 1u;
-    dispatch[6] = single;
-    dispatch[7] = 1u;
-    dispatch[8] = 1u;
+    KOI_ALGO_NAME_(prefix_write_dispatch)(KOI_ALGO_NAME_(prefix_count)(count, capacity), dispatch, 0u);
 }
 
 __compute__ koi_workgroup_size(KOI_ALGO_WORKGROUP_SIZE, 1, 1)
@@ -617,13 +638,28 @@ KOI_ALGO_EXPORT koi_result KOI_ALGO_NAME_(prefix_sum_indirect)(
     if (capacity == 0u) return KOI_SUCCESS;
     if (KOI_ALGO_NAME_(prefix_groups_n)(capacity) > KOI_ALGO_MAX_GROUPS) return KOI_ERROR_LIMIT_EXCEEDED;
 
-    koi_result result = KOI_ALGO_LAUNCH(
+    const koi_result result = KOI_ALGO_LAUNCH(
         KOI_ALGO_NAME_(prefix_setup), koi_dim3_make(1, 1, 1),
         count, (koi_dptr(unsigned))dispatch, capacity
     );
     if (result != KOI_SUCCESS) return result;
 
-    result = KOI_ALGO_LAUNCH_INDIRECT(
+    return KOI_ALGO_NAME_(prefix_sum_indirect_dispatched)(inputs, reduced, monoids, capacity, count, dispatch);
+}
+
+KOI_ALGO_EXPORT koi_result KOI_ALGO_NAME_(prefix_sum_indirect_dispatched)(
+    koi_dptr(KOI_ALGO_INPUT) inputs,
+    koi_dptr(KOI_ALGO_MONOID) reduced,
+    koi_dptr(KOI_ALGO_MONOID) monoids,
+    const unsigned capacity,
+    koi_dptr(unsigned) count,
+    koi_dptr(koi_dispatch_indirect_args) dispatch
+)
+{
+    if (capacity == 0u) return KOI_SUCCESS;
+    if (KOI_ALGO_NAME_(prefix_groups_n)(capacity) > KOI_ALGO_MAX_GROUPS) return KOI_ERROR_LIMIT_EXCEEDED;
+
+    koi_result result = KOI_ALGO_LAUNCH_INDIRECT(
         KOI_ALGO_NAME_(prefix_reduce_indirect), dispatch,
         inputs, reduced, count, capacity
     );
