@@ -151,13 +151,13 @@ API DOCUMENTATION
         )
             Gets the backing TTF data for a given font. Useful if you want to do your own processing on a glyph.
 
-        scripz_result scripz_fonts_get_font_info(
+        scripz_result scripz_fonts_get_font_otf(
             const scripz_fonts * fonts,     // fonts library
             scripz_u32 font_id,             // font_id (from scripz_display_segment)
-            stbtt_fontinfo ** info          // stb_truetype font info
+            hwotf_font ** font              // hw_otf.h font: outlines, boxes, axes
         )
-            Useful for when you are going to display a glyph.
-            NOTE: this will probably be removed in the future in favor of a more complete outlining solution.
+            Useful for when you are going to display a glyph: outline it with hwotf_glyph_outline and the
+            segment's coords (scripz_display_segment.coords, F2DOT14, divide by 16384).
 
     THE BUILDER API
 
@@ -293,6 +293,15 @@ API DOCUMENTATION
             Sets the base direction of text.
             This is a paragraph-level setting, so this setting only changes on paragraph `\n` flush.
             This setting applies at the time a paragraph is opened with `scripz_write`.
+
+        scripz_result scripz_set_variation(
+            scripz_api * api,       // builder api
+            scripz_u32 tag,         // axis tag, e.g. SCRIPZ_TAG('w', 'd', 't', 'h')
+            float value             // in the axis' user units
+        )
+            Sets a variable font axis (up to SCRIPZ_MAX_VARIATIONS per scope). Without one, a variable
+            font's wght follows the weight, opsz the size and ital (or slnt) the italic style.
+            Fonts without the axis ignore it. Only a font's first SCRIPZ_MAX_AXES axes vary.
 
         scripz_result scripz_set_tag(
             scripz_api * api,       // builder api
@@ -498,7 +507,8 @@ API DOCUMENTATION
 
                 Segment: segment of a line with a shared font, size, and flags
                     -   id              -   monotonically increasing id
-                    -   font_id         -   font_id (can be used to get stbtt_fontinfo from scripz_fonts)
+                    -   font_id         -   font_id (scripz_fonts_get_font_otf outlines its glyphs)
+                    -   coords          -   variable font coordinates to outline with (NULL: default)
                     -   flags           -   underline, strikethrough, and italics flags
                     -   scale           -   scaling factor (used when outlining)
                     -   x               -   first x position of this segment (used to calculate
@@ -509,7 +519,7 @@ API DOCUMENTATION
                     -   underline_size  -   size in pixels of the underline
 
                 Glyph: a single glyph in a segment to display
-                    -   id              -   glyph id used for outlining with STB truetype
+                    -   id              -   glyph id used for outlining with hw_otf.h
                     -   cluster         -   codepoint index (paragraph local), used to get break flags
                                             and levels (see paragraph functions)
                     -   x               -   absolute position of glyph within the text block
@@ -876,7 +886,7 @@ EXAMPLES
 
 #include "hw_mems.h"
 #include "kb_text_shape.h"
-#include "stb_truetype.h"
+#include "hw_otf.h"
 
 /*
 SECURITY NOTICE
@@ -901,6 +911,18 @@ https://attack.mitre.org/techniques/T1036/002/
 #define SCRIPZ_PDI "\xE2\x81\xA9" // U+2069 pop directional isolate
 
 #define SCRIPZ_NORMAL_FONT_WEIGHT 400
+
+// variable font axes a run keeps coordinates for
+#ifndef SCRIPZ_MAX_AXES
+#   define SCRIPZ_MAX_AXES 16
+#endif
+
+// variations a scope can set
+#ifndef SCRIPZ_MAX_VARIATIONS
+#   define SCRIPZ_MAX_VARIATIONS 8
+#endif
+
+#define SCRIPZ_TAG(a, b, c, d) HWOTF_TAG(a, b, c, d)
 #define SCRIPZ_UNBOUNDED_WIDTH (1e30f)
 #define SCRIPZ_UNKNOWN_STRLEN ((scripz_size)-1)
 #define SCRIPZ_UNKNOWN_FAMILY ((scripz_u32)-1)
@@ -1244,6 +1266,11 @@ typedef struct scripz_run
 
     // bidi level of this run
     scripz_u8 level;
+
+    // variable font coordinates (normalized, F2DOT14) of the run's first axis_count axes;
+    // axis_count is 0 for a font's default instance
+    scripz_u32 axis_count;
+    scripz_i16 coords[SCRIPZ_MAX_AXES];
 } scripz_run;
 
 // a shaped glyph
@@ -1258,7 +1285,7 @@ typedef struct scripz_glyph
     // x, y offset are how far the pen moves before drawing this glyph
     float offset_x, offset_y;
 
-    // id of this glyph, used to get outline data from stbtt
+    // id of this glyph, used to get outline data (hwotf_glyph_outline)
     scripz_u32 id;
 
     // paragraph-local codepoint index
@@ -1355,8 +1382,12 @@ typedef struct scripz_display_segment
     // id of this segment, use with scripz_text_get_segment
     scripz_u32 id;
 
-    // font id, used for outlining glyphs with stbtt
+    // font id, used for outlining glyphs (scripz_fonts_get_font_otf)
     scripz_u32 font_id;
+
+    // the run's variable font coordinates (see scripz_run), NULL for the default instance
+    const scripz_i16 * coords;
+    scripz_u32 axis_count;
 
     // user-defined tag associated with this segment of text
     scripz_u32 tag;
@@ -1389,7 +1420,7 @@ typedef struct scripz_display_glyph
     // not needed except for selecting text probably
     float advance_x, advance_y;
 
-    // glyph id, used with stbtt to outline the glyph
+    // glyph id, used with hwotf_glyph_outline to outline the glyph
     scripz_u32 id;
 
     // paragraph-local codepoint index
@@ -1468,6 +1499,7 @@ SCRIPZ_EXPORT scripz_result scripz_set_strike(scripz_api * api, scripz_bool enab
 SCRIPZ_EXPORT scripz_result scripz_set_feature(scripz_api * api, scripz_feature feature, scripz_u16 value);
 SCRIPZ_EXPORT scripz_result scripz_set_language(scripz_api * api, scripz_language language);
 SCRIPZ_EXPORT scripz_result scripz_set_direction(scripz_api * api, scripz_direction direction);
+SCRIPZ_EXPORT scripz_result scripz_set_variation(scripz_api * api, scripz_u32 tag, float value);
 SCRIPZ_EXPORT scripz_result scripz_set_tag(scripz_api * api, scripz_u32 tag);
 
 SCRIPZ_EXPORT scripz_result scripz_write(scripz_api * api, const char * utf8);
@@ -1530,10 +1562,10 @@ SCRIPZ_EXPORT scripz_result scripz_fonts_get_font_ttf(
     scripz_size * ttf_len
 );
 
-SCRIPZ_EXPORT scripz_result scripz_fonts_get_font_info(
+SCRIPZ_EXPORT scripz_result scripz_fonts_get_font_otf(
     const scripz_fonts * fonts,
     scripz_u32 font_id,
-    stbtt_fontinfo ** info
+    hwotf_font ** font
 );
 
 SCRIPZ_EXPORT scripz_result scripz_fonts_get_font_kbts(
@@ -1688,11 +1720,14 @@ typedef struct scripz__font
     scripz_size ttf_len;
     void * ttf;
     kbts_font font;
-    stbtt_fontinfo info;
+    hwotf_font otf;
     scripz_u32 font_index;
     scripz_u32 id;
     scripz_u32 family;
     scripz_u32 weight;
+    // a variable font's wght axis range (weight, weight for a static font)
+    scripz_u32 weight_min;
+    scripz_u32 weight_max;
     scripz_u16 units_per_em;
     scripz_u16 ascent;
     scripz_u16 descent;
@@ -1743,6 +1778,12 @@ typedef struct scripz__shape_state
     scripz_direction direction;
 } scripz__shape_state;
 
+typedef struct scripz__variation
+{
+    scripz_u32 tag;
+    float value;
+} scripz__variation;
+
 typedef struct scripz__scope
 {
     float size;
@@ -1765,6 +1806,10 @@ typedef struct scripz__scope
     scripz_u32 features_len;
     // needed for determining if a span is in the same state as a scope
     scripz_u32 features_epoch;
+
+    // unused entries stay zeroed: spans compare scopes bytewise
+    scripz_u32 variations_len;
+    scripz__variation variations[SCRIPZ_MAX_VARIATIONS];
 } scripz__scope;
 
 #define HWDS_LIST_DECLARATION
@@ -3015,6 +3060,24 @@ SCRIPZ_EXPORT scripz_result scripz_set_direction(scripz_api * const api, const s
     return scripz_ok;
 }
 
+SCRIPZ_EXPORT scripz_result scripz_set_variation(scripz_api * const api, const scripz_u32 tag, const float value)
+{
+    SCRIPZ_GUARD(api->text);
+    SCRIPZ_ASSERT(api->state == scripz__api_state_stream);
+
+    scripz__scope * const scope = scripz__get_scope(api);
+    for (scripz_u32 i = 0; i < scope->variations_len; i++)
+    {
+        if (scope->variations[i].tag != tag) continue;
+        scope->variations[i].value = value;
+        return scripz_ok;
+    }
+    if (scope->variations_len >= SCRIPZ_MAX_VARIATIONS) SCRIPZ_SET_ERROR(api->text, scripz_error);
+    scope->variations[scope->variations_len++] = (scripz__variation){ .tag = tag, .value = value };
+
+    return scripz_ok;
+}
+
 SCRIPZ_EXPORT scripz_result scripz_set_tag(scripz_api * const api, const scripz_u32 tag)
 {
     SCRIPZ_GUARD(api->text);
@@ -3075,6 +3138,48 @@ static void scripz__paragraph_strut(
     *under = descent + leading * 0.5f;
 }
 
+// A variable font's axis values for a span, in user units, one per axis (up to SCRIPZ_MAX_AXES):
+// the scope's variations, else wght from the weight, opsz from the size and ital (or slnt) from
+// the italic style. Returns the axis count, 0 for a static font.
+static scripz_u32 scripz__font_variations(
+    const scripz__font * const font,
+    const scripz__scope * const scope,
+    kbts_variation * const variations,
+    float * const user
+)
+{
+    scripz_u32 axes = hwotf_axis_count(&font->otf);
+    if (axes > SCRIPZ_MAX_AXES) axes = SCRIPZ_MAX_AXES;
+    const scripz_bool italic = scripz__get_flag(scope->flags, scripz__flags_italic) && !font->italic;
+    scripz_bool has_ital = scripz_false;
+    for (scripz_u32 a = 0; a < axes; a++)
+    {
+        hwotf_axis axis;
+        hwotf_get_axis(&font->otf, a, &axis);
+        has_ital |= axis.tag == HWOTF_TAG('i', 't', 'a', 'l');
+    }
+    for (scripz_u32 a = 0; a < axes; a++)
+    {
+        hwotf_axis axis;
+        hwotf_get_axis(&font->otf, a, &axis);
+        float value = axis.def;
+        if (axis.tag == HWOTF_TAG('w', 'g', 'h', 't')) value = (float)scope->weight;
+        else if (axis.tag == HWOTF_TAG('o', 'p', 's', 'z')) value = scope->size;
+        else if (axis.tag == HWOTF_TAG('i', 't', 'a', 'l') && italic) value = 1.0f;
+        // CSS's oblique angle, slnt counts clockwise as negative
+        else if (axis.tag == HWOTF_TAG('s', 'l', 'n', 't') && italic && !has_ital) value = -14.0f;
+        for (scripz_u32 v = 0; v < scope->variations_len; v++)
+        {
+            if (scope->variations[v].tag == axis.tag) value = scope->variations[v].value;
+        }
+        user[a] = value;
+        // kbts tags put the first letter in the low byte, hw_otf's in the high byte
+        const hwotf_u32 t = axis.tag;
+        variations[a] = (kbts_variation){ .Tag = KBTS_FOURCC(t >> 24, (t >> 16) & 0xFFu, (t >> 8) & 0xFFu, t & 0xFFu), .Value = value };
+    }
+    return axes;
+}
+
 static scripz_result scripz__flush_run(
     scripz_api * const api,
     const scripz__span * const span,
@@ -3090,7 +3195,30 @@ static scripz_result scripz__flush_run(
 
     scripz__bidi_buffers * const bidi = &api->bidi;
 
-    kbts_ShapePushFont(api->shape_ctx, run_font);
+    const scripz_fonts * const fonts = api->text->fonts;
+    const scripz__font * const font = fonts->fonts.items + fonts->fonts_lookup[(scripz_u32)(scripz_ptr)run_font->UserData];
+    kbts_variation variations[SCRIPZ_MAX_AXES];
+    float user[HWOTF_MAX_AXES], coords[HWOTF_MAX_AXES];
+    const scripz_u32 axes = scripz__font_variations(font, &span->scope, variations, user);
+    scripz_u32 axis_count = 0;
+    scripz_i16 run_coords[SCRIPZ_MAX_AXES] = {0};
+    if (axes > 0u)
+    {
+        hwotf_axis axis;
+        for (hwotf_u32 a = axes; a < hwotf_axis_count(&font->otf); a++)
+        {
+            hwotf_get_axis(&font->otf, a, &axis);
+            user[a] = axis.def;
+        }
+        hwotf_normalize(&font->otf, user, coords);
+        for (scripz_u32 a = 0; a < axes; a++)
+        {
+            run_coords[a] = (scripz_i16)(coords[a] * 16384.0f);
+            if (run_coords[a] != 0) axis_count = axes;
+        }
+    }
+
+    kbts_ShapePushFont2(api->shape_ctx, run_font, variations, (int)axes, SCRIPZ_NULL);
     kbts_ShapeBegin(api->shape_ctx, scripz__kbts_direction_from_scripz(paragraph_direction), paragraph_language);
 
     // we manually shape using KBTS to control the run direction specifically
@@ -3143,7 +3271,7 @@ static scripz_result scripz__flush_run(
                 const float leading = (span->scope.line_height > 0.0f) ?
                     span->scope.line_height - (ascent + descent) :
                     line_gap;
-                scripz__text_writer_begin_run(&api->writer, &(scripz_run){
+                scripz_run run = {
                     .tag = span->scope.tag,
                     .font_id = (scripz_u32)(scripz_ptr)krun.Font->UserData,
                     .scale = scale,
@@ -3154,7 +3282,10 @@ static scripz_result scripz__flush_run(
                     .height = ascent + descent + line_gap,
                     .flags = run_flags,
                     .level = bidi->level[sc.UserId],
-                });
+                    .axis_count = axis_count,
+                };
+                for (scripz_u32 a = 0; a < axis_count; a++) run.coords[a] = run_coords[a];
+                scripz__text_writer_begin_run(&api->writer, &run);
             }
 
             if (
@@ -3670,20 +3801,19 @@ static scripz_bool scripz__utf16be_to_utf8(
 }
 
 static const char * scripz__extract_family_name(
-    const stbtt_fontinfo * const info,
+    const hwotf_font * const font,
     const scripz_size buffer_len,
     void * const buffer,
     scripz_size * const required_size
 )
 {
-    int family_len;
-    const char * family = stbtt_GetFontNameString(info, &family_len, STBTT_PLATFORM_ID_MICROSOFT, STBTT_MS_EID_UNICODE_BMP, STBTT_MS_LANG_ENGLISH, 16);
-    if (family == SCRIPZ_NULL)
-    {
-        family = stbtt_GetFontNameString(info, &family_len, STBTT_PLATFORM_ID_MICROSOFT, STBTT_MS_EID_UNICODE_BMP, STBTT_MS_LANG_ENGLISH, 1);
-    }
-
-    if (family != SCRIPZ_NULL)
+    // typographic family (16), else family (1): Windows Unicode English, then Mac Roman English
+    const hwotf_u8 * family = SCRIPZ_NULL;
+    hwotf_u32 family_len = 0;
+    if (
+        hwotf_font_name(font, 16, 3, 1, 0x409, &family, &family_len) == hwotf_ok ||
+        hwotf_font_name(font, 1, 3, 1, 0x409, &family, &family_len) == hwotf_ok
+    )
     {
         if (family_len > buffer_len) {
             if (required_size) *required_size = family_len;
@@ -3701,20 +3831,13 @@ static const char * scripz__extract_family_name(
             return buffer;
         }
     }
-    else
+    else if (
+        hwotf_font_name(font, 16, 1, 0, 0, &family, &family_len) == hwotf_ok ||
+        hwotf_font_name(font, 1, 1, 0, 0, &family, &family_len) == hwotf_ok
+    )
     {
-        family = stbtt_GetFontNameString(info, &family_len, STBTT_PLATFORM_ID_MAC, STBTT_MAC_EID_ROMAN, STBTT_MAC_LANG_ENGLISH, 16);
-        if (family == SCRIPZ_NULL)
-        {
-            family = stbtt_GetFontNameString(info, &family_len, STBTT_PLATFORM_ID_MAC, STBTT_MAC_EID_ROMAN, STBTT_MAC_LANG_ENGLISH, 1);
-        }
-
-        if (family != SCRIPZ_NULL)
-        {
-            printf("GOT MAC NAME\n");
-            *required_size = (scripz_size)family_len;
-            return family;
-        }
+        *required_size = (scripz_size)family_len;
+        return (const char *)family;
     }
 
     *required_size = 0;
@@ -3800,14 +3923,16 @@ SCRIPZ_EXPORT scripz_result scripz_fonts_add_font(
             result = scripz_alloc;
             goto fail;
         }
+        // kbts_LoadFont expects a zeroed font
+        *font = (scripz__font){0};
 
-        if (!stbtt_InitFont(&font->info, (const unsigned char *)ttf_copy, stbtt_GetFontOffsetForIndex((const unsigned char *)ttf_copy, i)))
+        if (hwotf_font_init(&font->otf, ttf_copy, ttf_len, (hwotf_u32)i) != hwotf_ok)
         {
             result = scripz_error;
             goto fail;
         }
         scripz_size family_name_len;
-        const char * const family_name = scripz__extract_family_name(&font->info, 1023, FAMILY_NAME, &family_name_len);
+        const char * const family_name = scripz__extract_family_name(&font->otf, 1023, FAMILY_NAME, &family_name_len);
         if (family_name == SCRIPZ_NULL)
         {
             fonts->fonts.len--;
@@ -3912,6 +4037,18 @@ SCRIPZ_EXPORT scripz_result scripz_fonts_add_font(
         font->family = *gop.value;
         font->italic = (kinfo.Base.StyleFlags & KBTS_FONT_STYLE_FLAG_ITALIC) != 0;
         font->weight = scripz__weight_from_kbts(kinfo.Base.Weight);
+        font->weight_min = font->weight;
+        font->weight_max = font->weight;
+        for (hwotf_u32 a = 0; a < hwotf_axis_count(&font->otf) && a < SCRIPZ_MAX_AXES; a++)
+        {
+            hwotf_axis axis;
+            hwotf_get_axis(&font->otf, a, &axis);
+            if (axis.tag != HWOTF_TAG('w', 'g', 'h', 't')) continue;
+            // wght is 1 to 1000; clamped against malformed fonts
+            font->weight = (scripz_u32)(SCRIPZ_MIN(SCRIPZ_MAX(axis.def, 1.0f), 1000.0f) + 0.5f);
+            font->weight_min = (scripz_u32)(SCRIPZ_MIN(SCRIPZ_MAX(axis.min, 1.0f), 1000.0f) + 0.5f);
+            font->weight_max = (scripz_u32)(SCRIPZ_MIN(SCRIPZ_MAX(axis.max, 1.0f), 1000.0f) + 0.5f);
+        }
         font->units_per_em = kinfo.UnitsPerEm;
         font->font.UserData = (void *)(scripz_ptr)font->id;
 
@@ -4043,14 +4180,14 @@ SCRIPZ_EXPORT scripz_result scripz_fonts_get_font_ttf(
     return scripz_ok;
 }
 
-SCRIPZ_EXPORT scripz_result scripz_fonts_get_font_info(
+SCRIPZ_EXPORT scripz_result scripz_fonts_get_font_otf(
     const scripz_fonts * const fonts,
     const scripz_u32 font_id,
-    stbtt_fontinfo ** const info
+    hwotf_font ** const otf
 )
 {
     scripz__font * const font = fonts->fonts.items + fonts->fonts_lookup[font_id];
-    *info = &font->info;
+    *otf = &font->otf;
 
     return scripz_ok;
 }
@@ -4108,6 +4245,15 @@ static scripz__font * scripz__fonts_closest_weight(
     const scripz__font_key * const key
 )
 {
+    scripz__font_key first = *key;
+    first.weight = 0;
+    for (scripz_size i = scripz__fonts_lower_bound(fonts, &first); i < fonts->fonts.len; i++)
+    {
+        scripz__font * const font = fonts->fonts.items + i;
+        if (font->family != key->family || font->italic != key->italic) break;
+        if (font->weight_min < font->weight_max && key->weight >= font->weight_min && key->weight <= font->weight_max) return font;
+    }
+
     scripz_size index = scripz__fonts_lower_bound(fonts, key);
     scripz__font * hi = (
         index < fonts->fonts.len &&
@@ -4339,6 +4485,23 @@ static void scripz__reorder_segment_visual(
     scripz__bidi_l2_reorder(indices + start, line_levels, end - start);
 }
 
+// a glyph's box in font units, varied with its run (the default instance's if the glyph
+// needs more than the stack buffer)
+static hwotf_box scripz__glyph_box(const scripz_fonts * const fonts, const scripz_run * const run, const scripz_u32 glyph)
+{
+    const hwotf_font * const otf = &fonts->fonts.items[fonts->fonts_lookup[run->font_id]].otf;
+    hwotf_box box = {0};
+    if (run->axis_count > 0u)
+    {
+        double buffer[2048];
+        float coords[HWOTF_MAX_AXES] = {0};
+        for (scripz_u32 a = 0; a < run->axis_count; a++) coords[a] = (float)run->coords[a] / 16384.0f;
+        if (hwotf_glyph_box(otf, coords, glyph, sizeof(buffer), buffer, SCRIPZ_NULL, &box) == hwotf_ok) return box;
+    }
+    hwotf_glyph_box(otf, SCRIPZ_NULL, glyph, 0, SCRIPZ_NULL, SCRIPZ_NULL, &box);
+    return box;
+}
+
 static void scripz__flow_finish_segment(
     const scripz_text * const text,
     scripz_segment * const segment,
@@ -4405,11 +4568,8 @@ static void scripz__flow_finish_segment(
 
     const scripz_glyph * const left = scripz__get_indexed_glyph(text, indices, cluster_start);
     const scripz_run * const left_run = scripz_text_get_run(text, left->run_id);
-    stbtt_fontinfo * left_info;
-    scripz_fonts_get_font_info(text->fonts, left_run->font_id, &left_info);
-    int left_x0, left_y0, left_x1, left_y1;
-    stbtt_GetGlyphBox(left_info, (int)left->id, &left_x0, &left_y0, &left_x1, &left_y1);
-    segment->leading_margin = left->offset_x + (float)left_x0 * left_run->scale;
+    const hwotf_box left_box = scripz__glyph_box(text->fonts, left_run, left->id);
+    segment->leading_margin = left->offset_x + left_box.x0 * left_run->scale;
     segment->leading = leading_whitespace + segment->leading_margin;
 
     float trailing_whitespace = 0.0f;
@@ -4421,11 +4581,8 @@ static void scripz__flow_finish_segment(
 
     const scripz_glyph * const right = scripz__get_indexed_glyph(text, indices, cluster_end - 1);
     const scripz_run * const right_run = scripz_text_get_run(text, right->run_id);
-    stbtt_fontinfo * right_info;
-    scripz_fonts_get_font_info(text->fonts, right_run->font_id, &right_info);
-    int right_x0, right_y0, right_x1, right_y1;
-    stbtt_GetGlyphBox(right_info, (int)right->id, &right_x0, &right_y0, &right_x1, &right_y1);
-    segment->trailing_margin = right->advance_x - right->offset_x - (float)right_x1 * right_run->scale;
+    const hwotf_box right_box = scripz__glyph_box(text->fonts, right_run, right->id);
+    segment->trailing_margin = right->advance_x - right->offset_x - right_box.x1 * right_run->scale;
     segment->trailing = trailing_whitespace + segment->trailing_margin;
 
     if (segment->x1 == SCRIPZ_UNBOUNDED_WIDTH)
@@ -5317,6 +5474,8 @@ SCRIPZ_EXPORT scripz_bool scripz_display_iter_next(
                     .data.segment = (scripz_display_segment){
                         .id = iter->segment_index++,
                         .font_id = run->font_id,
+                        .coords = run->axis_count > 0u ? run->coords : SCRIPZ_NULL,
+                        .axis_count = run->axis_count,
                         .tag = run->tag,
                         .flags = run->flags,
                         .scale = run->scale,

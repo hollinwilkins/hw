@@ -12,10 +12,11 @@ size. Some libraries have optional integration with [hw_mems.h](./hw_mems.h) and
 - [hw_ds.h](./hw_ds.h) - hash map, array list, and chunk list generic types
 - [hw_gutil.h](./hw_gutil.h) - graphics utility functions for WebGPU, GLFW3, and HDR color management
 - [hw_maxrect.h](./hw_maxrect.h) - [Maxrect](https://eatplayhate.me/2013/09/17/adventures-in-engine-construction-rectangle-packing/) packing algorithm and multi atlas
+- [hw_otf.h](./hw_otf.h) - TrueType/OpenType font tables: glyph outlines, boxes, advances, cmap and names, with variable fonts (fvar, avar, gvar, HVAR)
 - [hw_mems.h](./hw_mems.h) - bump allocator, system allocator, and abstract allocator types
 - [hw_simd.h](./hw_simd.h) - abstraction over SSE, NEON, WASM SIMD, and fallback to scalar math operations
 - [slugz.h](./slugz.h) - CPU side of [Slug](https://sluglibrary.com/) (Eric Lengyel): packs quadratic curves and bands for GPU rendering
 - [windz.h](./windz.h) - CPU side of [Windfoil](https://github.com/texel-org/windfoil-algorithm): splits curves into xy-monotone quadratic pieces and files them into row bands for box-filtered GPU coverage
-- [scripz.h](./scripz.h) - text layout: font loading, shaping (via [kb_text_shape.h](https://github.com/JimmyLefevre/kb) and [stb_truetype.h](https://github.com/nothings/stb)), line breaking and flow; rendering is left to the caller. Its dependencies are vendored in [dependencies/kb](./dependencies/kb) and [dependencies/stb](./dependencies/stb): add both to the include path.
+- [scripz.h](./scripz.h) - text layout: font loading, shaping (via [kb_text_shape.h](https://github.com/JimmyLefevre/kb)), variable fonts and outlines (via [hw_otf.h](./hw_otf.h)), line breaking and flow; rendering is left to the caller. kb_text_shape.h is vendored in [dependencies/kb](./dependencies/kb): add it to the include path.
 - [hw_strbuf.h](./hw_strbuf.h) - basic string buffer
 - [koi.h](./koi.h) - [Koi](https://github.com/hollinwilkins/koicc): C for GPUs (WebGPU, Vulkan, Metal, OpenGL ES 2.0 and the CPU), copied from koicc. Programs built without `koicc` also compile [koi/koi.c](./koi/koi.c) ([koi/koi.m](./koi/koi.m) on macOS with Metal), with this directory on the include path
