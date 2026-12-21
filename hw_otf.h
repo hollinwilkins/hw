@@ -226,6 +226,27 @@ EXAMPLES
 #   endif
 #endif
 
+#ifndef HWOTF_NO_CRT
+#   include <math.h>
+#   ifndef HWOTF_SINF
+#       define HWOTF_SINF(v) sinf(v)
+#   endif
+#   ifndef HWOTF_COSF
+#       define HWOTF_COSF(v) cosf(v)
+#   endif
+#   ifndef HWOTF_TANF
+#       define HWOTF_TANF(v) tanf(v)
+#   endif
+#endif
+
+#ifndef HWOTF_MAX_PAINT_DEPTH
+#   define HWOTF_MAX_PAINT_DEPTH 64
+#endif
+
+#ifndef HWOTF_MAX_COLOR_STOPS
+#   define HWOTF_MAX_COLOR_STOPS 64
+#endif
+
 #ifndef HWOTF_MAX_COMPONENT_DEPTH
 #   define HWOTF_MAX_COMPONENT_DEPTH 16
 #endif
@@ -268,7 +289,7 @@ typedef struct hwotf_font
     hwotf_u16 axis_count;
     hwotf_bool loca_long;
     hwotf_u32 cmap_subtable;
-    hwotf_table head, maxp, hhea, hmtx, loca, glyf, cmap, name, fvar, avar, gvar, hvar, cff, cff2;
+    hwotf_table head, maxp, hhea, hmtx, loca, glyf, cmap, name, fvar, avar, gvar, hvar, cff, cff2, colr, cpal;
     // CFF and CFF2: absolute offsets, 0 when absent
     hwotf_u32 cff_charstrings;
     hwotf_u32 cff_gsubrs;
@@ -356,6 +377,125 @@ HWOTF_EXPORT hwotf_result hwotf_glyph_box(const hwotf_font * font, const float *
     hwotf_size buffer_len, void * buffer, hwotf_size * required_size, hwotf_box * box);
 HWOTF_EXPORT hwotf_result hwotf_glyph_advance(const hwotf_font * font, const float * coords, hwotf_u32 glyph,
     hwotf_size buffer_len, void * buffer, hwotf_size * required_size, float * advance);
+
+/************************************* color glyphs *************************************/
+
+// a color: sRGB components, unpremultiplied
+typedef struct hwotf_color
+{
+    float r, g, b, a;
+} hwotf_color;
+
+typedef enum hwotf_extend
+{
+    hwotf_extend_pad = 0,
+    hwotf_extend_repeat = 1,
+    hwotf_extend_reflect = 2,
+} hwotf_extend;
+
+// COLRv1's composite modes, in its order
+typedef enum hwotf_composite
+{
+    hwotf_composite_clear = 0,
+    hwotf_composite_src,
+    hwotf_composite_dest,
+    hwotf_composite_src_over,
+    hwotf_composite_dest_over,
+    hwotf_composite_src_in,
+    hwotf_composite_dest_in,
+    hwotf_composite_src_out,
+    hwotf_composite_dest_out,
+    hwotf_composite_src_atop,
+    hwotf_composite_dest_atop,
+    hwotf_composite_xor,
+    hwotf_composite_plus,
+    hwotf_composite_screen,
+    hwotf_composite_overlay,
+    hwotf_composite_darken,
+    hwotf_composite_lighten,
+    hwotf_composite_color_dodge,
+    hwotf_composite_color_burn,
+    hwotf_composite_hard_light,
+    hwotf_composite_soft_light,
+    hwotf_composite_difference,
+    hwotf_composite_exclusion,
+    hwotf_composite_multiply,
+    hwotf_composite_hue,
+    hwotf_composite_saturation,
+    hwotf_composite_color,
+    hwotf_composite_luminosity,
+} hwotf_composite;
+
+typedef struct hwotf_color_stop
+{
+    float offset;
+    hwotf_color color;
+} hwotf_color_stop;
+
+typedef enum hwotf_fill_kind
+{
+    hwotf_fill_solid = 0,
+    hwotf_fill_linear,
+    hwotf_fill_radial,
+    hwotf_fill_sweep,
+} hwotf_fill_kind;
+
+// A fill of the clip, in the current transform's space (font units, y up).
+// Gradients come with their stops sorted, from 0 to 1 (the geometry adjusted
+// so), and a linear gradient as the line from (x0, y0) to (x1, y1).
+typedef struct hwotf_fill
+{
+    hwotf_fill_kind kind;
+    hwotf_color color;
+    hwotf_extend extend;
+    hwotf_u32 stops_len;
+    const hwotf_color_stop * stops;
+    // linear: the line; radial: the circles' centers (and r0, r1); sweep: the center
+    float x0, y0, x1, y1;
+    float r0, r1;
+    // sweep: radians, counter-clockwise from +x
+    float start_angle, end_angle;
+} hwotf_fill;
+
+// A color glyph's paint, as calls. Transforms are {xx, yx, xy, yy, dx, dy}
+// (x' = xx x + xy y + dx, y' = yx x + yy y + dy), applying to what's inside
+// them. A group draws its content in isolation, then composites it onto what's
+// below with its mode. A fill covers the clip.
+typedef struct hwotf_paint_sink
+{
+    void * user;
+    void (*push_transform)(void * user, const float transform[6]);
+    void (*pop_transform)(void * user);
+    // clip by a glyph's outline (outline it with hwotf_glyph_outline and the same coords)
+    void (*push_clip_glyph)(void * user, hwotf_u32 glyph);
+    void (*push_clip_box)(void * user, const hwotf_box * box);
+    void (*pop_clip)(void * user);
+    void (*push_group)(void * user, hwotf_composite mode);
+    void (*pop_group)(void * user);
+    void (*fill)(void * user, const hwotf_fill * fill);
+    // optional: a glyph's outline filled, the fill under transform (NULL: identity) in
+    // the glyph's space; without it, a clip, a transform and a fill
+    void (*fill_glyph)(void * user, hwotf_u32 glyph, const float * transform, const hwotf_fill * fill);
+} hwotf_paint_sink;
+
+typedef struct hwotf_paint_options
+{
+    // a CPAL palette (out of range: 0)
+    hwotf_u32 palette;
+    // the text color, for palette index 0xFFFF
+    hwotf_color foreground;
+    // overrides for the palette's first colors_len entries (an override with a < 0 is none)
+    const hwotf_color * colors;
+    hwotf_u32 colors_len;
+} hwotf_paint_options;
+
+HWOTF_EXPORT hwotf_bool hwotf_glyph_has_color(const hwotf_font * font, hwotf_u32 glyph);
+HWOTF_EXPORT hwotf_u32 hwotf_palette_count(const hwotf_font * font);
+HWOTF_EXPORT hwotf_u32 hwotf_palette_size(const hwotf_font * font);
+HWOTF_EXPORT hwotf_result hwotf_palette_color(const hwotf_font * font, hwotf_u32 palette, hwotf_u32 index, hwotf_color * color);
+HWOTF_EXPORT hwotf_result hwotf_glyph_paint(const hwotf_font * font, const float * coords, hwotf_u32 glyph,
+    const hwotf_paint_options * options, const hwotf_paint_sink * sink);
+HWOTF_EXPORT hwotf_result hwotf_glyph_paint_box(const hwotf_font * font, const float * coords, hwotf_u32 glyph, hwotf_box * box);
 
 #endif // HWOTF_H
 
@@ -481,6 +621,8 @@ HWOTF_EXPORT hwotf_result hwotf_font_init(hwotf_font * font, const void * data, 
     font->hvar = hwotf__find_table(font, directory, HWOTF_TAG('H', 'V', 'A', 'R'));
     font->cff = hwotf__find_table(font, directory, HWOTF_TAG('C', 'F', 'F', ' '));
     font->cff2 = hwotf__find_table(font, directory, HWOTF_TAG('C', 'F', 'F', '2'));
+    font->colr = hwotf__find_table(font, directory, HWOTF_TAG('C', 'O', 'L', 'R'));
+    font->cpal = hwotf__find_table(font, directory, HWOTF_TAG('C', 'P', 'A', 'L'));
 
     if (font->head.length < 54u || font->maxp.length < 6u) return hwotf_error;
     font->units_per_em = (hwotf_u16)hwotf__u16(font, font->head.offset + 18u);
@@ -2011,6 +2153,621 @@ HWOTF_EXPORT hwotf_result hwotf_glyph_advance(const hwotf_font * font, const flo
     const hwotf_result result = hwotf_glyph_points(font, coords, glyph, buffer_len, buffer, required_size, &points);
     if (result != hwotf_ok) return result;
     *advance = points.phantom_x[1] - points.phantom_x[0];
+    return hwotf_ok;
+}
+
+/************************************* color glyphs *************************************/
+
+#define HWOTF__PI 3.14159265358979f
+#define HWOTF__NO_VARIATION 0xFFFFFFFFu
+
+static hwotf_u32 hwotf__u24(const hwotf_font * f, hwotf_size o)
+{
+    return (hwotf__u8(f, o) << 16) | (hwotf__u8(f, o + 1u) << 8) | hwotf__u8(f, o + 2u);
+}
+
+HWOTF_EXPORT hwotf_u32 hwotf_palette_count(const hwotf_font * font)
+{
+    return font->cpal.length >= 12u ? hwotf__u16(font, font->cpal.offset + 4u) : 0u;
+}
+
+HWOTF_EXPORT hwotf_u32 hwotf_palette_size(const hwotf_font * font)
+{
+    return font->cpal.length >= 12u ? hwotf__u16(font, font->cpal.offset + 2u) : 0u;
+}
+
+HWOTF_EXPORT hwotf_result hwotf_palette_color(const hwotf_font * font, hwotf_u32 palette, hwotf_u32 index, hwotf_color * color)
+{
+    const hwotf_u32 palettes = hwotf_palette_count(font);
+    if (palettes == 0u || index >= hwotf_palette_size(font)) return hwotf_error;
+    if (palette >= palettes) palette = 0u;
+    const hwotf_size cpal = font->cpal.offset;
+    const hwotf_u32 first = hwotf__u16(font, cpal + 12u + 2u * palette);
+    const hwotf_size record = cpal + hwotf__u32(font, cpal + 8u) + 4u * ((hwotf_size)first + index);
+    if (!hwotf__in(font, record, 4u)) return hwotf_error;
+    // BGRA
+    *color = (hwotf_color){
+        (float)hwotf__u8(font, record + 2u) / 255.0f,
+        (float)hwotf__u8(font, record + 1u) / 255.0f,
+        (float)hwotf__u8(font, record) / 255.0f,
+        (float)hwotf__u8(font, record + 3u) / 255.0f,
+    };
+    return hwotf_ok;
+}
+
+typedef struct hwotf__paint
+{
+    const hwotf_font * f;
+    const float * coords;
+    const hwotf_paint_options * options;
+    const hwotf_paint_sink * sink;
+    hwotf_size colr;
+    hwotf_size base_glyphs;
+    hwotf_size layers;
+    hwotf_size clips;
+    hwotf_size var_map;
+    hwotf_size var_store;
+    hwotf_size active[HWOTF_MAX_PAINT_DEPTH];
+    hwotf_u32 depth;
+    hwotf_color_stop stops[HWOTF_MAX_COLOR_STOPS];
+} hwotf__paint;
+
+static void hwotf__paint_init(hwotf__paint * p, const hwotf_font * f, const float * coords)
+{
+    *p = (hwotf__paint){ .f = f, .coords = hwotf__varied(f, coords) ? coords : HWOTF_NULL };
+    if (f->colr.length < 14u) return;
+    p->colr = f->colr.offset;
+    if (hwotf__u16(f, p->colr) >= 1u && f->colr.length >= 34u)
+    {
+        const hwotf_u32 base = hwotf__u32(f, p->colr + 14u), layers = hwotf__u32(f, p->colr + 18u), clips = hwotf__u32(f, p->colr + 22u);
+        const hwotf_u32 map = hwotf__u32(f, p->colr + 26u), store = hwotf__u32(f, p->colr + 30u);
+        p->base_glyphs = base != 0u ? p->colr + base : 0u;
+        p->layers = layers != 0u ? p->colr + layers : 0u;
+        p->clips = clips != 0u ? p->colr + clips : 0u;
+        p->var_map = map != 0u ? p->colr + map : 0u;
+        p->var_store = store != 0u ? p->colr + store : 0u;
+    }
+}
+
+// a COLRv1 base glyph's paint (0: none)
+static hwotf_size hwotf__paint_root(const hwotf__paint * p, hwotf_u32 glyph)
+{
+    if (p->base_glyphs == 0u) return 0u;
+    const hwotf_font * f = p->f;
+    hwotf_u32 lo = 0u, hi = hwotf__u32(f, p->base_glyphs);
+    if (hi > f->size / 6u) return 0u;
+    while (lo < hi)
+    {
+        const hwotf_u32 mid = lo + (hi - lo) / 2u;
+        const hwotf_size record = p->base_glyphs + 4u + 6u * (hwotf_size)mid;
+        const hwotf_u32 id = hwotf__u16(f, record);
+        if (id == glyph) return p->base_glyphs + hwotf__u32(f, record + 2u);
+        if (id < glyph) lo = mid + 1u;
+        else hi = mid;
+    }
+    return 0u;
+}
+
+// a COLRv0 base glyph's layers
+static hwotf_bool hwotf__colr_v0(const hwotf__paint * p, hwotf_u32 glyph, hwotf_u32 * first, hwotf_u32 * count)
+{
+    if (p->colr == 0u) return hwotf_false;
+    const hwotf_font * f = p->f;
+    const hwotf_size records = p->colr + hwotf__u32(f, p->colr + 4u);
+    hwotf_u32 lo = 0u, hi = hwotf__u16(f, p->colr + 2u);
+    while (lo < hi)
+    {
+        const hwotf_u32 mid = lo + (hi - lo) / 2u;
+        const hwotf_size record = records + 6u * (hwotf_size)mid;
+        const hwotf_u32 id = hwotf__u16(f, record);
+        if (id == glyph)
+        {
+            *first = hwotf__u16(f, record + 2u);
+            *count = hwotf__u16(f, record + 4u);
+            return *count > 0u;
+        }
+        if (id < glyph) lo = mid + 1u;
+        else hi = mid;
+    }
+    return hwotf_false;
+}
+
+HWOTF_EXPORT hwotf_bool hwotf_glyph_has_color(const hwotf_font * font, hwotf_u32 glyph)
+{
+    hwotf__paint p;
+    hwotf__paint_init(&p, font, HWOTF_NULL);
+    hwotf_u32 first, count;
+    return hwotf__paint_root(&p, glyph) != 0u || hwotf__colr_v0(&p, glyph, &first, &count);
+}
+
+// a variable paint's field delta (field i after var_base), in the field's raw units
+static float hwotf__paint_delta(const hwotf__paint * p, hwotf_u32 var_base, hwotf_u32 i)
+{
+    if (p->coords == HWOTF_NULL || p->var_store == 0u || var_base == HWOTF__NO_VARIATION) return 0.0f;
+    const hwotf_u32 index = var_base + i;
+    hwotf_u32 outer = index >> 16, inner = index & 0xFFFFu;
+    if (p->var_map != 0u) hwotf__delta_map(p->f, p->var_map, index, &outer, &inner);
+    if (outer == 0xFFFFu && inner == 0xFFFFu) return 0.0f;
+    return hwotf__item_delta(p->f, p->var_store, outer, inner, p->coords);
+}
+
+static hwotf_color hwotf__paint_color(const hwotf__paint * p, hwotf_u32 index, float alpha)
+{
+    hwotf_color c = { 0.0f, 0.0f, 0.0f, 1.0f };
+    const hwotf_paint_options * o = p->options;
+    if (index == 0xFFFFu) c = o->foreground;
+    else if (index < o->colors_len && o->colors[index].a >= 0.0f) c = o->colors[index];
+    else if (hwotf_palette_color(p->f, o->palette, index, &c) != hwotf_ok) c = (hwotf_color){ 0.0f, 0.0f, 0.0f, 1.0f };
+    c.a *= alpha < 0.0f ? 0.0f : alpha > 1.0f ? 1.0f : alpha;
+    return c;
+}
+
+static void hwotf__transform_mul(float * a, const float * b)
+{
+    const float r[6] = {
+        a[0] * b[0] + a[2] * b[1], a[1] * b[0] + a[3] * b[1],
+        a[0] * b[2] + a[2] * b[3], a[1] * b[2] + a[3] * b[3],
+        a[0] * b[4] + a[2] * b[5] + a[4], a[1] * b[4] + a[3] * b[5] + a[5],
+    };
+    for (int i = 0; i < 6; i++) a[i] = r[i];
+}
+
+// a transform paint's matrix and child; false for other formats
+static hwotf_bool hwotf__paint_transform(const hwotf__paint * p, hwotf_size at, float * m, hwotf_size * child)
+{
+    const hwotf_font * f = p->f;
+    const hwotf_u32 format = hwotf__u8(f, at);
+    if (format < 12u || format > 31u) return hwotf_false;
+    const hwotf_bool var = (format & 1u) != 0u;
+    *child = at + hwotf__u24(f, at + 1u);
+    m[0] = 1.0f; m[1] = 0.0f; m[2] = 0.0f; m[3] = 1.0f; m[4] = 0.0f; m[5] = 0.0f;
+    float cx = 0.0f, cy = 0.0f;
+    hwotf_bool center = hwotf_false;
+    switch (format)
+    {
+        case 12u: case 13u:
+        {
+            const hwotf_size t = at + hwotf__u24(f, at + 4u);
+            const hwotf_u32 base = var ? hwotf__u32(f, t + 24u) : HWOTF__NO_VARIATION;
+            for (hwotf_u32 i = 0; i < 6u; i++) m[i] = (hwotf__fixed(f, t + 4u * i) * 65536.0f + hwotf__paint_delta(p, base, i)) / 65536.0f;
+        } break;
+        case 14u: case 15u:
+        {
+            const hwotf_u32 base = var ? hwotf__u32(f, at + 8u) : HWOTF__NO_VARIATION;
+            m[4] = (float)hwotf__i16(f, at + 4u) + hwotf__paint_delta(p, base, 0u);
+            m[5] = (float)hwotf__i16(f, at + 6u) + hwotf__paint_delta(p, base, 1u);
+        } break;
+        case 16u: case 17u: case 18u: case 19u:
+        {
+            const hwotf_bool around = format >= 18u;
+            const hwotf_u32 base = var ? hwotf__u32(f, at + (around ? 12u : 8u)) : HWOTF__NO_VARIATION;
+            m[0] = ((float)hwotf__i16(f, at + 4u) + hwotf__paint_delta(p, base, 0u)) / 16384.0f;
+            m[3] = ((float)hwotf__i16(f, at + 6u) + hwotf__paint_delta(p, base, 1u)) / 16384.0f;
+            if (around)
+            {
+                cx = (float)hwotf__i16(f, at + 8u) + hwotf__paint_delta(p, base, 2u);
+                cy = (float)hwotf__i16(f, at + 10u) + hwotf__paint_delta(p, base, 3u);
+                center = hwotf_true;
+            }
+        } break;
+        case 20u: case 21u: case 22u: case 23u:
+        {
+            const hwotf_bool around = format >= 22u;
+            const hwotf_u32 base = var ? hwotf__u32(f, at + (around ? 10u : 6u)) : HWOTF__NO_VARIATION;
+            m[0] = m[3] = ((float)hwotf__i16(f, at + 4u) + hwotf__paint_delta(p, base, 0u)) / 16384.0f;
+            if (around)
+            {
+                cx = (float)hwotf__i16(f, at + 6u) + hwotf__paint_delta(p, base, 1u);
+                cy = (float)hwotf__i16(f, at + 8u) + hwotf__paint_delta(p, base, 2u);
+                center = hwotf_true;
+            }
+        } break;
+        case 24u: case 25u: case 26u: case 27u:
+        {
+            const hwotf_bool around = format >= 26u;
+            const hwotf_u32 base = var ? hwotf__u32(f, at + (around ? 10u : 6u)) : HWOTF__NO_VARIATION;
+            const float a = ((float)hwotf__i16(f, at + 4u) + hwotf__paint_delta(p, base, 0u)) / 16384.0f * HWOTF__PI;
+            const float c = HWOTF_COSF(a), s = HWOTF_SINF(a);
+            m[0] = c; m[1] = s; m[2] = -s; m[3] = c;
+            if (around)
+            {
+                cx = (float)hwotf__i16(f, at + 6u) + hwotf__paint_delta(p, base, 1u);
+                cy = (float)hwotf__i16(f, at + 8u) + hwotf__paint_delta(p, base, 2u);
+                center = hwotf_true;
+            }
+        } break;
+        default:
+        {
+            const hwotf_bool around = format >= 30u;
+            const hwotf_u32 base = var ? hwotf__u32(f, at + (around ? 12u : 8u)) : HWOTF__NO_VARIATION;
+            const float x = ((float)hwotf__i16(f, at + 4u) + hwotf__paint_delta(p, base, 0u)) / 16384.0f * HWOTF__PI;
+            const float y = ((float)hwotf__i16(f, at + 6u) + hwotf__paint_delta(p, base, 1u)) / 16384.0f * HWOTF__PI;
+            m[1] = HWOTF_TANF(y);
+            m[2] = -HWOTF_TANF(x);
+            if (around)
+            {
+                cx = (float)hwotf__i16(f, at + 8u) + hwotf__paint_delta(p, base, 2u);
+                cy = (float)hwotf__i16(f, at + 10u) + hwotf__paint_delta(p, base, 3u);
+                center = hwotf_true;
+            }
+        } break;
+    }
+    if (center)
+    {
+        m[4] = cx - (m[0] * cx + m[2] * cy);
+        m[5] = cy - (m[1] * cx + m[3] * cy);
+    }
+    return hwotf_true;
+}
+
+// a color line's stops into p->stops, sorted; false when it can't be read
+static hwotf_bool hwotf__color_line(hwotf__paint * p, hwotf_size line, hwotf_bool var, hwotf_fill * fill)
+{
+    const hwotf_font * f = p->f;
+    const hwotf_u32 extend = hwotf__u8(f, line);
+    const hwotf_u32 n = hwotf__u16(f, line + 1u);
+    if (n == 0u || n > HWOTF_MAX_COLOR_STOPS) return hwotf_false;
+    const hwotf_size stride = var ? 10u : 6u;
+    for (hwotf_u32 i = 0; i < n; i++)
+    {
+        const hwotf_size s = line + 3u + stride * i;
+        const hwotf_u32 base = var ? hwotf__u32(f, s + 6u) : HWOTF__NO_VARIATION;
+        hwotf_color_stop stop = {
+            .offset = ((float)hwotf__i16(f, s) + hwotf__paint_delta(p, base, 0u)) / 16384.0f,
+            .color = hwotf__paint_color(p, hwotf__u16(f, s + 2u), ((float)hwotf__i16(f, s + 4u) + hwotf__paint_delta(p, base, 1u)) / 16384.0f),
+        };
+        hwotf_u32 j = i;
+        while (j > 0u && p->stops[j - 1u].offset > stop.offset) { p->stops[j] = p->stops[j - 1u]; j--; }
+        p->stops[j] = stop;
+    }
+    fill->extend = extend <= 2u ? (hwotf_extend)extend : hwotf_extend_pad;
+    fill->stops = p->stops;
+    fill->stops_len = n;
+    return hwotf_true;
+}
+
+static float hwotf__lerp(float a, float b, float t)
+{
+    return a + (b - a) * t;
+}
+
+// a fill paint: none (other formats), one, or one that draws nothing
+typedef enum hwotf__fill_result
+{
+    hwotf__fill_none = 0,
+    hwotf__fill_draw,
+    hwotf__fill_empty,
+} hwotf__fill_result;
+
+static hwotf__fill_result hwotf__paint_fill(hwotf__paint * p, hwotf_size at, hwotf_fill * fill)
+{
+    const hwotf_font * f = p->f;
+    const hwotf_u32 format = hwotf__u8(f, at);
+    if (format < 2u || format > 9u) return hwotf__fill_none;
+    const hwotf_bool var = (format & 1u) != 0u;
+    *fill = (hwotf_fill){0};
+    if (format <= 3u)
+    {
+        const hwotf_u32 base = var ? hwotf__u32(f, at + 5u) : HWOTF__NO_VARIATION;
+        fill->kind = hwotf_fill_solid;
+        fill->color = hwotf__paint_color(p, hwotf__u16(f, at + 1u), ((float)hwotf__i16(f, at + 3u) + hwotf__paint_delta(p, base, 0u)) / 16384.0f);
+        return hwotf__fill_draw;
+    }
+    if (!hwotf__color_line(p, at + hwotf__u24(f, at + 1u), var, fill)) return hwotf__fill_empty;
+    float o0 = p->stops[0].offset, o1 = p->stops[fill->stops_len - 1u].offset;
+    // all stops at one offset: a hard stop there when padded (the range widened
+    // around it), nothing when repeated or reflected
+    const hwotf_bool coincident = o1 - o0 <= 1e-6f;
+    if (coincident)
+    {
+        if (fill->extend != hwotf_extend_pad) return hwotf__fill_empty;
+        const hwotf_color first = p->stops[0].color, last = p->stops[fill->stops_len - 1u].color;
+        p->stops[0] = (hwotf_color_stop){ 0.0f, first };
+        p->stops[1] = (hwotf_color_stop){ 0.5f, first };
+        p->stops[2] = (hwotf_color_stop){ 0.5f, last };
+        p->stops[3] = (hwotf_color_stop){ 1.0f, last };
+        fill->stops_len = 4u;
+        o0 -= 1.0f;
+        o1 += 1.0f;
+    }
+
+    if (format <= 5u)
+    {
+        const hwotf_u32 base = var ? hwotf__u32(f, at + 16u) : HWOTF__NO_VARIATION;
+        float v[6];
+        for (hwotf_u32 i = 0; i < 6u; i++) v[i] = (float)hwotf__i16(f, at + 4u + 2u * i) + hwotf__paint_delta(p, base, i);
+        // p1 projected onto the line through p0 perpendicular to p0p2
+        float x1 = v[2], y1 = v[3];
+        const float nx = -(v[5] - v[1]), ny = v[4] - v[0];
+        const float nn = nx * nx + ny * ny;
+        if (nn > 0.0f)
+        {
+            const float t = ((v[2] - v[0]) * nx + (v[3] - v[1]) * ny) / nn;
+            x1 = v[0] + nx * t;
+            y1 = v[1] + ny * t;
+        }
+        fill->kind = hwotf_fill_linear;
+        fill->x0 = hwotf__lerp(v[0], x1, o0);
+        fill->y0 = hwotf__lerp(v[1], y1, o0);
+        fill->x1 = hwotf__lerp(v[0], x1, o1);
+        fill->y1 = hwotf__lerp(v[1], y1, o1);
+    }
+    else if (format <= 7u)
+    {
+        const hwotf_u32 base = var ? hwotf__u32(f, at + 16u) : HWOTF__NO_VARIATION;
+        float v[6];
+        for (hwotf_u32 i = 0; i < 6u; i++)
+        {
+            const float raw = (i == 2u || i == 5u) ? (float)hwotf__u16(f, at + 4u + 2u * i) : (float)hwotf__i16(f, at + 4u + 2u * i);
+            v[i] = raw + hwotf__paint_delta(p, base, i);
+        }
+        fill->kind = hwotf_fill_radial;
+        fill->x0 = hwotf__lerp(v[0], v[3], o0);
+        fill->y0 = hwotf__lerp(v[1], v[4], o0);
+        fill->r0 = hwotf__lerp(v[2], v[5], o0);
+        fill->x1 = hwotf__lerp(v[0], v[3], o1);
+        fill->y1 = hwotf__lerp(v[1], v[4], o1);
+        fill->r1 = hwotf__lerp(v[2], v[5], o1);
+        if (fill->r0 < 0.0f) fill->r0 = 0.0f;
+        if (fill->r1 < 0.0f) fill->r1 = 0.0f;
+    }
+    else
+    {
+        const hwotf_u32 base = var ? hwotf__u32(f, at + 12u) : HWOTF__NO_VARIATION;
+        fill->kind = hwotf_fill_sweep;
+        fill->x0 = (float)hwotf__i16(f, at + 4u) + hwotf__paint_delta(p, base, 0u);
+        fill->y0 = (float)hwotf__i16(f, at + 6u) + hwotf__paint_delta(p, base, 1u);
+        // biased angles: 1.0 more than the half turns
+        const float a0 = (((float)hwotf__i16(f, at + 8u) + hwotf__paint_delta(p, base, 2u)) / 16384.0f + 1.0f) * HWOTF__PI;
+        const float a1 = (((float)hwotf__i16(f, at + 10u) + hwotf__paint_delta(p, base, 3u)) / 16384.0f + 1.0f) * HWOTF__PI;
+        fill->start_angle = hwotf__lerp(a0, a1, o0);
+        fill->end_angle = hwotf__lerp(a0, a1, o1);
+    }
+
+    // a sweep over no angle: a hard split when padded, nothing otherwise
+    if (fill->kind == hwotf_fill_sweep && fill->extend != hwotf_extend_pad)
+    {
+        const float span = fill->end_angle - fill->start_angle;
+        if (span < 1e-6f && span > -1e-6f) return hwotf__fill_empty;
+    }
+    if (!coincident)
+    {
+        for (hwotf_u32 i = 0; i < fill->stops_len; i++) p->stops[i].offset = (p->stops[i].offset - o0) / (o1 - o0);
+        // exactly 0 and 1 at the ends
+        p->stops[0].offset = 0.0f;
+        p->stops[fill->stops_len - 1u].offset = 1.0f;
+    }
+    return hwotf__fill_draw;
+}
+
+static void hwotf__clip_box(const hwotf__paint * p, hwotf_u32 glyph, hwotf_bool * found, hwotf_box * box)
+{
+    *found = hwotf_false;
+    if (p->clips == 0u) return;
+    const hwotf_font * f = p->f;
+    const hwotf_u32 n = hwotf__u32(f, p->clips + 1u);
+    if (n > f->size / 7u) return;
+    for (hwotf_u32 i = 0; i < n; i++)
+    {
+        const hwotf_size clip = p->clips + 5u + 7u * (hwotf_size)i;
+        if (glyph < hwotf__u16(f, clip) || glyph > hwotf__u16(f, clip + 2u)) continue;
+        const hwotf_size b = p->clips + hwotf__u24(f, clip + 4u);
+        const hwotf_u32 format = hwotf__u8(f, b);
+        const hwotf_u32 base = format == 2u ? hwotf__u32(f, b + 9u) : HWOTF__NO_VARIATION;
+        box->x0 = (float)hwotf__i16(f, b + 1u) + hwotf__paint_delta(p, base, 0u);
+        box->y0 = (float)hwotf__i16(f, b + 3u) + hwotf__paint_delta(p, base, 1u);
+        box->x1 = (float)hwotf__i16(f, b + 5u) + hwotf__paint_delta(p, base, 2u);
+        box->y1 = (float)hwotf__i16(f, b + 7u) + hwotf__paint_delta(p, base, 3u);
+        *found = format == 1u || format == 2u;
+        return;
+    }
+}
+
+static hwotf_result hwotf__paint_run(hwotf__paint * p, hwotf_size at);
+
+static hwotf_result hwotf__paint_glyph_root(hwotf__paint * p, hwotf_u32 glyph)
+{
+    const hwotf_size root = hwotf__paint_root(p, glyph);
+    if (root == 0u) return hwotf_error;
+    hwotf_bool clipped;
+    hwotf_box box;
+    hwotf__clip_box(p, glyph, &clipped, &box);
+    if (clipped) p->sink->push_clip_box(p->sink->user, &box);
+    const hwotf_result result = hwotf__paint_run(p, root);
+    if (clipped) p->sink->pop_clip(p->sink->user);
+    return result;
+}
+
+static hwotf_result hwotf__paint_run(hwotf__paint * p, hwotf_size at)
+{
+    const hwotf_font * f = p->f;
+    const hwotf_paint_sink * sink = p->sink;
+    if (at == 0u || at >= f->size) return hwotf_error;
+    // a cycle, or too deep: that branch draws nothing
+    if (p->depth >= HWOTF_MAX_PAINT_DEPTH) return hwotf_ok;
+    for (hwotf_u32 i = 0; i < p->depth; i++)
+    {
+        if (p->active[i] == at) return hwotf_ok;
+    }
+    p->active[p->depth++] = at;
+    hwotf_result result = hwotf_ok;
+    const hwotf_u32 format = hwotf__u8(f, at);
+    float m[6];
+    hwotf_size child;
+    hwotf_fill fill;
+    if (format == 1u)
+    {
+        const hwotf_u32 n = hwotf__u8(f, at + 1u), first = hwotf__u32(f, at + 2u);
+        if (p->layers == 0u || (hwotf_size)first + n > hwotf__u32(f, p->layers)) result = hwotf_error;
+        for (hwotf_u32 i = 0; i < n && result == hwotf_ok; i++)
+        {
+            result = hwotf__paint_run(p, p->layers + hwotf__u32(f, p->layers + 4u + 4u * ((hwotf_size)first + i)));
+        }
+    }
+    else if (format >= 2u && format <= 9u)
+    {
+        if (hwotf__paint_fill(p, at, &fill) == hwotf__fill_draw) sink->fill(sink->user, &fill);
+    }
+    else if (format == 10u)
+    {
+        const hwotf_u32 glyph = hwotf__u16(f, at + 4u);
+        child = at + hwotf__u24(f, at + 1u);
+        // through transforms to a fill: the glyph filled
+        float t[6] = { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
+        hwotf_size leaf = child, next;
+        hwotf_u32 hops = 0u;
+        while (hops++ < HWOTF_MAX_PAINT_DEPTH && hwotf__paint_transform(p, leaf, m, &next))
+        {
+            hwotf__transform_mul(t, m);
+            leaf = next;
+        }
+        const hwotf_u32 leaf_format = hwotf__u8(f, leaf);
+        if (sink->fill_glyph != HWOTF_NULL && leaf_format >= 2u && leaf_format <= 9u)
+        {
+            const hwotf_bool identity = t[0] == 1.0f && t[1] == 0.0f && t[2] == 0.0f && t[3] == 1.0f && t[4] == 0.0f && t[5] == 0.0f;
+            if (hwotf__paint_fill(p, leaf, &fill) == hwotf__fill_draw) sink->fill_glyph(sink->user, glyph, identity ? HWOTF_NULL : t, &fill);
+        }
+        else
+        {
+            sink->push_clip_glyph(sink->user, glyph);
+            result = hwotf__paint_run(p, child);
+            sink->pop_clip(sink->user);
+        }
+    }
+    else if (format == 11u) result = hwotf__paint_glyph_root(p, hwotf__u16(f, at + 1u));
+    else if (hwotf__paint_transform(p, at, m, &child))
+    {
+        sink->push_transform(sink->user, m);
+        result = hwotf__paint_run(p, child);
+        sink->pop_transform(sink->user);
+    }
+    else if (format == 32u)
+    {
+        const hwotf_size source = at + hwotf__u24(f, at + 1u);
+        const hwotf_u32 mode = hwotf__u8(f, at + 4u);
+        const hwotf_size backdrop = at + hwotf__u24(f, at + 5u);
+        sink->push_group(sink->user, hwotf_composite_src_over);
+        result = hwotf__paint_run(p, backdrop);
+        if (result == hwotf_ok)
+        {
+            sink->push_group(sink->user, mode <= hwotf_composite_luminosity ? (hwotf_composite)mode : hwotf_composite_src_over);
+            result = hwotf__paint_run(p, source);
+            sink->pop_group(sink->user);
+        }
+        sink->pop_group(sink->user);
+    }
+    // unknown formats (newer versions) draw nothing
+    p->depth--;
+    return result;
+}
+
+HWOTF_EXPORT hwotf_result hwotf_glyph_paint(const hwotf_font * font, const float * coords, hwotf_u32 glyph,
+    const hwotf_paint_options * options, const hwotf_paint_sink * sink)
+{
+    static const hwotf_paint_options defaults = { .foreground = { 0.0f, 0.0f, 0.0f, 1.0f } };
+    hwotf__paint p;
+    hwotf__paint_init(&p, font, coords);
+    p.options = options != HWOTF_NULL ? options : &defaults;
+    p.sink = sink;
+    if (hwotf__paint_root(&p, glyph) != 0u) return hwotf__paint_glyph_root(&p, glyph);
+
+    hwotf_u32 first, count;
+    if (!hwotf__colr_v0(&p, glyph, &first, &count)) return hwotf_unsupported;
+    const hwotf_size layers = p.colr + hwotf__u32(font, p.colr + 8u);
+    const hwotf_u32 layers_n = hwotf__u16(font, p.colr + 12u);
+    if ((hwotf_size)first + count > layers_n) return hwotf_error;
+    for (hwotf_u32 i = 0; i < count; i++)
+    {
+        const hwotf_size layer = layers + 4u * ((hwotf_size)first + i);
+        const hwotf_fill fill = { .kind = hwotf_fill_solid, .color = hwotf__paint_color(&p, hwotf__u16(font, layer + 2u), 1.0f) };
+        const hwotf_u32 layer_glyph = hwotf__u16(font, layer);
+        if (sink->fill_glyph != HWOTF_NULL) sink->fill_glyph(sink->user, layer_glyph, HWOTF_NULL, &fill);
+        else
+        {
+            sink->push_clip_glyph(sink->user, layer_glyph);
+            sink->fill(sink->user, &fill);
+            sink->pop_clip(sink->user);
+        }
+    }
+    return hwotf_ok;
+}
+
+// the box of a paint's glyphs (their glyf/CFF boxes through the transforms)
+typedef struct hwotf__bounds
+{
+    const hwotf_font * font;
+    const float * coords;
+    float stack[HWOTF_MAX_PAINT_DEPTH][6];
+    hwotf_u32 depth;
+    hwotf_box box;
+    hwotf_bool any;
+} hwotf__bounds;
+
+static void hwotf__bounds_glyph(hwotf__bounds * b, hwotf_u32 glyph)
+{
+    hwotf_box g;
+    double buffer[2048];
+    if (hwotf_glyph_box(b->font, b->coords, glyph, sizeof(buffer), buffer, HWOTF_NULL, &g) != hwotf_ok &&
+        hwotf_glyph_box(b->font, HWOTF_NULL, glyph, 0, HWOTF_NULL, HWOTF_NULL, &g) != hwotf_ok) return;
+    if (g.x0 >= g.x1 && g.y0 >= g.y1) return;
+    const float * m = b->stack[b->depth];
+    const float xs[2] = { g.x0, g.x1 }, ys[2] = { g.y0, g.y1 };
+    for (int i = 0; i < 4; i++)
+    {
+        const float x = xs[i & 1], y = ys[i >> 1];
+        const float tx = m[0] * x + m[2] * y + m[4], ty = m[1] * x + m[3] * y + m[5];
+        if (!b->any || tx < b->box.x0) b->box.x0 = tx;
+        if (!b->any || ty < b->box.y0) b->box.y0 = ty;
+        if (!b->any || tx > b->box.x1) b->box.x1 = tx;
+        if (!b->any || ty > b->box.y1) b->box.y1 = ty;
+        b->any = hwotf_true;
+    }
+}
+
+static void hwotf__bounds_push(void * user, const float * m)
+{
+    hwotf__bounds * b = user;
+    if (b->depth + 1u >= HWOTF_MAX_PAINT_DEPTH) return;
+    for (int i = 0; i < 6; i++) b->stack[b->depth + 1u][i] = b->stack[b->depth][i];
+    hwotf__transform_mul(b->stack[b->depth + 1u], m);
+    b->depth++;
+}
+static void hwotf__bounds_pop(void * user) { hwotf__bounds * b = user; if (b->depth > 0u) b->depth--; }
+static void hwotf__bounds_clip_glyph(void * user, hwotf_u32 glyph) { hwotf__bounds_glyph(user, glyph); }
+static void hwotf__bounds_clip_box(void * user, const hwotf_box * box) { (void)user; (void)box; }
+static void hwotf__bounds_nothing(void * user) { (void)user; }
+static void hwotf__bounds_group(void * user, hwotf_composite mode) { (void)user; (void)mode; }
+static void hwotf__bounds_fill(void * user, const hwotf_fill * fill) { (void)user; (void)fill; }
+static void hwotf__bounds_fill_glyph(void * user, hwotf_u32 glyph, const float * t, const hwotf_fill * fill)
+{
+    (void)fill;
+    (void)t;
+    hwotf__bounds_glyph(user, glyph);
+}
+
+HWOTF_EXPORT hwotf_result hwotf_glyph_paint_box(const hwotf_font * font, const float * coords, hwotf_u32 glyph, hwotf_box * box)
+{
+    hwotf__paint p;
+    hwotf__paint_init(&p, font, coords);
+    hwotf_bool clipped;
+    if (hwotf__paint_root(&p, glyph) != 0u)
+    {
+        hwotf__clip_box(&p, glyph, &clipped, box);
+        if (clipped) return hwotf_ok;
+    }
+    else if (!hwotf_glyph_has_color(font, glyph)) return hwotf_unsupported;
+
+    hwotf__bounds b = { .font = font, .coords = coords };
+    b.stack[0][0] = 1.0f; b.stack[0][3] = 1.0f;
+    const hwotf_paint_sink sink = {
+        .user = &b, .push_transform = hwotf__bounds_push, .pop_transform = hwotf__bounds_pop,
+        .push_clip_glyph = hwotf__bounds_clip_glyph, .push_clip_box = hwotf__bounds_clip_box, .pop_clip = hwotf__bounds_nothing,
+        .push_group = hwotf__bounds_group, .pop_group = hwotf__bounds_nothing, .fill = hwotf__bounds_fill,
+        .fill_glyph = hwotf__bounds_fill_glyph,
+    };
+    const hwotf_result result = hwotf_glyph_paint(font, coords, glyph, HWOTF_NULL, &sink);
+    if (result != hwotf_ok) return result;
+    *box = b.any ? b.box : (hwotf_box){0};
     return hwotf_ok;
 }
 
