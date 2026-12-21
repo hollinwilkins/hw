@@ -68,15 +68,22 @@ PREFIX SUM
             the same scan over the first min(*count, capacity) inputs, with
             count in device memory, read when the kernels run, so a kernel
             before it can choose n without the host waiting. The launches
-            are sized by n, through dispatch (one koi_dispatch_indirect_args
-            of scratch, in a buffer none of the other arguments are in:
-            WebGPU forbids binding a dispatch's indirect buffer to it);
-            reduced holds NAME_prefix_groups_n(capacity) monoids.
+            are sized by n, through dispatch (three
+            koi_dispatch_indirect_args of scratch, in a buffer none of the
+            other arguments are in: WebGPU forbids binding a dispatch's
+            indirect buffer to it); reduced holds
+            NAME_prefix_groups_n(capacity) monoids.
         KOI_ALGO_MONOID NAME_prefix_sum_sequential(inputs, monoids, n)
             the same exclusive scan as a host loop over host memory; returns
             the total. monoids may be NULL to only compute the total.
         kernels NAME_prefix_reduce, NAME_prefix_scan_reduced, NAME_prefix_scan,
-            NAME_prefix_setup and the _indirect versions of the first three
+            NAME_prefix_scan_single, NAME_prefix_setup and the _indirect
+            versions of the first four
+
+    Up to KOI_ALGO_SCAN_SINGLE_GROUPS workgroups of inputs (default 4) are
+    scanned by one workgroup in one launch, looping over them with a carry,
+    rather than by three launches: past a few workgroups the launches cost
+    more than the loop. The indirect scan picks on the device.
 
         with KOI_ALGO_PREFIX_SUM_U8_TAG, in the declaration (__host__ __device__):
         unsigned NAME_prefix_tag_words_n(unsigned tags_n)
@@ -182,6 +189,11 @@ COMPILING & LINKING
 // koi checks maxComputeWorkgroupsPerDimension at launch
 #ifndef KOI_ALGO_MAX_GROUPS
 #   define KOI_ALGO_MAX_GROUPS 65535u
+#endif
+
+// scans of up to this many workgroups of inputs are one launch (see above)
+#ifndef KOI_ALGO_SCAN_SINGLE_GROUPS
+#   define KOI_ALGO_SCAN_SINGLE_GROUPS 4u
 #endif
 
 #define KOI_ALGO_CONCAT_RAW(a, b) a##_##b
@@ -436,6 +448,47 @@ void KOI_ALGO_NAME_(prefix_scan)(
     KOI_ALGO_NAME_(prefix_scan_body)(sh, inputs, reduced, monoids, n);
 }
 
+// monoids[i] = the inputs before i, by one workgroup looping over them in
+// chunks with a carry
+__device__ static void KOI_ALGO_NAME_(prefix_scan_single_body)(
+    KOI_ALGO_MONOID * const sh,
+    const KOI_ALGO_INPUT * const inputs,
+    KOI_ALGO_MONOID * const monoids,
+    const unsigned n
+)
+{
+    const unsigned l = koi_local_index;
+    KOI_ALGO_MONOID carry = KOI_ALGO_IDENTITY();
+
+    for (unsigned base = 0u; base < n; base += KOI_ALGO_WORKGROUP_SIZE)
+    {
+        const unsigned i = base + l;
+        KOI_ALGO_NAME_(prefix_workgroup_scan)(
+            sh,
+            i < n ? KOI_ALGO_FROM_INPUT(inputs[i], i) : KOI_ALGO_IDENTITY()
+        );
+
+        const KOI_ALGO_MONOID exclusive = l > 0u ? sh[l - 1u] : KOI_ALGO_IDENTITY();
+        if (i < n) monoids[i] = KOI_ALGO_COMBINE(carry, exclusive);
+
+        carry = KOI_ALGO_COMBINE(carry, sh[KOI_ALGO_WORKGROUP_SIZE - 1u]);
+
+        // everyone has read sh before the next chunk overwrites it
+        koi_workgroup_barrier();
+    }
+}
+
+__compute__ koi_workgroup_size(KOI_ALGO_WORKGROUP_SIZE, 1, 1)
+void KOI_ALGO_NAME_(prefix_scan_single)(
+    const KOI_ALGO_INPUT * const inputs,
+    KOI_ALGO_MONOID * const monoids,
+    const unsigned n
+)
+{
+    __workgroup__ KOI_ALGO_MONOID sh[KOI_ALGO_WORKGROUP_SIZE];
+    KOI_ALGO_NAME_(prefix_scan_single_body)(sh, inputs, monoids, n);
+}
+
 // the indirect scan's kernels read n from count, capped at capacity
 __device__ static unsigned KOI_ALGO_NAME_(prefix_count)(const unsigned * const count, const unsigned capacity)
 {
@@ -443,6 +496,9 @@ __device__ static unsigned KOI_ALGO_NAME_(prefix_count)(const unsigned * const c
     return n < capacity ? n : capacity;
 }
 
+// dispatch[0]: the three-launch scan's workgroups (none when it's one
+// launch); dispatch[1]: its scan_reduced's one; dispatch[2]: the one-launch
+// scan's one
 __compute__ koi_workgroup_size(1, 1, 1)
 void KOI_ALGO_NAME_(prefix_setup)(
     const unsigned * const count,
@@ -450,9 +506,17 @@ void KOI_ALGO_NAME_(prefix_setup)(
     const unsigned capacity
 )
 {
-    dispatch[0] = koi_algo_groups_for(KOI_ALGO_NAME_(prefix_count)(count, capacity), KOI_ALGO_WORKGROUP_SIZE);
+    const unsigned groups = koi_algo_groups_for(KOI_ALGO_NAME_(prefix_count)(count, capacity), KOI_ALGO_WORKGROUP_SIZE);
+    const unsigned single = groups <= KOI_ALGO_SCAN_SINGLE_GROUPS ? 1u : 0u;
+    dispatch[0] = single != 0u ? 0u : groups;
     dispatch[1] = 1u;
     dispatch[2] = 1u;
+    dispatch[3] = 1u - single;
+    dispatch[4] = 1u;
+    dispatch[5] = 1u;
+    dispatch[6] = single;
+    dispatch[7] = 1u;
+    dispatch[8] = 1u;
 }
 
 __compute__ koi_workgroup_size(KOI_ALGO_WORKGROUP_SIZE, 1, 1)
@@ -480,6 +544,18 @@ void KOI_ALGO_NAME_(prefix_scan_reduced_indirect)(
         reduced,
         koi_algo_groups_for(KOI_ALGO_NAME_(prefix_count)(count, capacity), KOI_ALGO_WORKGROUP_SIZE)
     );
+}
+
+__compute__ koi_workgroup_size(KOI_ALGO_WORKGROUP_SIZE, 1, 1)
+void KOI_ALGO_NAME_(prefix_scan_single_indirect)(
+    const KOI_ALGO_INPUT * const inputs,
+    KOI_ALGO_MONOID * const monoids,
+    const unsigned * const count,
+    const unsigned capacity
+)
+{
+    __workgroup__ KOI_ALGO_MONOID sh[KOI_ALGO_WORKGROUP_SIZE];
+    KOI_ALGO_NAME_(prefix_scan_single_body)(sh, inputs, monoids, KOI_ALGO_NAME_(prefix_count)(count, capacity));
 }
 
 __compute__ koi_workgroup_size(KOI_ALGO_WORKGROUP_SIZE, 1, 1)
@@ -511,6 +587,11 @@ KOI_ALGO_EXPORT koi_result KOI_ALGO_NAME_(prefix_sum)(
 
     const unsigned groups_n = KOI_ALGO_NAME_(prefix_groups_n)(n);
     if (groups_n > KOI_ALGO_MAX_GROUPS) return KOI_ERROR_LIMIT_EXCEEDED;
+
+    if (groups_n <= KOI_ALGO_SCAN_SINGLE_GROUPS)
+    {
+        return KOI_ALGO_LAUNCH(KOI_ALGO_NAME_(prefix_scan_single), koi_dim3_make(1, 1, 1), inputs, monoids, n);
+    }
 
     const koi_dim3 groups = koi_dim3_make(groups_n, 1, 1);
     koi_result result;
@@ -548,15 +629,21 @@ KOI_ALGO_EXPORT koi_result KOI_ALGO_NAME_(prefix_sum_indirect)(
     );
     if (result != KOI_SUCCESS) return result;
 
-    result = KOI_ALGO_LAUNCH(
-        KOI_ALGO_NAME_(prefix_scan_reduced_indirect), koi_dim3_make(1, 1, 1),
+    result = KOI_ALGO_LAUNCH_INDIRECT(
+        KOI_ALGO_NAME_(prefix_scan_reduced_indirect), dispatch + 1,
         reduced, count, capacity
     );
     if (result != KOI_SUCCESS) return result;
 
-    return KOI_ALGO_LAUNCH_INDIRECT(
+    result = KOI_ALGO_LAUNCH_INDIRECT(
         KOI_ALGO_NAME_(prefix_scan_indirect), dispatch,
         inputs, reduced, monoids, count, capacity
+    );
+    if (result != KOI_SUCCESS) return result;
+
+    return KOI_ALGO_LAUNCH_INDIRECT(
+        KOI_ALGO_NAME_(prefix_scan_single_indirect), dispatch + 2,
+        inputs, monoids, count, capacity
     );
 }
 
