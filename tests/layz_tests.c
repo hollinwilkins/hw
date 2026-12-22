@@ -1,7 +1,11 @@
-#include "check.h"
+#include "unity.h"
+#include "unity_internals.h"
 
 #define LAYZ_IMPLEMENTATION
 #include "layz.h"
+
+void setUp(void) {}
+void tearDown(void) {}
 
 // layz.h: sizing (fit, grow, fixed, percent, limits, shrinking), measured
 // content, alignment, clips and scrolling, floating nodes and the tree's
