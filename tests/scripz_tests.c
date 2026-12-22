@@ -242,6 +242,35 @@ static void test_paragraphs(void)
     scripz_text_deinit_alloc(text, &mems_system_allocator);
 }
 
+// A flow out of room (its buffer enough to shape, not to wrap into many
+// lines) leaves its text in error and lineless: nothing to display, no line
+// of an earlier flow; built again in more, it flows.
+static void test_flow_out_of_room(void)
+{
+    const char * const words = "aa bb cc dd ee ff gg hh ii jj kk ll mm nn oo pp qq rr ss tt";
+    int tried = 0;
+    for (scripz_size capacity = 1024; capacity < (1u << 16) && tried == 0; capacity += 64)
+    {
+        scripz_text * text = NULL;
+        TEST_ASSERT_EQUAL(scripz_ok, scripz_text_init_alloc(&text, capacity, &mems_system_allocator));
+        TEST_ASSERT_EQUAL(scripz_ok, scripz_begin(sz, text));
+        scripz_set_family(sz, "IBM Plex Mono");
+        scripz_write(sz, words);
+        if (scripz_end(sz) == scripz_ok && scripz_text_flow(text, 100000.0f) == scripz_ok && scripz_text_flow(text, 10.0f) != scripz_ok)
+        {
+            tried = 1;
+            TEST_ASSERT_NULL(scripz_text_get_line(text, 0));
+            float w, h;
+            TEST_ASSERT_NOT_EQUAL(scripz_ok, scripz_text_measure(text, &w, &h));
+            TEST_ASSERT_NOT_EQUAL(scripz_ok, scripz_display_iter_begin(iter, text, scripz_align_left));
+            scripz_display d;
+            TEST_ASSERT_FALSE(scripz_display_iter_next(iter, &d));
+        }
+        scripz_text_deinit_alloc(text, &mems_system_allocator);
+    }
+    TEST_ASSERT_EQUAL_INT(1, tried);
+}
+
 static void test_too_many_variations(void)
 {
     scripz_text * text = text_new();
@@ -380,6 +409,7 @@ int main(void)
     RUN_TEST(test_variation_coordinates);
     RUN_TEST(test_static_fonts_have_no_coordinates);
     RUN_TEST(test_paragraphs);
+    RUN_TEST(test_flow_out_of_room);
     RUN_TEST(test_too_many_variations);
     RUN_TEST(test_instance_ids);
     RUN_TEST(test_instance_slots_reused);

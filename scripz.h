@@ -496,6 +496,8 @@ API DOCUMENTATION
         )
             Begins iterating a text buffer for display.
             Align determines how to align the text within the text container.
+            A text in error (its last build or flow failed, as one out of
+            room) returns its error and displays nothing.
 
         scripz_bool scripz_display_iter_next(
             scripz_display_iter * iter,             // display iterator
@@ -4551,8 +4553,11 @@ SCRIPZ_EXPORT void scripz_text_reset(scripz_text * const text)
 {
     text->len = 0;
     text->paragraphs_len = 0;
+    text->runs_len = 0;
     text->segments_len = 0;
+    text->lines_len = 0;
     text->glyphs_len = 0;
+    text->width = text->height = 0.0f;
 }
 
 SCRIPZ_EXPORT void * scripz_text_get_userdata(scripz_text * const text)
@@ -4989,24 +4994,20 @@ static scripz_result scripz__flow_push(
     return scripz_ok;
 }
 
-SCRIPZ_EXPORT scripz_result scripz_text_flow2(
+static scripz_result scripz__text_flow(
     scripz_text * text,
     float width,
     const scripz_flow_options * options
 )
 {
-    SCRIPZ_GUARD(text);
-
     const scripz_flow_options options2 = options == SCRIPZ_NULL ? (scripz_flow_options){0} : *options;
 
     scripz_u32 * indices;
     scripz__text_writer writer;
     scripz__text_writer_init(&writer, text);
-    if (scripz__text_writer_begin_flow(
-        &writer,
-        &options2,
-        &indices
-    ) != scripz_ok) SCRIPZ_SET_ERROR(text, scripz_error);
+    // (out of room: scripz_alloc, as the rest of a flow says it)
+    const scripz_result begun = scripz__text_writer_begin_flow(&writer, &options2, &indices);
+    if (begun != scripz_ok) SCRIPZ_SET_ERROR(text, begun);
 
     const float container_width = width <= 0.0f ? SCRIPZ_UNBOUNDED_WIDTH : width;
 
@@ -5288,6 +5289,26 @@ SCRIPZ_EXPORT scripz_result scripz_text_flow2(
     return scripz_ok;
 }
 
+// a flow that fails (out of room part way, its error returned from deep
+// in it) leaves its text in error and without lines: none half written,
+// none of an earlier flow's left pointing into what it overwrote
+SCRIPZ_EXPORT scripz_result scripz_text_flow2(
+    scripz_text * text,
+    float width,
+    const scripz_flow_options * options
+)
+{
+    SCRIPZ_GUARD(text);
+    const scripz_result result = scripz__text_flow(text, width, options);
+    if (result != scripz_ok)
+    {
+        text->lines_len = 0;
+        text->segments_len = 0;
+        text->last_error = result;
+    }
+    return result;
+}
+
 SCRIPZ_EXPORT scripz_result scripz_text_measure(
     const scripz_text * const text,
     float * const width,
@@ -5494,6 +5515,14 @@ SCRIPZ_EXPORT scripz_result scripz_display_iter_begin(
         .align = align,
     };
     scripz__iter_init(&iter->iter, text);
+
+    // (a text in error, as one whose flow ran out of room, has nothing to
+    // display: its lines may be counted but not written)
+    if (text->last_error != scripz_ok)
+    {
+        iter->state = scripz__display_iter_state_done;
+        return text->last_error;
+    }
 
     return scripz_ok;
 }
