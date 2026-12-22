@@ -35,9 +35,10 @@ CONFIGURATION
     HWSIMD_MAXF           - override fmaxf
     HWSIMD_MINF           - override fminf
     HWSIMD_FABSF          - override fabsf, required when setting HWSIMD_NO_CRT
+    HWSIMD_MEMCPY         - override memcpy (a byte loop with HWSIMD_NO_CRT)
 */
 
-#ifndef HSWIMD_NO_CRT
+#ifndef HWSIMD_NO_CRT
 #   include <assert.h>
 #   include <math.h>
 #   include <string.h>
@@ -95,11 +96,17 @@ CONFIGURATION
 #       endif
 #   endif
 #   ifndef HWSIMD_MEMCPY
-#       define HSWIMD_MEMCPY(dst, src, size) memcpy(dst, src, size)
+#       define HWSIMD_MEMCPY(dst, src, size) memcpy(dst, src, size)
 #   endif
 #else
 #   ifndef HWSIMD_ASSERT
 #       define HWSIMD_ASSERT(condition) ((void)condition)
+#   endif
+#   ifndef HWSIMD_MEMCPY
+HWSIMD_INLINE void hwsimd__memcpy(void * const dst, const void * const src, const unsigned long size) {
+    for (unsigned long i = 0; i < size; i++) ((unsigned char *)dst)[i] = ((const unsigned char *)src)[i];
+}
+#       define HWSIMD_MEMCPY(dst, src, size) hwsimd__memcpy(dst, src, size)
 #   endif
 #endif
 
@@ -161,7 +168,7 @@ extern "C" {
 HWSIMD_INLINE hwsimd_u16 hwsimd_float_to_half(float value)
 {
     hwsimd_u32 x;
-    HSWIMD_MEMCPY(&x, &value, 4);
+    HWSIMD_MEMCPY(&x, &value, 4);
     const hwsimd_u32 sign = (x >> 16) & 0x8000u;
     const hwsimd_u32 abs = x & 0x7FFFFFFFu;
 
@@ -223,7 +230,7 @@ HWSIMD_INLINE float hwsimd_half_to_float(hwsimd_u16 value)
     }
 
     float result;
-    HSWIMD_MEMCPY(&result, &x, 4);
+    HWSIMD_MEMCPY(&result, &x, 4);
     return result;
 }
 
