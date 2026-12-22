@@ -26,7 +26,7 @@ COMPILING & LINKING
     This library is entirely made of inline functions. Just include this file!
 
 CONFIGURATION
-    HWSIMD_ENABLED     - enable SIMD intrinsics, auto-detects NEON/WASM/SSE
+    HWSIMD_ENABLED     - enable SIMD intrinsics, auto-detects NEON/WASM/SSE4.1
     HWSIMD_STATIC         - make all symbols static
     HWSIMD_NO_CRT         - disable all C standard library dependencies
     HWSIMD_NO_ASSERT      - disable HWSIMD_ASSERT checks
@@ -132,12 +132,15 @@ extern "C" {
 #if defined(HWSIMD_NEON)
     typedef float16x4_t hwsimd_f16x4;
     typedef float32x4_t hwsimd_f32x4;
+    typedef uint32x4_t hwsimd_u32x4;
 #elif defined(HWSIMD_WASM)
     typedef v128_t hwsimd_f32x4;
     typedef v128_t hwsimd_f16x4;
+    typedef v128_t hwsimd_u32x4;
 #elif defined(HWSIMD_SSE)
     typedef __m128 hwsimd_f32x4;
     typedef __m128i hwsimd_f16x4;
+    typedef __m128i hwsimd_u32x4;
 #else
     typedef struct hwsimd_f32x4
     {
@@ -148,6 +151,11 @@ extern "C" {
     {
         hwsimd_u16 v[4];
     } hwsimd_f16x4;
+
+    typedef struct hwsimd_u32x4
+    {
+        hwsimd_u32 v[4];
+    } hwsimd_u32x4;
 #endif
 
 HWSIMD_INLINE hwsimd_u16 hwsimd_float_to_half(float value)
@@ -307,7 +315,7 @@ HWSIMD_INLINE hwsimd_f32x4 hwsimd_f32x4_abs(const hwsimd_f32x4 a) { return (hwsi
 HWSIMD_INLINE hwsimd_f32x4 hwsimd_f32x4_floor(const hwsimd_f32x4 a) { return (hwsimd_f32x4)_mm_floor_ps(a); }
 
 HWSIMD_INLINE hwsimd_f16x4 hwsimd_f16x4_load(const hwsimd_u16 p[4]) { return _mm_loadl_epi64((const __m128i *)p); }
-HWSIMD_INLINE void hwsimd_f16x4_store(hwsimd_u16 p[4], const hwsimd_f16x4 v) { _mm_storel_epi64((__m128 *)p, v); }
+HWSIMD_INLINE void hwsimd_f16x4_store(hwsimd_u16 p[4], const hwsimd_f16x4 v) { _mm_storel_epi64((__m128i *)p, v); }
 
 #else
 
@@ -463,6 +471,124 @@ HWSIMD_INLINE void hwsimd_f16x4_store(hwsimd_u16 p[4], const hwsimd_f16x4 v)
 }
 
 #endif
+
+// 32-bit unsigned integer lanes: arithmetic wraps, mul keeps the low 32 bits,
+// loadu reads 16 bytes at any alignment (lanes little-endian)
+
+#if defined(HWSIMD_NEON)
+
+HWSIMD_INLINE hwsimd_u32x4 hwsimd_u32x4_loadu(const void * p) { return vreinterpretq_u32_u8(vld1q_u8((const uint8_t *)p)); }
+HWSIMD_INLINE void hwsimd_u32x4_store(hwsimd_u32 p[4], const hwsimd_u32x4 v) { vst1q_u32(p, v); }
+HWSIMD_INLINE hwsimd_u32x4 hwsimd_u32x4_splat(const hwsimd_u32 s) { return vdupq_n_u32(s); }
+HWSIMD_INLINE hwsimd_u32x4 hwsimd_u32x4_set(const hwsimd_u32 a, const hwsimd_u32 b, const hwsimd_u32 c, const hwsimd_u32 d) { return (hwsimd_u32x4){ a, b, c, d }; }
+HWSIMD_INLINE hwsimd_u32x4 hwsimd_u32x4_add(const hwsimd_u32x4 a, const hwsimd_u32x4 b) { return vaddq_u32(a, b); }
+HWSIMD_INLINE hwsimd_u32x4 hwsimd_u32x4_mul(const hwsimd_u32x4 a, const hwsimd_u32x4 b) { return vmulq_u32(a, b); }
+HWSIMD_INLINE hwsimd_u32x4 hwsimd_u32x4_xor(const hwsimd_u32x4 a, const hwsimd_u32x4 b) { return veorq_u32(a, b); }
+HWSIMD_INLINE hwsimd_u32x4 hwsimd_u32x4_or(const hwsimd_u32x4 a, const hwsimd_u32x4 b) { return vorrq_u32(a, b); }
+HWSIMD_INLINE hwsimd_u32x4 hwsimd_u32x4_shl(const hwsimd_u32x4 a, const int n) { return vshlq_u32(a, vdupq_n_s32(n)); }
+HWSIMD_INLINE hwsimd_u32x4 hwsimd_u32x4_shr(const hwsimd_u32x4 a, const int n) { return vshlq_u32(a, vdupq_n_s32(-n)); }
+
+#elif defined(HWSIMD_WASM)
+
+HWSIMD_INLINE hwsimd_u32x4 hwsimd_u32x4_loadu(const void * p) { return wasm_v128_load(p); }
+HWSIMD_INLINE void hwsimd_u32x4_store(hwsimd_u32 p[4], const hwsimd_u32x4 v) { wasm_v128_store(p, v); }
+HWSIMD_INLINE hwsimd_u32x4 hwsimd_u32x4_splat(const hwsimd_u32 s) { return wasm_u32x4_splat(s); }
+HWSIMD_INLINE hwsimd_u32x4 hwsimd_u32x4_set(const hwsimd_u32 a, const hwsimd_u32 b, const hwsimd_u32 c, const hwsimd_u32 d) { return wasm_u32x4_make(a, b, c, d); }
+HWSIMD_INLINE hwsimd_u32x4 hwsimd_u32x4_add(const hwsimd_u32x4 a, const hwsimd_u32x4 b) { return wasm_i32x4_add(a, b); }
+HWSIMD_INLINE hwsimd_u32x4 hwsimd_u32x4_mul(const hwsimd_u32x4 a, const hwsimd_u32x4 b) { return wasm_i32x4_mul(a, b); }
+HWSIMD_INLINE hwsimd_u32x4 hwsimd_u32x4_xor(const hwsimd_u32x4 a, const hwsimd_u32x4 b) { return wasm_v128_xor(a, b); }
+HWSIMD_INLINE hwsimd_u32x4 hwsimd_u32x4_or(const hwsimd_u32x4 a, const hwsimd_u32x4 b) { return wasm_v128_or(a, b); }
+HWSIMD_INLINE hwsimd_u32x4 hwsimd_u32x4_shl(const hwsimd_u32x4 a, const int n) { return wasm_i32x4_shl(a, (uint32_t)n); }
+HWSIMD_INLINE hwsimd_u32x4 hwsimd_u32x4_shr(const hwsimd_u32x4 a, const int n) { return wasm_u32x4_shr(a, (uint32_t)n); }
+
+#elif defined(HWSIMD_SSE)
+
+HWSIMD_INLINE hwsimd_u32x4 hwsimd_u32x4_loadu(const void * p) { return _mm_loadu_si128((const __m128i *)p); }
+HWSIMD_INLINE void hwsimd_u32x4_store(hwsimd_u32 p[4], const hwsimd_u32x4 v) { _mm_storeu_si128((__m128i *)p, v); }
+HWSIMD_INLINE hwsimd_u32x4 hwsimd_u32x4_splat(const hwsimd_u32 s) { return _mm_set1_epi32((int)s); }
+HWSIMD_INLINE hwsimd_u32x4 hwsimd_u32x4_set(const hwsimd_u32 a, const hwsimd_u32 b, const hwsimd_u32 c, const hwsimd_u32 d) { return _mm_setr_epi32((int)a, (int)b, (int)c, (int)d); }
+HWSIMD_INLINE hwsimd_u32x4 hwsimd_u32x4_add(const hwsimd_u32x4 a, const hwsimd_u32x4 b) { return _mm_add_epi32(a, b); }
+HWSIMD_INLINE hwsimd_u32x4 hwsimd_u32x4_mul(const hwsimd_u32x4 a, const hwsimd_u32x4 b) { return _mm_mullo_epi32(a, b); }
+HWSIMD_INLINE hwsimd_u32x4 hwsimd_u32x4_xor(const hwsimd_u32x4 a, const hwsimd_u32x4 b) { return _mm_xor_si128(a, b); }
+HWSIMD_INLINE hwsimd_u32x4 hwsimd_u32x4_or(const hwsimd_u32x4 a, const hwsimd_u32x4 b) { return _mm_or_si128(a, b); }
+HWSIMD_INLINE hwsimd_u32x4 hwsimd_u32x4_shl(const hwsimd_u32x4 a, const int n) { return _mm_sll_epi32(a, _mm_cvtsi32_si128(n)); }
+HWSIMD_INLINE hwsimd_u32x4 hwsimd_u32x4_shr(const hwsimd_u32x4 a, const int n) { return _mm_srl_epi32(a, _mm_cvtsi32_si128(n)); }
+
+#else
+
+HWSIMD_INLINE hwsimd_u32x4 hwsimd_u32x4_loadu(const void * p) {
+    const unsigned char * const b = (const unsigned char *)p;
+    hwsimd_u32x4 r;
+    for (int i = 0; i < 4; i++) {
+        r.v[i] = (hwsimd_u32)b[i * 4] | (hwsimd_u32)b[i * 4 + 1] << 8 | (hwsimd_u32)b[i * 4 + 2] << 16 | (hwsimd_u32)b[i * 4 + 3] << 24;
+    }
+    return r;
+}
+HWSIMD_INLINE void hwsimd_u32x4_store(hwsimd_u32 p[4], const hwsimd_u32x4 v) { for (int i = 0; i < 4; i++) p[i] = v.v[i]; }
+HWSIMD_INLINE hwsimd_u32x4 hwsimd_u32x4_splat(const hwsimd_u32 s) { return (hwsimd_u32x4){ .v = { s, s, s, s } }; }
+HWSIMD_INLINE hwsimd_u32x4 hwsimd_u32x4_set(const hwsimd_u32 a, const hwsimd_u32 b, const hwsimd_u32 c, const hwsimd_u32 d) { return (hwsimd_u32x4){ .v = { a, b, c, d } }; }
+HWSIMD_INLINE hwsimd_u32x4 hwsimd_u32x4_add(const hwsimd_u32x4 a, const hwsimd_u32x4 b) {
+    hwsimd_u32x4 r; for (int i = 0; i < 4; i++) r.v[i] = a.v[i] + b.v[i]; return r;
+}
+HWSIMD_INLINE hwsimd_u32x4 hwsimd_u32x4_mul(const hwsimd_u32x4 a, const hwsimd_u32x4 b) {
+    hwsimd_u32x4 r; for (int i = 0; i < 4; i++) r.v[i] = a.v[i] * b.v[i]; return r;
+}
+HWSIMD_INLINE hwsimd_u32x4 hwsimd_u32x4_xor(const hwsimd_u32x4 a, const hwsimd_u32x4 b) {
+    hwsimd_u32x4 r; for (int i = 0; i < 4; i++) r.v[i] = a.v[i] ^ b.v[i]; return r;
+}
+HWSIMD_INLINE hwsimd_u32x4 hwsimd_u32x4_or(const hwsimd_u32x4 a, const hwsimd_u32x4 b) {
+    hwsimd_u32x4 r; for (int i = 0; i < 4; i++) r.v[i] = a.v[i] | b.v[i]; return r;
+}
+HWSIMD_INLINE hwsimd_u32x4 hwsimd_u32x4_shl(const hwsimd_u32x4 a, const int n) {
+    hwsimd_u32x4 r; for (int i = 0; i < 4; i++) r.v[i] = a.v[i] << n; return r;
+}
+HWSIMD_INLINE hwsimd_u32x4 hwsimd_u32x4_shr(const hwsimd_u32x4 a, const int n) {
+    hwsimd_u32x4 r; for (int i = 0; i < 4; i++) r.v[i] = a.v[i] >> n; return r;
+}
+
+#endif
+
+// n in 1..31
+HWSIMD_INLINE hwsimd_u32x4 hwsimd_u32x4_rotl(const hwsimd_u32x4 a, const int n) {
+    return hwsimd_u32x4_or(hwsimd_u32x4_shl(a, n), hwsimd_u32x4_shr(a, 32 - n));
+}
+
+HWSIMD_INLINE hwsimd_u32 hwsimd__hash_fmix(hwsimd_u32 h) {
+    h ^= h >> 16; h *= 0x85ebca6bu; h ^= h >> 13; h *= 0xc2b2ae35u;
+    return h ^ (h >> 16);
+}
+
+// one murmur3 round per lane: four words at a time
+HWSIMD_INLINE hwsimd_u32x4 hwsimd__hash_round(hwsimd_u32x4 acc, hwsimd_u32x4 k) {
+    k = hwsimd_u32x4_mul(k, hwsimd_u32x4_splat(0xcc9e2d51u));
+    k = hwsimd_u32x4_rotl(k, 15);
+    k = hwsimd_u32x4_mul(k, hwsimd_u32x4_splat(0x1b873593u));
+    acc = hwsimd_u32x4_rotl(hwsimd_u32x4_xor(acc, k), 13);
+    return hwsimd_u32x4_add(hwsimd_u32x4_mul(acc, hwsimd_u32x4_splat(5u)), hwsimd_u32x4_splat(0xe6546b64u));
+}
+
+// A 32-bit hash of len bytes (for hash tables: not cryptographic). Murmur3
+// rounds in four lanes, 16 bytes a step, the lanes mixed together at the end;
+// the same on every backend.
+HWSIMD_INLINE hwsimd_u32 hwsimd_hash32(const void * const data, const hwsimd_u32 len, const hwsimd_u32 seed) {
+    const unsigned char * const bytes = (const unsigned char *)data;
+    hwsimd_u32x4 acc = hwsimd_u32x4_set(seed, seed ^ 0x9e3779b9u, seed ^ 0x7f4a7c15u, seed ^ 0x94d049bbu);
+    hwsimd_u32 i = 0;
+    for (; i + 16u <= len; i += 16u) acc = hwsimd__hash_round(acc, hwsimd_u32x4_loadu(bytes + i));
+    if (i < len) {
+        unsigned char tail[16] = { 0 };
+        for (hwsimd_u32 j = 0; i + j < len; j++) tail[j] = bytes[i + j];
+        acc = hwsimd__hash_round(acc, hwsimd_u32x4_loadu(tail));
+    }
+    hwsimd_u32 lanes[4];
+    hwsimd_u32x4_store(lanes, acc);
+    hwsimd_u32 h = len;
+    for (int l = 0; l < 4; l++) {
+        h ^= lanes[l];
+        h = ((h << 13) | (h >> 19)) * 5u + 0xe6546b64u;
+    }
+    return hwsimd__hash_fmix(h);
+}
 
 // half floating point precision
 

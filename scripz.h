@@ -164,7 +164,7 @@ API DOCUMENTATION
         scripz_result scripz_api_init(
             scripz_api ** api,                  // builder api
             const scripz_options * options,     // builder options (memory sizing)
-            const scripz_fonts * fonts,         // fonts library
+            scripz_fonts * fonts,               // fonts library (its instance ids change)
             scripz_size buffer_len,             // length of `buffer` in bytes, 0 for "dry-run"
             void * buffer,                      // allocated buffer, SCRIPZ_NULL for "dry-run"
             scripz_size * required_size         // required `buffer_len` for the builder
@@ -176,7 +176,7 @@ API DOCUMENTATION
         scripz_result scripz_api_init_alloc(
             scripz_api ** api,                      // builder api
             const scripz_options * options,         // builder options
-            const scripz_fonts * fonts,             // fonts library
+            scripz_fonts * fonts,                   // fonts library (its instance ids change)
             const mems_allocator * allocator        // memory allocator
         )
             Places and initializes a builder API.
@@ -563,6 +563,8 @@ COMPILING & LINKING
             defaults to strncpy otherwise
         SCRIPZ_MEMCPY
             defaults to memcpy otherwise
+        SCRIPZ_MEMSET
+            defaults to memset otherwise, and to a byte loop without the CRT
         SCRIPZ_MEMCMP
             defaults to memcmp otherwise
         SCRIPZ_QSORT
@@ -816,6 +818,9 @@ EXAMPLES
 #   ifndef SCRIPZ_MEMCMP
 #       define SCRIPZ_MEMCMP(a, b, n) memcmp(a, b, n)
 #   endif
+#   ifndef SCRIPZ_MEMSET
+#       define SCRIPZ_MEMSET(dst, value, n) memset(dst, value, n)
+#   endif
 #   ifndef SCRIPZ_QSORT
 #       define SCRIPZ_QSORT(base, nel, width, compare) qsort(base, nel, width, compare)
 #   endif
@@ -836,6 +841,15 @@ EXAMPLES
 #       endif
 #   endif
 #else
+#   ifndef SCRIPZ_MEMSET
+SCRIPZ_INLINE void * scripz__memset(void * const dst, const int value, const scripz_size n)
+{
+    scripz_u8 * const bytes = (scripz_u8 *)dst;
+    for (scripz_size i = 0; i < n; i++) bytes[i] = (scripz_u8)value;
+    return dst;
+}
+#       define SCRIPZ_MEMSET(dst, value, n) scripz__memset(dst, value, n)
+#   endif
 #   ifndef SCRIPZ_ASSERT
 #       if defined(SCRIPZ_NO_ASSERT) || defined(NDEBUG)
 #           define SCRIPZ_ASSERT(condition) ((void)(condition))
@@ -1169,6 +1183,10 @@ typedef struct scripz_fonts_options
     // capacity for family names
     scripz_size names_capacity;
 
+    // maximum number of variable font instances (a font and its coordinates)
+    // with ids at once, at most 65535; when full, the oldest's slot is reused
+    scripz_size max_instances;
+
     // true if this options has already been initialized
     scripz_bool is_initialized;
 } scripz_fonts_options;
@@ -1271,6 +1289,11 @@ typedef struct scripz_run
     // axis_count is 0 for a font's default instance
     scripz_u32 axis_count;
     scripz_i16 coords[SCRIPZ_MAX_AXES];
+
+    // the font instance (font and coords): 0 for the default, else its id in
+    // the fonts (its slot + 1 | the slot's generation << 32); ids aren't
+    // reused, so equal ids are the same font and coords
+    scripz_u64 instance_id;
 } scripz_run;
 
 // a shaped glyph
@@ -1389,6 +1412,9 @@ typedef struct scripz_display_segment
     const scripz_i16 * coords;
     scripz_u32 axis_count;
 
+    // the run's font instance (scripz_run.instance_id): 0 for the default
+    scripz_u64 instance_id;
+
     // user-defined tag associated with this segment of text
     scripz_u32 tag;
 
@@ -1464,7 +1490,7 @@ SCRIPZ_EXPORT void scripz_options_init(scripz_options * options);
 SCRIPZ_EXPORT scripz_result scripz_api_init(
     scripz_api ** api,
     const scripz_options * options,
-    const scripz_fonts * fonts,
+    scripz_fonts * fonts,
     scripz_size buffer_len,
     void * buffer,
     scripz_size * required_size
@@ -1473,7 +1499,7 @@ SCRIPZ_EXPORT scripz_result scripz_api_init(
 SCRIPZ_EXPORT scripz_result scripz_api_init_alloc(
     scripz_api ** api,
     const scripz_options * options,
-    const scripz_fonts * fonts,
+    scripz_fonts * fonts,
     const mems_allocator * allocator
 );
 
@@ -1838,9 +1864,27 @@ typedef struct scripz__span
 #define HWDS_ITEM kbts_font *
 #include "hw_ds.h"
 
+// a variable font instance's slot: its font and coords, their hash, and the
+// slot's generation (bumped when it's reused, so its old ids stay unique)
+typedef struct scripz__instance
+{
+    scripz_u32 font_id;
+    scripz_u32 hash;
+    scripz_u32 generation;
+    scripz_i16 coords[SCRIPZ_MAX_AXES];
+} scripz__instance;
+
 struct scripz_fonts
 {
     scripz__fonts fonts;
+    // variable font instances (max_instances slots, the oldest reused when
+    // full) and an open-addressed index of them (slot + 1, 0 empty)
+    scripz__instance * instances;
+    scripz_u16 * instance_index;
+    scripz_u32 instance_index_mask;
+    scripz_u32 instances_len;
+    scripz_u32 instances_max;
+    scripz_u32 instances_next;
     scripz_u32 * fonts_lookup;
     scripz_u32 default_family;
     // if false, must sort fonts before
@@ -2053,7 +2097,7 @@ struct scripz_api
     mems_bump shape_bump;
     mems_bump spans_bump;
 
-    const scripz_fonts * fonts;
+    scripz_fonts * fonts;
     scripz__api_state state;
     scripz__api_font_state font_state;
     scripz__api_shape_state shape_state;
@@ -2345,7 +2389,7 @@ static scripz_result scripz__bidi_buffers_init(
 SCRIPZ_EXPORT scripz_result scripz_api_init(
     scripz_api ** const api,
     const scripz_options * const options,
-    const scripz_fonts * const fonts,
+    scripz_fonts * const fonts,
     const scripz_size buffer_len,
     void * const buffer,
     scripz_size * const required_size
@@ -2565,7 +2609,7 @@ SCRIPZ_EXPORT scripz_result scripz_api_init(
 SCRIPZ_EXPORT scripz_result scripz_api_init_alloc(
     scripz_api ** const api,
     const scripz_options * const options,
-    const scripz_fonts * const fonts,
+    scripz_fonts * const fonts,
     const mems_allocator * const allocator
 )
 {
@@ -3180,6 +3224,82 @@ static scripz_u32 scripz__font_variations(
     return axes;
 }
 
+// where the index holds slot (its probe ended there), or at an empty entry
+static scripz_u32 scripz__instance_index_find(const scripz_fonts * const fonts, const scripz_u32 hash, const scripz_u32 slot)
+{
+    scripz_u32 i = hash & fonts->instance_index_mask;
+    while (fonts->instance_index[i] != 0u && fonts->instance_index[i] != slot + 1u) i = (i + 1u) & fonts->instance_index_mask;
+    return i;
+}
+
+// slot's entry out of the index, the probes after it shifted back over the gap
+static void scripz__instance_index_remove(scripz_fonts * const fonts, const scripz_u32 slot)
+{
+    const scripz_u32 mask = fonts->instance_index_mask;
+    scripz_u32 gap = scripz__instance_index_find(fonts, fonts->instances[slot].hash, slot);
+    for (scripz_u32 i = (gap + 1u) & mask; fonts->instance_index[i] != 0u; i = (i + 1u) & mask)
+    {
+        const scripz_u32 home = fonts->instances[fonts->instance_index[i] - 1u].hash & mask;
+        // it moves into the gap unless its home lies after the gap, up to it
+        if (((i - home) & mask) >= ((i - gap) & mask))
+        {
+            fonts->instance_index[gap] = fonts->instance_index[i];
+            gap = i;
+        }
+    }
+    fonts->instance_index[gap] = 0u;
+}
+
+// A font and coords' instance id (0 for the default: all zero coords): its
+// slot + 1 | the slot's generation << 32. A new instance takes a free slot,
+// or the oldest one's when full.
+static scripz_u64 scripz__fonts_instance(scripz_fonts * const fonts, const scripz_u32 font_id, const scripz_i16 coords[SCRIPZ_MAX_AXES])
+{
+    scripz_bool any = scripz_false;
+    for (scripz_u32 a = 0; a < SCRIPZ_MAX_AXES; a++) any |= coords[a] != 0;
+    if (!any || fonts->instances_max == 0u) return 0u;
+
+    scripz_u32 hash = 0u;
+    hwds_jenkins32_update(&hash, &font_id, sizeof(font_id));
+    hwds_jenkins32_update(&hash, coords, sizeof(scripz_i16) * SCRIPZ_MAX_AXES);
+    const scripz_u32 mask = fonts->instance_index_mask;
+    scripz_u32 i = hash & mask;
+    for (; fonts->instance_index[i] != 0u; i = (i + 1u) & mask)
+    {
+        const scripz_u32 slot = fonts->instance_index[i] - 1u;
+        const scripz__instance * const instance = &fonts->instances[slot];
+        if (
+            instance->hash == hash && instance->font_id == font_id &&
+            SCRIPZ_MEMCMP(instance->coords, coords, sizeof(instance->coords)) == 0
+        )
+        {
+            return (scripz_u64)(slot + 1u) | (scripz_u64)instance->generation << 32;
+        }
+    }
+
+    scripz_u32 slot;
+    if (fonts->instances_len < fonts->instances_max)
+    {
+        slot = fonts->instances_len++;
+    }
+    else
+    {
+        slot = fonts->instances_next;
+        fonts->instances_next = (slot + 1u) % fonts->instances_max;
+        scripz__instance_index_remove(fonts, slot);
+        fonts->instances[slot].generation++;
+        // (the removal may have shifted an entry into this probe)
+        i = hash & mask;
+        while (fonts->instance_index[i] != 0u) i = (i + 1u) & mask;
+    }
+    scripz__instance * const instance = &fonts->instances[slot];
+    instance->font_id = font_id;
+    instance->hash = hash;
+    SCRIPZ_MEMCPY(instance->coords, coords, sizeof(instance->coords));
+    fonts->instance_index[i] = (scripz_u16)(slot + 1u);
+    return (scripz_u64)(slot + 1u) | (scripz_u64)instance->generation << 32;
+}
+
 static scripz_result scripz__flush_run(
     scripz_api * const api,
     const scripz__span * const span,
@@ -3285,6 +3405,7 @@ static scripz_result scripz__flush_run(
                     .axis_count = axis_count,
                 };
                 for (scripz_u32 a = 0; a < axis_count; a++) run.coords[a] = run_coords[a];
+                run.instance_id = scripz__fonts_instance(api->fonts, run.font_id, run.coords);
                 scripz__text_writer_begin_run(&api->writer, &run);
             }
 
@@ -3570,6 +3691,7 @@ static const scripz_glyph * scripz__get_indexed_glyph(
 #define SCRIPZ_FONTS_OPTIONS_DEFAULT_NAMES_CAPACITY (1024 * 1024)
 #define SCRIPZ_FONTS_OPTIONS_DEFAULT_MAX_FONTS 512
 #define SCRIPZ_FONTS_OPTIONS_DEFAULT_MAX_FAMILIES 32
+#define SCRIPZ_FONTS_OPTIONS_DEFAULT_MAX_INSTANCES 4096
 
 SCRIPZ_EXPORT void scripz_fonts_options_init(scripz_fonts_options * const options)
 {
@@ -3579,6 +3701,7 @@ SCRIPZ_EXPORT void scripz_fonts_options_init(scripz_fonts_options * const option
     options->names_capacity = options->names_capacity == 0 ? SCRIPZ_FONTS_OPTIONS_DEFAULT_NAMES_CAPACITY : options->names_capacity;
     options->max_fonts = options->max_fonts == 0 ? SCRIPZ_FONTS_OPTIONS_DEFAULT_MAX_FONTS : options->max_fonts;
     options->max_families = options->max_families == 0 ? SCRIPZ_FONTS_OPTIONS_DEFAULT_MAX_FAMILIES : options->max_families;
+    options->max_instances = options->max_instances == 0 ? SCRIPZ_FONTS_OPTIONS_DEFAULT_MAX_INSTANCES : options->max_instances;
 
     options->is_initialized = scripz_true;
 }
@@ -3596,6 +3719,10 @@ SCRIPZ_EXPORT scripz_result scripz_fonts_init(
         *options;
 
     scripz_fonts_options_init(&options2);
+    if (options2.max_instances > 65535u) return scripz_error;
+    // the index: a power of two, at least twice the slots
+    scripz_u32 instance_index_len = 1u;
+    while (instance_index_len < options2.max_instances * 2u) instance_index_len <<= 1;
 
     scripz_size required_fonts_size,
         required_intern_map_size;
@@ -3629,6 +3756,10 @@ SCRIPZ_EXPORT scripz_result scripz_fonts_init(
     *required_size += sizeof(scripz_u32) * options2.max_fonts;
     *required_size = MEMS_ALIGN_FORWARD(*required_size, MEMS_ALIGN_DEFAULT);
     *required_size += required_intern_map_size;
+    *required_size = MEMS_ALIGN_FORWARD(*required_size, MEMS_ALIGNOF(scripz__instance));
+    *required_size += sizeof(scripz__instance) * options2.max_instances;
+    *required_size = MEMS_ALIGN_FORWARD(*required_size, MEMS_ALIGNOF(scripz_u16));
+    *required_size += sizeof(scripz_u16) * instance_index_len;
 
     if (buffer_len < *required_size) return scripz_alloc;
 
@@ -3683,6 +3814,17 @@ SCRIPZ_EXPORT scripz_result scripz_fonts_init(
     ) == hwds_ok);
 
     buffer_offset += required_intern_map_size;
+    buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, MEMS_ALIGNOF(scripz__instance));
+
+    (*fonts)->instances = (scripz__instance *)((scripz_u8 *)buffer + buffer_offset);
+    (*fonts)->instances_max = (scripz_u32)options2.max_instances;
+    buffer_offset += sizeof(scripz__instance) * options2.max_instances;
+    buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, MEMS_ALIGNOF(scripz_u16));
+
+    (*fonts)->instance_index = (scripz_u16 *)((scripz_u8 *)buffer + buffer_offset);
+    (*fonts)->instance_index_mask = instance_index_len - 1u;
+    SCRIPZ_MEMSET((*fonts)->instance_index, 0, sizeof(scripz_u16) * instance_index_len);
+    buffer_offset += sizeof(scripz_u16) * instance_index_len;
     SCRIPZ_ASSERT(buffer_offset == *required_size);
 
     return scripz_ok;
@@ -5476,6 +5618,7 @@ SCRIPZ_EXPORT scripz_bool scripz_display_iter_next(
                         .font_id = run->font_id,
                         .coords = run->axis_count > 0u ? run->coords : SCRIPZ_NULL,
                         .axis_count = run->axis_count,
+                        .instance_id = run->instance_id,
                         .tag = run->tag,
                         .flags = run->flags,
                         .scale = run->scale,
