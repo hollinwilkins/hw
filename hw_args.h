@@ -15,8 +15,8 @@ SECURITY
 
 #ifndef HWARGS_NO_CRT
 #   include <stddef.h>
-#   include <stdint.h>
 #   include <stdbool.h>
+#   include <stdint.h>
 #   include <string.h>
 #   include <math.h>
 #   include <assert.h>
@@ -371,8 +371,8 @@ HWARGS_EXPORT const hwargs_param * hwargs_get_param(const hwargs_parsed * const 
 #endif // HWARGS_IMPLEMENTATION
 #endif // HWARGS_IMPLEMENTED
 
-#ifndef MEMS_LICENSE
-#define MEMS_LICENSE
+#ifndef HWARGS_LICENSE
+#define HWARGS_LICENSE
 
 /*
 Zlib License
@@ -396,4 +396,4 @@ freely, subject to the following restrictions:
 3. This notice may not be removed or altered from any source distribution.
 */
 
-#endif // MEMS_LICENSE
+#endif // HWARGS_LICENSE

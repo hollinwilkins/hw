@@ -1294,7 +1294,9 @@ typedef struct scripz_run
     // the font instance (font and coords): 0 for the default, else its id in
     // the fonts (its slot + 1 | the slot's generation << 32); ids aren't
     // reused, so equal ids are the same font and coords
-    scripz_u64 instance_id;
+    // (as two words, low then high: runs sit in the text's buffer at a
+    // u32's alignment)
+    scripz_u32 instance_id[2];
 } scripz_run;
 
 // a shaped glyph
@@ -3404,7 +3406,11 @@ static scripz_result scripz__flush_run(
                     .axis_count = axis_count,
                 };
                 for (scripz_u32 a = 0; a < axis_count; a++) run.coords[a] = run_coords[a];
-                run.instance_id = scripz__fonts_instance(api->fonts, run.font_id, run.coords);
+                {
+                    const scripz_u64 instance = scripz__fonts_instance(api->fonts, run.font_id, run.coords);
+                    run.instance_id[0] = (scripz_u32)instance;
+                    run.instance_id[1] = (scripz_u32)(instance >> 32);
+                }
                 scripz__text_writer_begin_run(&api->writer, &run);
             }
 
@@ -5617,7 +5623,7 @@ SCRIPZ_EXPORT scripz_bool scripz_display_iter_next(
                         .font_id = run->font_id,
                         .coords = run->axis_count > 0u ? run->coords : SCRIPZ_NULL,
                         .axis_count = run->axis_count,
-                        .instance_id = run->instance_id,
+                        .instance_id = (scripz_u64)run->instance_id[0] | (scripz_u64)run->instance_id[1] << 32,
                         .tag = run->tag,
                         .flags = run->flags,
                         .scale = run->scale,

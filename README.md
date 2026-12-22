@@ -11,6 +11,7 @@ size. Some libraries have optional integration with [hw_mems.h](./hw_mems.h) and
 
 - [hw_ds.h](./hw_ds.h) - hash map, array list, and chunk list generic types
 - [hw_gutil.h](./hw_gutil.h) - graphics utility functions for WebGPU, GLFW3, and HDR color management
+- [layz.h](./layz.h) - layout of a user-owned tree of UI nodes (an intrusive list), in the manner of clay: fit, grow, fixed and percent sizing, padding, gaps, alignment, measured content (wrapping text), clips and scrolling, floating nodes; bounds out, drawing left to the caller. Tests in [tests/](./tests)
 - [hw_maxrect.h](./hw_maxrect.h) - [Maxrect](https://eatplayhate.me/2013/09/17/adventures-in-engine-construction-rectangle-packing/) packing algorithm and multi atlas
 - [hw_otf.h](./hw_otf.h) - TrueType/OpenType font tables: glyph outlines, boxes, advances, cmap and names, with variable fonts (fvar, avar, gvar, HVAR)
 - [hw_mems.h](./hw_mems.h) - bump allocator, system allocator, and abstract allocator types

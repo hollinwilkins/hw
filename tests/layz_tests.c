@@ -1,0 +1,1218 @@
+#include "check.h"
+
+#define LAYZ_IMPLEMENTATION
+#include "layz.h"
+
+// layz.h: sizing (fit, grow, fixed, percent, limits, shrinking), measured
+// content, alignment, clips and scrolling, floating nodes and the tree's
+// list helpers
+
+#define N 16
+static layz_node nodes[N];
+// the measure functions' userdata
+static float word_size = 10.0f;
+
+static layz_node * node(const int i)
+{
+    layz_node_init(&nodes[i], NULL);
+    return &nodes[i];
+}
+
+static layz_sizing fixed(const float v) { return (layz_sizing){ .kind = layz_sizing_fixed, .value = v }; }
+static layz_sizing grow(void) { return (layz_sizing){ .kind = layz_sizing_grow }; }
+
+static void check_box(const layz_node * const n, const float x, const float y, const float w, const float h)
+{
+    TEST_ASSERT_EQUAL_FLOAT(x, n->bounds.min.x);
+    TEST_ASSERT_EQUAL_FLOAT(y, n->bounds.min.y);
+    TEST_ASSERT_EQUAL_FLOAT(x + w, n->bounds.max.x);
+    TEST_ASSERT_EQUAL_FLOAT(y + h, n->bounds.max.y);
+}
+
+static void test_row_fits_its_children(void)
+{
+    layz_node * const root = node(0);
+    root->padding = (layz_padding){ 4, 2, 6, 8 };
+    root->gap = 3;
+    layz_node * const a = node(1);
+    layz_node * const b = node(2);
+    a->width = fixed(10), a->height = fixed(20);
+    b->width = fixed(30), b->height = fixed(5);
+    layz_append_child(root, a);
+    layz_append_child(root, b);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    check_box(root, 0, 0, 4 + 10 + 3 + 30 + 6, 2 + 20 + 8);
+    check_box(a, 4, 2, 10, 20);
+    check_box(b, 17, 2, 30, 5);
+    TEST_ASSERT_EQUAL_FLOAT(53, root->content_size.x);
+    TEST_ASSERT_EQUAL_FLOAT(30, root->content_size.y);
+}
+
+static void test_column_and_alignment(void)
+{
+    layz_node * const root = node(0);
+    root->width = fixed(100), root->height = fixed(100);
+    root->direction = layz_direction_column;
+    root->align_x = layz_align_center;
+    root->align_y = layz_align_end;
+    layz_node * const a = node(1);
+    layz_node * const b = node(2);
+    a->width = fixed(20), a->height = fixed(10);
+    b->width = fixed(40), b->height = fixed(30);
+    layz_append_child(root, a);
+    layz_append_child(root, b);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    // 40 tall: at the bottom; each centered across
+    check_box(a, 40, 60, 20, 10);
+    check_box(b, 30, 70, 40, 30);
+}
+
+static void test_grow_shares_room_and_respects_max(void)
+{
+    layz_node * const root = node(0);
+    root->width = grow(), root->height = fixed(10);
+    layz_node * const a = node(1);
+    layz_node * const b = node(2);
+    layz_node * const c = node(3);
+    a->width = grow(), b->width = grow(), c->width = fixed(40);
+    b->width.max = 50;
+    a->height = b->height = c->height = grow();
+    layz_append_child(root, a);
+    layz_append_child(root, b);
+    layz_append_child(root, c);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 300, 200, &word_size));
+    // 260 left: b stops at 50, a takes the rest
+    check_box(root, 0, 0, 300, 10);
+    check_box(a, 0, 0, 210, 10);
+    check_box(b, 210, 0, 50, 10);
+    check_box(c, 260, 0, 40, 10);
+}
+
+static void test_grow_evens_out_smallest_first(void)
+{
+    layz_node * const root = node(0);
+    root->width = fixed(100), root->height = fixed(10);
+    layz_node * const a = node(1);
+    layz_node * const b = node(2);
+    a->width = grow(), b->width = grow();
+    // b's content asks for 30: a grows to it first, then both evenly
+    layz_node * const inside = node(3);
+    inside->width = fixed(30);
+    layz_append_child(b, inside);
+    layz_append_child(root, a);
+    layz_append_child(root, b);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 100, 100, &word_size));
+    TEST_ASSERT_EQUAL_FLOAT(50, a->bounds.max.x - a->bounds.min.x);
+    TEST_ASSERT_EQUAL_FLOAT(50, b->bounds.max.x - b->bounds.min.x);
+}
+
+static void test_percent(void)
+{
+    layz_node * const root = node(0);
+    root->width = fixed(200), root->height = fixed(100);
+    root->padding = (layz_padding){ 10, 10, 10, 10 };
+    layz_node * const a = node(1);
+    a->width = (layz_sizing){ .kind = layz_sizing_percent, .value = 0.25f };
+    a->height = (layz_sizing){ .kind = layz_sizing_percent, .value = 0.5f };
+    layz_append_child(root, a);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    check_box(a, 10, 10, 45, 40);
+}
+
+// text: words of 10, its natural width 60 (one line 10 tall); wrapped, as
+// many lines as it takes
+// (userdata: the word width)
+static void words_width(const layz_node * const n, void * const userdata, float * const min, float * const width)
+{
+    (void)n;
+    const float word = *(const float *)userdata;
+    *min = word;
+    *width = 6.0f * word;
+}
+
+static float words_height(const layz_node * const n, void * const userdata, const float width)
+{
+    (void)n;
+    TEST_ASSERT_EQUAL_FLOAT(10.0f, *(const float *)userdata);
+    const int per_line = width >= 10.0f ? (int)(width / 10.0f) : 1;
+    const int lines = (6 + per_line - 1) / per_line;
+    return 10.0f * (float)lines;
+}
+
+static const layz_node_vtable text_kind = { .kind = 1, .measure_width = words_width, .measure_height = words_height };
+
+static void test_shrinks_largest_first_and_wraps_text(void)
+{
+    layz_node * const root = node(0);
+    root->width = fixed(50), root->height = grow();
+    layz_node * const text = node(1);
+    layz_node_init(text, &text_kind);
+    // a box that fits a fixed 10 (its min 10 too): only the text shrinks
+    layz_node * const box = node(2);
+    layz_node * const inside = node(3);
+    inside->width = fixed(10);
+    layz_append_child(box, inside);
+    layz_append_child(root, text);
+    layz_append_child(root, box);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    // 70 asked for in 50: the text (largest) shrinks to 40, four words a line
+    TEST_ASSERT_EQUAL_FLOAT(40, text->bounds.max.x - text->bounds.min.x);
+    TEST_ASSERT_EQUAL_FLOAT(20, text->bounds.max.y - text->bounds.min.y);
+    TEST_ASSERT_EQUAL_FLOAT(10, box->bounds.max.x - box->bounds.min.x);
+    TEST_ASSERT_EQUAL_FLOAT(40, box->bounds.min.x);
+}
+
+static void test_shrinks_no_further_than_mins(void)
+{
+    layz_node * const root = node(0);
+    root->width = fixed(5), root->height = fixed(100);
+    layz_node * const text = node(1);
+    layz_node_init(text, &text_kind);
+    layz_append_child(root, text);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    // its min (its longest word), a word a line, overflowing
+    TEST_ASSERT_EQUAL_FLOAT(10, text->bounds.max.x - text->bounds.min.x);
+    TEST_ASSERT_EQUAL_FLOAT(60, text->bounds.max.y - text->bounds.min.y);
+}
+
+static void test_clip_scrolls_and_doesnt_shrink(void)
+{
+    layz_node * const root = node(0);
+    root->width = fixed(100), root->height = fixed(50);
+    root->clip = layz_clip_x | layz_clip_y;
+    root->scroll = (layz_point){ -30, -5 };
+    layz_node * const wide = node(1);
+    wide->width = fixed(80), wide->height = fixed(40);
+    layz_node * const text = node(2);
+    layz_node_init(text, &text_kind);
+    layz_append_child(root, wide);
+    layz_append_child(root, text);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    // 140 wide in 100: nothing shrinks; moved by the scroll
+    check_box(wide, -30, -5, 80, 40);
+    check_box(text, 50, -5, 60, 10);
+    TEST_ASSERT_EQUAL_FLOAT(140, root->content_size.x);
+    // visible: inside the root
+    TEST_ASSERT_EQUAL_FLOAT(0, wide->visible.min.x);
+    TEST_ASSERT_EQUAL_FLOAT(0, wide->visible.min.y);
+    TEST_ASSERT_EQUAL_FLOAT(50, wide->visible.max.x);
+    TEST_ASSERT_EQUAL_FLOAT(100, text->visible.max.x);
+    TEST_ASSERT_EQUAL_FLOAT(5, text->visible.max.y);
+}
+
+static void test_floating(void)
+{
+    layz_node * const root = node(0);
+    root->width = fixed(200), root->height = fixed(100);
+    root->clip = layz_clip_x | layz_clip_y;
+    layz_node * const button = node(1);
+    button->width = fixed(40), button->height = fixed(20);
+    layz_node * const menu = node(2);
+    layz_node * const tip = node(3);
+    layz_node * const badge = node(4);
+    // a menu under the button (out of the flow: the row is the button's)
+    menu->width = fixed(60), menu->height = fixed(150);
+    menu->floating = layz_floating_parent;
+    menu->anchor = layz_anchor_top_left;
+    menu->target_anchor = layz_anchor_bottom_left;
+    // a tip at the menu's right (the menu comes later in the tree)
+    tip->width = fixed(30), tip->height = fixed(10);
+    tip->floating = layz_floating_node;
+    tip->attach_to = menu;
+    tip->anchor = layz_anchor_left;
+    tip->target_anchor = layz_anchor_right;
+    tip->offset = (layz_point){ 2, 0 };
+    // a badge at the root's bottom right
+    badge->width = fixed(10), badge->height = fixed(10);
+    badge->floating = layz_floating_root;
+    badge->anchor = layz_anchor_bottom_right;
+    badge->target_anchor = layz_anchor_bottom_right;
+    layz_append_child(root, tip);
+    layz_append_child(root, button);
+    layz_append_child(button, menu);
+    layz_append_child(root, badge);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 300, 300, &word_size));
+    check_box(button, 0, 0, 40, 20);
+    check_box(menu, 0, 20, 60, 150);
+    check_box(tip, 62, 90, 30, 10);
+    check_box(badge, 190, 90, 10, 10);
+    // the menu escapes the root's clip (into the area)
+    TEST_ASSERT_EQUAL_FLOAT(170, menu->visible.max.y);
+
+    // attached to each other, or to nothing: errors
+    menu->floating = layz_floating_node;
+    menu->attach_to = tip;
+    TEST_ASSERT_EQUAL(layz_error, layz_layout(root, 300, 300, &word_size));
+    menu->attach_to = NULL;
+    TEST_ASSERT_EQUAL(layz_error, layz_layout(root, 300, 300, &word_size));
+}
+
+static void test_list_helpers(void)
+{
+    layz_node * const p = node(0);
+    layz_node * const a = node(1);
+    layz_node * const b = node(2);
+    layz_node * const c = node(3);
+    layz_node * const d = node(4);
+    layz_append_child(p, b);
+    layz_prepend_child(p, a);
+    layz_insert_after(b, d);
+    layz_insert_before(d, c);
+    const layz_node * order[4] = { a, b, c, d };
+    int i = 0;
+    for (const layz_node * n = p->first_child; n != NULL; n = n->next, i++)
+    {
+        TEST_ASSERT_EQUAL_PTR(order[i], n);
+        TEST_ASSERT_EQUAL_PTR(p, n->parent);
+        TEST_ASSERT_EQUAL_PTR(i > 0 ? order[i - 1] : NULL, n->prev);
+    }
+    TEST_ASSERT_EQUAL(4, i);
+    TEST_ASSERT_EQUAL_PTR(d, p->last_child);
+    layz_remove(a);
+    layz_remove(d);
+    layz_remove(c);
+    TEST_ASSERT_EQUAL_PTR(b, p->first_child);
+    TEST_ASSERT_EQUAL_PTR(b, p->last_child);
+    TEST_ASSERT_NULL(b->next);
+    TEST_ASSERT_NULL(b->prev);
+    TEST_ASSERT_NULL(a->parent);
+    layz_remove(b);
+    TEST_ASSERT_NULL(p->first_child);
+    TEST_ASSERT_NULL(p->last_child);
+    TEST_ASSERT_EQUAL(layz_error, layz_layout(NULL, 1, 1, &word_size));
+}
+
+// a root with a row of two boxes, the second holding a floating menu (and a
+// submenu attached to it), and a floating tip at order -1 (still above the
+// flow, below the menus)
+static void layered_tree(void)
+{
+    layz_node * const root = node(0);
+    root->width = fixed(100), root->height = fixed(100);
+    layz_node * const a = node(1);
+    layz_node * const b = node(2);
+    a->width = fixed(40), a->height = fixed(40);
+    b->width = fixed(40), b->height = fixed(40);
+    layz_node * const menu = node(3);
+    menu->width = fixed(30), menu->height = fixed(50);
+    menu->floating = layz_floating_parent;
+    menu->target_anchor = layz_anchor_bottom_left;
+    layz_node * const item = node(4);
+    item->width = fixed(30), item->height = fixed(10);
+    layz_node * const sub = node(5);
+    sub->width = fixed(20), sub->height = fixed(20);
+    sub->floating = layz_floating_node;
+    sub->attach_to = item;
+    sub->target_anchor = layz_anchor_right;
+    layz_node * const tip = node(6);
+    tip->width = fixed(10), tip->height = fixed(10);
+    tip->floating = layz_floating_root;
+    tip->order = -1;
+    layz_append_child(root, sub);
+    layz_append_child(root, a);
+    layz_append_child(root, b);
+    layz_append_child(b, menu);
+    layz_append_child(menu, item);
+    layz_append_child(root, tip);
+}
+
+static void test_paint_order(void)
+{
+    layered_tree();
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(&nodes[0], 100, 100, &word_size));
+    // the flow, then the tip (order -1), the menu, the submenu (placed after
+    // the menu it's attached in, though first in the tree)
+    const int expected[7] = { 0, 1, 2, 6, 3, 4, 5 };
+    layz_iter it;
+    layz_iter_init(&it, &nodes[0]);
+    int i = 0;
+    for (layz_node * n; (n = layz_iter_next(&it)) != NULL; i++)
+    {
+        TEST_ASSERT_TRUE(i < 7);
+        TEST_ASSERT_EQUAL_PTR(&nodes[expected[i]], n);
+    }
+    TEST_ASSERT_EQUAL(7, i);
+
+    // a higher order paints the tip last
+    nodes[6].order = 1;
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(&nodes[0], 100, 100, &word_size));
+    layz_iter_init(&it, &nodes[0]);
+    layz_node * last = NULL;
+    for (layz_node * n; (n = layz_iter_next(&it)) != NULL;) last = n;
+    TEST_ASSERT_EQUAL_PTR(&nodes[6], last);
+}
+
+static void test_hit(void)
+{
+    layered_tree();
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(&nodes[0], 100, 100, &word_size));
+    // b at (40, 0); its menu below it at (40, 40), item at its top; the
+    // submenu at the item's right (70, 35); the tip at the root's top left
+    TEST_ASSERT_EQUAL_PTR(&nodes[1], layz_hit(&nodes[0], (layz_point){ 20, 20 }));
+    TEST_ASSERT_EQUAL_PTR(&nodes[4], layz_hit(&nodes[0], (layz_point){ 45, 45 }));
+    TEST_ASSERT_EQUAL_PTR(&nodes[3], layz_hit(&nodes[0], (layz_point){ 45, 80 }));
+    TEST_ASSERT_EQUAL_PTR(&nodes[5], layz_hit(&nodes[0], (layz_point){ 75, 45 }));
+    TEST_ASSERT_EQUAL_PTR(&nodes[6], layz_hit(&nodes[0], (layz_point){ 5, 5 }));
+    TEST_ASSERT_EQUAL_PTR(&nodes[0], layz_hit(&nodes[0], (layz_point){ 90, 90 }));
+    TEST_ASSERT_NULL(layz_hit(&nodes[0], (layz_point){ 150, 10 }));
+
+    // clipped away: not hit where it isn't visible
+    layz_node * const root = node(0);
+    root->width = fixed(50), root->height = fixed(50);
+    root->clip = layz_clip_x;
+    layz_node * const wide = node(1);
+    wide->width = fixed(80), wide->height = fixed(10);
+    layz_append_child(root, wide);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 100, 100, &word_size));
+    TEST_ASSERT_EQUAL_PTR(wide, layz_hit(root, (layz_point){ 45, 5 }));
+    TEST_ASSERT_NULL(layz_hit(root, (layz_point){ 60, 5 }));
+}
+
+static void test_scroll_range(void)
+{
+    layz_node * const root = node(0);
+    root->width = fixed(100), root->height = fixed(50);
+    root->clip = layz_clip_y;
+    root->direction = layz_direction_column;
+    for (int i = 1; i <= 4; i++)
+    {
+        layz_node * const row = node(i);
+        row->width = fixed(100), row->height = fixed(30);
+        layz_append_child(root, row);
+    }
+    root->scroll = (layz_point){ -500, -500 };
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 100, 100, &word_size));
+    // 120 of rows in 50: from -70 to 0; x isn't clipped: 0
+    TEST_ASSERT_EQUAL_FLOAT(0, layz_scroll_min(root).x);
+    TEST_ASSERT_EQUAL_FLOAT(-70, layz_scroll_min(root).y);
+    layz_clamp_scroll(root);
+    TEST_ASSERT_EQUAL_FLOAT(0, root->scroll.x);
+    TEST_ASSERT_EQUAL_FLOAT(-70, root->scroll.y);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 100, 100, &word_size));
+    // the last row (at 90) scrolled up to show its bottom at the root's
+    TEST_ASSERT_EQUAL_FLOAT(20, nodes[4].bounds.min.y);
+    root->scroll.y = 10;
+    layz_clamp_scroll(root);
+    TEST_ASSERT_EQUAL_FLOAT(0, root->scroll.y);
+}
+
+static void test_aspect(void)
+{
+    // a 2:1 image growing across a 200 column: 100 tall, then held to 80
+    layz_node * const root = node(0);
+    root->width = fixed(200);
+    root->direction = layz_direction_column;
+    layz_node * const image = node(1);
+    image->width = grow();
+    image->aspect = 2.0f;
+    layz_node * const below = node(2);
+    below->width = fixed(10), below->height = fixed(10);
+    layz_append_child(root, image);
+    layz_append_child(root, below);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    check_box(image, 0, 0, 200, 100);
+    check_box(below, 0, 100, 10, 10);
+    TEST_ASSERT_EQUAL_FLOAT(110, root->bounds.max.y);
+    image->height.max = 80;
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    check_box(image, 0, 0, 200, 80);
+}
+
+static void test_floating_clipped(void)
+{
+    layz_node * const root = node(0);
+    root->width = fixed(100), root->height = fixed(100);
+    layz_node * const view = node(1);
+    view->width = fixed(50), view->height = fixed(50);
+    view->clip = layz_clip_x | layz_clip_y;
+    layz_node * const menu = node(2);
+    menu->width = fixed(40), menu->height = fixed(40);
+    menu->floating = layz_floating_parent;
+    menu->offset = (layz_point){ 30, 30 };
+    layz_append_child(root, view);
+    layz_append_child(view, menu);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 100, 100, &word_size));
+    // escaping the view's clip
+    TEST_ASSERT_EQUAL_FLOAT(70, menu->visible.max.x);
+    menu->floating_clipped = layz_true;
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 100, 100, &word_size));
+    TEST_ASSERT_EQUAL_FLOAT(30, menu->visible.min.x);
+    TEST_ASSERT_EQUAL_FLOAT(50, menu->visible.max.x);
+    TEST_ASSERT_EQUAL_FLOAT(50, menu->visible.max.y);
+    TEST_ASSERT_EQUAL_PTR(menu, layz_hit(root, (layz_point){ 45, 45 }));
+    TEST_ASSERT_EQUAL_PTR(root, layz_hit(root, (layz_point){ 60, 60 }));
+}
+
+static void test_snap(void)
+{
+    // three thirds of 100: edges on whole pixels, still meeting
+    layz_node * const root = node(0);
+    root->width = fixed(100), root->height = fixed(10);
+    for (int i = 1; i <= 3; i++)
+    {
+        layz_node * const third = node(i);
+        third->width = grow(), third->height = grow();
+        layz_append_child(root, third);
+    }
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 100, 100, &word_size));
+    TEST_ASSERT_TRUE(nodes[1].bounds.max.x != (float)(int)nodes[1].bounds.max.x);
+    layz_snap(root, 1.0f);
+    TEST_ASSERT_EQUAL_FLOAT(33, nodes[1].bounds.max.x);
+    TEST_ASSERT_EQUAL_FLOAT(33, nodes[2].bounds.min.x);
+    TEST_ASSERT_EQUAL_FLOAT(67, nodes[2].bounds.max.x);
+    TEST_ASSERT_EQUAL_FLOAT(67, nodes[3].bounds.min.x);
+    TEST_ASSERT_EQUAL_FLOAT(100, nodes[3].bounds.max.x);
+    TEST_ASSERT_EQUAL_FLOAT(67, nodes[3].visible.min.x);
+    // on half pixels at scale 2
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 100, 100, &word_size));
+    layz_snap(root, 2.0f);
+    TEST_ASSERT_EQUAL_FLOAT(33.5f, nodes[1].bounds.max.x);
+    TEST_ASSERT_EQUAL_FLOAT(66.5f, nodes[2].bounds.max.x);
+}
+
+static void test_safety(void)
+{
+    layz_node * const root = node(0);
+    layz_node * const a = node(1);
+    layz_node * const b = node(2);
+    layz_node * const c = node(3);
+    TEST_ASSERT_EQUAL(layz_ok, layz_append_child(root, a));
+    TEST_ASSERT_EQUAL(layz_ok, layz_append_child(a, b));
+    // already in a tree; in itself; next to a node outside any tree
+    TEST_ASSERT_EQUAL(layz_error, layz_append_child(root, b));
+    TEST_ASSERT_EQUAL(layz_error, layz_prepend_child(b, root));
+    TEST_ASSERT_EQUAL(layz_error, layz_append_child(a, a));
+    TEST_ASSERT_EQUAL(layz_error, layz_insert_before(root, c));
+    TEST_ASSERT_EQUAL(layz_error, layz_insert_after(b, a));
+    TEST_ASSERT_EQUAL_PTR(a, root->first_child);
+    TEST_ASSERT_EQUAL_PTR(b, a->first_child);
+    TEST_ASSERT_EQUAL(layz_ok, layz_insert_after(b, c));
+    TEST_ASSERT_EQUAL_PTR(c, a->last_child);
+
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 100, 100, &word_size));
+    const float nan = 0.0f / 0.0f;
+    TEST_ASSERT_EQUAL(layz_error, layz_layout(root, nan, 100, &word_size));
+    TEST_ASSERT_EQUAL(layz_error, layz_layout(root, 100, -1, &word_size));
+    c->padding.left = -1;
+    TEST_ASSERT_EQUAL(layz_error, layz_layout(root, 100, 100, &word_size));
+    c->padding.left = 0;
+    b->width = fixed(nan);
+    TEST_ASSERT_EQUAL(layz_error, layz_layout(root, 100, 100, &word_size));
+    b->width = fixed(10);
+    b->direction = 7;
+    TEST_ASSERT_EQUAL(layz_error, layz_layout(root, 100, 100, &word_size));
+    b->direction = layz_direction_row;
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 100, 100, &word_size));
+}
+
+// events: a log of (node id, kind, button) and the scroll deltas
+typedef struct logged { layz_u32 id, kind, button; layz_point delta; } logged;
+static logged event_log[64];
+static int event_log_n;
+
+static void log_event(layz_node * const n, void * const userdata, const layz_event * const e)
+{
+    TEST_ASSERT_EQUAL_PTR(&word_size, userdata);
+    TEST_ASSERT_TRUE(event_log_n < 64);
+    event_log[event_log_n++] = (logged){ n->id, e->kind, e->button, e->delta };
+}
+
+static const layz_node_vtable handler_kind = { .kind = 2, .handle_event = log_event };
+
+static layz_node * handler(const int i, const layz_u32 id, const layz_events events)
+{
+    layz_node * const n = node(i);
+    layz_node_init(n, &handler_kind);
+    n->id = id;
+    n->events = events;
+    return n;
+}
+
+static void expect_log(const int n, const layz_u32 (*expected)[3])
+{
+    TEST_ASSERT_EQUAL(n, event_log_n);
+    for (int i = 0; i < n; i++)
+    {
+        TEST_ASSERT_EQUAL(expected[i][0], event_log[i].id);
+        TEST_ASSERT_EQUAL(expected[i][1], event_log[i].kind);
+        TEST_ASSERT_EQUAL(expected[i][2], event_log[i].button);
+    }
+    event_log_n = 0;
+}
+
+// an input api of options (NULL: the defaults), its memory kept to the end
+static unsigned char api_memory[8][16384] __attribute__((aligned(16)));
+static int api_memory_n;
+
+static layz_api * new_api(const layz_options * const options)
+{
+    layz_size size = 0;
+    TEST_ASSERT_EQUAL(layz_alloc, layz_api_init(NULL, options, 0, NULL, &size));
+    TEST_ASSERT_TRUE(size <= sizeof(api_memory[0]));
+    layz_api * api = NULL;
+    TEST_ASSERT_EQUAL(layz_ok, layz_api_init(&api, options, sizeof(api_memory[0]), api_memory[api_memory_n++ % 8], &size));
+    return api;
+}
+
+static void input(layz_api * const api, layz_node * const root, const layz_input in, const float dt)
+{
+    TEST_ASSERT_EQUAL(layz_ok, layz_update(api, root, &in, dt, &word_size));
+}
+
+static void pointer(layz_api * const api, layz_node * const root, const float x, const float y, const layz_button buttons)
+{
+    input(api, root, (layz_input){ .mouse = { x, y }, .buttons = buttons }, 0.016f);
+}
+
+static void wheel(layz_api * const api, layz_node * const root, const float x, const float y, const float dy)
+{
+    input(api, root, (layz_input){ .mouse = { x, y }, .wheel = { 0, dy } }, 0.016f);
+}
+
+static void test_clicks(void)
+{
+    // a card (10) holding a button (11) holding a label (no id, no events)
+    layz_node * const root = node(0);
+    root->width = fixed(200), root->height = fixed(200);
+    layz_node * const card = handler(1, 10, layz_events_click);
+    card->width = fixed(100), card->height = fixed(100);
+    card->padding = (layz_padding){ 10, 10, 10, 10 };
+    layz_node * const button = handler(2, 11, layz_events_click);
+    button->width = fixed(50), button->height = fixed(20);
+    layz_node * const label = node(3);
+    label->width = fixed(20), label->height = fixed(10);
+    layz_append_child(root, card);
+    layz_append_child(card, button);
+    layz_append_child(button, label);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 200, 200, &word_size));
+    layz_api * const api = new_api(NULL);
+    event_log_n = 0;
+
+    // on the label: the button, then the card (bubbling)
+    pointer(api, root, 15, 15, layz_button_left);
+    pointer(api, root, 16, 15, 0);
+    const layz_u32 both[6][3] = {
+        { 11, layz_event_press, layz_button_left }, { 10, layz_event_press, layz_button_left },
+        { 11, layz_event_release, layz_button_left }, { 10, layz_event_release, layz_button_left },
+        { 11, layz_event_click, layz_button_left }, { 10, layz_event_click, layz_button_left },
+    };
+    expect_log(6, both);
+
+    // released off the button (still on the card): the card's click alone
+    pointer(api, root, 15, 15, layz_button_right);
+    pointer(api, root, 80, 80, 0);
+    const layz_u32 off[5][3] = {
+        { 11, layz_event_press, layz_button_right }, { 10, layz_event_press, layz_button_right },
+        { 11, layz_event_release, layz_button_right }, { 10, layz_event_release, layz_button_right },
+        { 10, layz_event_click, layz_button_right },
+    };
+    expect_log(5, off);
+
+    // the button stops clicks: the card hears nothing
+    button->events |= layz_events_click_stop;
+    pointer(api, root, 15, 15, layz_button_middle);
+    pointer(api, root, 15, 15, 0);
+    const layz_u32 stopped[3][3] = {
+        { 11, layz_event_press, layz_button_middle }, { 11, layz_event_release, layz_button_middle }, { 11, layz_event_click, layz_button_middle },
+    };
+    expect_log(3, stopped);
+
+    // a backdrop over everything that stops clicks, unhandled: nothing
+    layz_node * const backdrop = node(4);
+    backdrop->width = fixed(200), backdrop->height = fixed(200);
+    backdrop->floating = layz_floating_root;
+    backdrop->events = layz_events_click_stop;
+    layz_append_child(root, backdrop);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 200, 200, &word_size));
+    pointer(api, root, 15, 15, layz_button_left);
+    pointer(api, root, 15, 15, 0);
+    TEST_ASSERT_EQUAL(0, event_log_n);
+
+    // no id: no clicks
+    layz_remove(backdrop);
+    button->id = 0;
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 200, 200, &word_size));
+    pointer(api, root, 15, 15, layz_button_left);
+    pointer(api, root, 15, 15, 0);
+    TEST_ASSERT_EQUAL(0, event_log_n);
+}
+
+static void test_hover(void)
+{
+    // a panel (20) holding a and b (21, 22), all hovered
+    layz_node * const root = node(0);
+    root->width = fixed(200), root->height = fixed(100);
+    layz_node * const panel = handler(1, 20, layz_events_hover);
+    panel->width = fixed(100), panel->height = fixed(50);
+    layz_node * const a = handler(2, 21, layz_events_hover);
+    layz_node * const b = handler(3, 22, layz_events_hover);
+    a->width = fixed(50), a->height = fixed(50);
+    b->width = fixed(50), b->height = fixed(50);
+    layz_append_child(root, panel);
+    layz_append_child(panel, a);
+    layz_append_child(panel, b);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 200, 100, &word_size));
+    layz_api * const api = new_api(NULL);
+    event_log_n = 0;
+
+    pointer(api, root, 10, 10, 0);
+    const layz_u32 in[2][3] = { { 20, layz_event_enter, 0 }, { 21, layz_event_enter, 0 } };
+    expect_log(2, in);
+    pointer(api, root, 12, 10, 0);
+    TEST_ASSERT_EQUAL(0, event_log_n);
+    pointer(api, root, 60, 10, 0);
+    const layz_u32 across[2][3] = { { 21, layz_event_leave, 0 }, { 22, layz_event_enter, 0 } };
+    expect_log(2, across);
+    pointer(api, root, 150, 10, 0);
+    const layz_u32 out[2][3] = { { 22, layz_event_leave, 0 }, { 20, layz_event_leave, 0 } };
+    expect_log(2, out);
+
+    // a stops hover: the panel isn't hovered through it
+    a->events |= layz_events_hover_stop;
+    pointer(api, root, 10, 10, 0);
+    const layz_u32 stopped[1][3] = { { 21, layz_event_enter, 0 } };
+    expect_log(1, stopped);
+}
+
+static void test_wheel(void)
+{
+    // a page (30, 100 tall, 180 of content) holding a list (31, 50 tall,
+    // 70 of content), both scrolling handlers
+    layz_node * const page = handler(0, 30, layz_events_scroll);
+    page->width = fixed(100), page->height = fixed(100);
+    page->direction = layz_direction_column;
+    page->clip = layz_clip_y;
+    layz_node * const list = handler(1, 31, layz_events_scroll);
+    list->width = fixed(100), list->height = fixed(50);
+    list->clip = layz_clip_y;
+    list->direction = layz_direction_column;
+    layz_node * const rows = node(2);
+    rows->width = fixed(100), rows->height = fixed(70);
+    layz_node * const rest = node(3);
+    rest->width = fixed(100), rest->height = fixed(130);
+    layz_append_child(page, list);
+    layz_append_child(list, rows);
+    layz_append_child(page, rest);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(page, 100, 100, &word_size));
+    layz_api * const api = new_api(NULL);
+    event_log_n = 0;
+
+    // 30 down in the list: 20 for it (its range), 10 on to the page
+    wheel(api, page, 10, 10, -30);
+    TEST_ASSERT_EQUAL(2, event_log_n);
+    TEST_ASSERT_EQUAL(31, event_log[0].id);
+    TEST_ASSERT_EQUAL_FLOAT(-20, event_log[0].delta.y);
+    TEST_ASSERT_EQUAL(30, event_log[1].id);
+    TEST_ASSERT_EQUAL_FLOAT(-10, event_log[1].delta.y);
+    event_log_n = 0;
+
+    // the list at its end: all of it for the page
+    list->scroll.y = -20;
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(page, 100, 100, &word_size));
+    wheel(api, page, 10, 10, -30);
+    TEST_ASSERT_EQUAL(1, event_log_n);
+    TEST_ASSERT_EQUAL(30, event_log[0].id);
+    TEST_ASSERT_EQUAL_FLOAT(-30, event_log[0].delta.y);
+    event_log_n = 0;
+
+    // the list stops scroll: none for the page
+    list->events |= layz_events_scroll_stop;
+    wheel(api, page, 10, 10, -30);
+    TEST_ASSERT_EQUAL(0, event_log_n);
+}
+
+static void expect_kinds(const int n, const layz_u32 (*expected)[2])
+{
+    TEST_ASSERT_EQUAL(n, event_log_n);
+    for (int i = 0; i < n; i++)
+    {
+        TEST_ASSERT_EQUAL(expected[i][0], event_log[i].id);
+        TEST_ASSERT_EQUAL(expected[i][1], event_log[i].kind);
+    }
+    event_log_n = 0;
+}
+
+static void touch(layz_api * const api, layz_node * const root, const layz_touch * const touches, const layz_u32 n, const float dt)
+{
+    input(api, root, (layz_input){ .mouse = { -100, -100 }, .touches = touches, .touches_n = n }, dt);
+}
+
+static void test_mouse_drag(void)
+{
+    // a draggable card (40) holding a button (41); a scroll view (42)
+    layz_node * const root = node(0);
+    root->width = fixed(300), root->height = fixed(100);
+    layz_node * const card = handler(1, 40, layz_events_drag);
+    card->width = fixed(100), card->height = fixed(100);
+    layz_node * const button = handler(2, 41, layz_events_click);
+    button->width = fixed(50), button->height = fixed(50);
+    layz_node * const view = handler(3, 42, layz_events_scroll);
+    view->width = fixed(100), view->height = fixed(100);
+    view->clip = layz_clip_y;
+    layz_node * const tall = node(4);
+    tall->width = fixed(100), tall->height = fixed(500);
+    layz_append_child(root, card);
+    layz_append_child(card, button);
+    layz_append_child(root, view);
+    layz_append_child(view, tall);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 300, 100, &word_size));
+    layz_api * const api = new_api(NULL);
+    event_log_n = 0;
+
+    // pressed on the button, dragged: its click cancelled, the card dragged
+    pointer(api, root, 10, 10, layz_button_left);
+    pointer(api, root, 14, 10, layz_button_left);
+    pointer(api, root, 30, 10, layz_button_left);
+    pointer(api, root, 35, 12, layz_button_left);
+    pointer(api, root, 35, 12, 0);
+    const layz_u32 dragged[5][2] = {
+        { 41, layz_event_press }, { 41, layz_event_cancel }, { 40, layz_event_drag }, { 40, layz_event_drag }, { 40, layz_event_drag },
+    };
+    TEST_ASSERT_EQUAL_FLOAT(20, event_log[2].delta.x);
+    TEST_ASSERT_EQUAL_FLOAT(5, event_log[3].delta.x);
+    TEST_ASSERT_EQUAL_FLOAT(2, event_log[3].delta.y);
+    expect_kinds(5, dragged);
+
+    // a mouse drag on the scroll view: nothing (only scrollbars scroll)
+    pointer(api, root, 150, 50, layz_button_left);
+    pointer(api, root, 150, 10, layz_button_left);
+    pointer(api, root, 150, 10, 0);
+    TEST_ASSERT_EQUAL(0, event_log_n);
+}
+
+// a 90 by 100 view (50) of 400, its bar (51) beside it
+static void scrolled_view(const float scroll)
+{
+    layz_node * const root = node(0);
+    root->width = fixed(100), root->height = fixed(100);
+    layz_node * const view = handler(1, 50, layz_events_scroll);
+    view->width = fixed(90), view->height = fixed(100);
+    view->clip = layz_clip_y;
+    view->scroll.y = scroll;
+    layz_node * const tall = node(2);
+    tall->width = fixed(90), tall->height = fixed(400);
+    layz_node * const bar = node(3);
+    bar->id = 51;
+    bar->width = fixed(10), bar->height = fixed(100);
+    bar->scrollbar_of = view;
+    bar->scrollbar_axis = layz_direction_column;
+    bar->thumb_min = 10;
+    layz_append_child(root, view);
+    layz_append_child(view, tall);
+    layz_append_child(root, bar);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 100, 100, &word_size));
+}
+
+static void test_scrollbar(void)
+{
+    scrolled_view(0);
+    // the thumb: 100 / 400 of the bar, at its top
+    layz_bounds thumb = layz_scrollbar_thumb(&nodes[3]);
+    TEST_ASSERT_EQUAL_FLOAT(0, thumb.min.y);
+    TEST_ASSERT_EQUAL_FLOAT(25, thumb.max.y);
+    TEST_ASSERT_EQUAL_FLOAT(90, thumb.min.x);
+    layz_api * const api = new_api(NULL);
+    event_log_n = 0;
+
+    // the thumb dragged 15 (of its 75 of room): 60 (of 300) of content;
+    // held still, then let go: no momentum
+    pointer(api, &nodes[0], 95, 10, layz_button_left);
+    pointer(api, &nodes[0], 95, 25, layz_button_left);
+    input(api, &nodes[0], (layz_input){ .mouse = { 95, 25 }, .buttons = layz_button_left }, 0.2f);
+    pointer(api, &nodes[0], 95, 25, 0);
+    TEST_ASSERT_EQUAL(1, event_log_n);
+    TEST_ASSERT_EQUAL(50, event_log[0].id);
+    TEST_ASSERT_EQUAL(layz_event_scroll, event_log[0].kind);
+    TEST_ASSERT_EQUAL_FLOAT(-60, event_log[0].delta.y);
+    event_log_n = 0;
+
+    // let go while moving: momentum the same way
+    pointer(api, &nodes[0], 95, 10, layz_button_left);
+    pointer(api, &nodes[0], 95, 25, layz_button_left);
+    pointer(api, &nodes[0], 95, 25, 0);
+    TEST_ASSERT_EQUAL(2, event_log_n);
+    TEST_ASSERT_TRUE(event_log[1].delta.y < 0.0f);
+    pointer(api, &nodes[0], 95, 25, 0);
+    TEST_ASSERT_TRUE(event_log_n == 3 && event_log[2].delta.y < 0.0f);
+    // a press stops it
+    pointer(api, &nodes[0], 50, 50, layz_button_left);
+    pointer(api, &nodes[0], 50, 50, 0);
+    pointer(api, &nodes[0], 50, 50, 0);
+    TEST_ASSERT_EQUAL(3, event_log_n);
+    event_log_n = 0;
+
+    // scrolled there: the thumb with it
+    scrolled_view(-60);
+    thumb = layz_scrollbar_thumb(&nodes[3]);
+    TEST_ASSERT_EQUAL_FLOAT(15, thumb.min.y);
+    // pressed below the thumb: a page down; above it: up (to the top)
+    pointer(api, &nodes[0], 95, 90, layz_button_left);
+    pointer(api, &nodes[0], 95, 90, 0);
+    pointer(api, &nodes[0], 95, 5, layz_button_left);
+    pointer(api, &nodes[0], 95, 5, 0);
+    TEST_ASSERT_EQUAL(2, event_log_n);
+    TEST_ASSERT_EQUAL_FLOAT(-100, event_log[0].delta.y);
+    TEST_ASSERT_EQUAL_FLOAT(60, event_log[1].delta.y);
+}
+
+static void test_taps(void)
+{
+    layz_node * const root = handler(0, 60, layz_events_tap);
+    root->width = fixed(100), root->height = fixed(100);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 100, 100, &word_size));
+    layz_api * const api = new_api(NULL);
+    event_log_n = 0;
+    const layz_touch at[1] = { { 7, { 10, 10 }, layz_true } };
+
+    // down and up: a tap
+    touch(api, root, at, 1, 0.016f);
+    touch(api, root, NULL, 0, 0.016f);
+    const layz_u32 tapped[3][2] = { { 60, layz_event_press }, { 60, layz_event_release }, { 60, layz_event_tap } };
+    expect_kinds(3, tapped);
+
+    // held: a long press, and no tap after it
+    touch(api, root, at, 1, 0.016f);
+    touch(api, root, at, 1, 0.3f);
+    touch(api, root, at, 1, 0.3f);
+    touch(api, root, NULL, 0, 0.016f);
+    const layz_u32 held[3][2] = { { 60, layz_event_press }, { 60, layz_event_long_press }, { 60, layz_event_release } };
+    expect_kinds(3, held);
+
+    // moved off: cancelled
+    const layz_touch moved[1] = { { 7, { 40, 10 }, layz_true } };
+    touch(api, root, at, 1, 0.016f);
+    touch(api, root, moved, 1, 0.016f);
+    touch(api, root, NULL, 0, 0.016f);
+    const layz_u32 cancelled[2][2] = { { 60, layz_event_press }, { 60, layz_event_cancel } };
+    expect_kinds(2, cancelled);
+}
+
+static void test_finger_scroll_and_momentum(void)
+{
+    layz_node * const page = handler(0, 70, layz_events_scroll);
+    page->width = fixed(100), page->height = fixed(100);
+    page->clip = layz_clip_y;
+    layz_node * const tall = node(1);
+    tall->width = fixed(100), tall->height = fixed(1000);
+    layz_append_child(page, tall);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(page, 100, 100, &word_size));
+    layz_api * const api = new_api(NULL);
+    event_log_n = 0;
+
+    // up 20 a frame: the content follows (past the slop: from the press)
+    const layz_touch path[3] = { { 3, { 50, 80 }, layz_true }, { 3, { 50, 60 }, layz_true }, { 3, { 50, 40 }, layz_true } };
+    for (int i = 0; i < 3; i++) touch(api, page, &path[i], 1, 0.016f);
+    TEST_ASSERT_EQUAL(2, event_log_n);
+    TEST_ASSERT_EQUAL_FLOAT(-20, event_log[0].delta.y);
+    TEST_ASSERT_EQUAL_FLOAT(-20, event_log[1].delta.y);
+    event_log_n = 0;
+
+    // let go moving: momentum, slowing, then stopping
+    touch(api, page, NULL, 0, 0.016f);
+    TEST_ASSERT_EQUAL(1, event_log_n);
+    float last = event_log[0].delta.y;
+    TEST_ASSERT_TRUE(last < 0.0f);
+    event_log_n = 0;
+    int frames = 0;
+    for (; frames < 200; frames++)
+    {
+        touch(api, page, NULL, 0, 0.016f);
+        if (event_log_n == 0) break;
+        TEST_ASSERT_TRUE(event_log[0].delta.y < 0.0f && event_log[0].delta.y > last);
+        last = event_log[0].delta.y;
+        event_log_n = 0;
+    }
+    TEST_ASSERT_TRUE(frames > 5 && frames < 200);
+}
+
+static void test_pinch(void)
+{
+    layz_node * const root = handler(0, 80, layz_events_pinch);
+    root->width = fixed(100), root->height = fixed(100);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 100, 100, &word_size));
+    layz_api * const api = new_api(NULL);
+    event_log_n = 0;
+
+    const layz_touch one[1] = { { 1, { 40, 50 }, layz_true } };
+    const layz_touch two[2] = { { 1, { 40, 50 }, layz_true }, { 2, { 60, 50 }, layz_true } };
+    const layz_touch wide[2] = { { 1, { 30, 50 }, layz_true }, { 2, { 70, 50 }, layz_true } };
+    touch(api, root, one, 1, 0.016f);
+    touch(api, root, two, 2, 0.016f);
+    touch(api, root, wide, 2, 0.016f);
+    touch(api, root, one, 1, 0.016f);
+    touch(api, root, NULL, 0, 0.016f);
+    TEST_ASSERT_EQUAL(3, event_log_n);
+    TEST_ASSERT_EQUAL(layz_event_pinch, event_log[0].kind);
+    TEST_ASSERT_EQUAL(layz_event_pinch, event_log[1].kind);
+    TEST_ASSERT_EQUAL(layz_event_pinch, event_log[2].kind);
+    event_log_n = 0;
+
+    // with no pinch node: two fingers scroll
+    layz_node * const page = handler(0, 81, layz_events_scroll);
+    page->width = fixed(100), page->height = fixed(100);
+    page->clip = layz_clip_y;
+    layz_node * const tall = node(1);
+    tall->width = fixed(100), tall->height = fixed(500);
+    layz_append_child(page, tall);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(page, 100, 100, &word_size));
+    const layz_touch up[2] = { { 1, { 40, 40 }, layz_true }, { 2, { 60, 40 }, layz_true } };
+    touch(api, page, two, 2, 0.016f);
+    touch(api, page, up, 2, 0.016f);
+    touch(api, page, NULL, 0, 0.016f);
+    TEST_ASSERT_EQUAL(1, event_log_n);
+    TEST_ASSERT_EQUAL(layz_event_scroll, event_log[0].kind);
+    TEST_ASSERT_EQUAL_FLOAT(-10, event_log[0].delta.y);
+}
+
+static void test_wheel_momentum(void)
+{
+    layz_node * const page = handler(0, 90, layz_events_scroll);
+    page->width = fixed(100), page->height = fixed(100);
+    page->clip = layz_clip_y;
+    layz_node * const tall = node(1);
+    tall->width = fixed(100), tall->height = fixed(1000);
+    layz_append_child(page, tall);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(page, 100, 100, &word_size));
+    layz_api * const api = new_api(NULL);
+    layz_options options = *layz_api_options(api);
+    options.wheel_momentum = layz_true;
+    layz_api_set_options(api, &options);
+    event_log_n = 0;
+
+    // a step of 30, spread over frames: about 30 in all
+    wheel(api, page, 50, 50, -30);
+    float total = 0.0f;
+    int frames = 0;
+    for (; frames < 200; frames++)
+    {
+        for (int i = 0; i < event_log_n; i++) total += event_log[i].delta.y;
+        const int told = event_log_n;
+        event_log_n = 0;
+        if (frames > 0 && told == 0) break;
+        pointer(api, page, 50, 50, 0);
+    }
+    TEST_ASSERT_TRUE(frames > 3);
+    TEST_ASSERT_TRUE(total < -20.0f && total >= -30.5f);
+}
+
+// the counts, from the log's handler, kept by a second handler
+static layz_u32 last_clicks[8];
+static int last_clicks_n;
+static void count_clicks(layz_node * const n, void * const userdata, const layz_event * const e)
+{
+    log_event(n, userdata, e);
+    if (e->kind == layz_event_click || e->kind == layz_event_tap) last_clicks[last_clicks_n++] = e->clicks;
+}
+static const layz_node_vtable counting_kind = { .kind = 3, .handle_event = count_clicks };
+
+static void test_double_click(void)
+{
+    layz_node * const root = node(0);
+    layz_node_init(root, &counting_kind);
+    root->id = 101;
+    root->events = layz_events_click | layz_events_tap;
+    root->width = fixed(100), root->height = fixed(100);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 100, 100, &word_size));
+    layz_api * const api = new_api(NULL);
+    last_clicks_n = 0;
+    for (int i = 0; i < 3; i++)
+    {
+        pointer(api, root, 10, 10, layz_button_left);
+        pointer(api, root, 11, 10, 0);
+    }
+    // too slow, then too far
+    input(api, root, (layz_input){ .mouse = { 10, 10 } }, 1.0f);
+    pointer(api, root, 10, 10, layz_button_left);
+    pointer(api, root, 10, 10, 0);
+    pointer(api, root, 60, 60, layz_button_left);
+    pointer(api, root, 60, 60, 0);
+    // taps count apart from clicks
+    const layz_touch at[1] = { { 1, { 60, 60 }, layz_true } };
+    touch(api, root, at, 1, 0.016f);
+    touch(api, root, NULL, 0, 0.016f);
+    touch(api, root, at, 1, 0.016f);
+    touch(api, root, NULL, 0, 0.016f);
+    const layz_u32 expected[7] = { 1, 2, 3, 1, 1, 1, 2 };
+    TEST_ASSERT_EQUAL(7, last_clicks_n);
+    for (int i = 0; i < 7; i++) TEST_ASSERT_EQUAL(expected[i], last_clicks[i]);
+    event_log_n = 0;
+}
+
+static void keys(layz_api * const api, layz_node * const root, const layz_key * const k, const layz_u32 n)
+{
+    input(api, root, (layz_input){ .mouse = { -100, -100 }, .keys = k, .keys_n = n }, 0.016f);
+}
+
+static void test_focus_and_keys(void)
+{
+    // a form (110, keys) of fields a, b, c (111-113, focusable, keys); b
+    // stops keys (a text area keeping Tab)
+    layz_node * const root = handler(0, 110, layz_events_key);
+    root->width = fixed(300), root->height = fixed(100);
+    layz_node * const a = handler(1, 111, layz_events_focus | layz_events_key);
+    layz_node * const b = handler(2, 112, layz_events_focus | layz_events_key | layz_events_key_stop);
+    layz_node * const c = handler(3, 113, layz_events_focus | layz_events_key);
+    a->width = b->width = c->width = fixed(100);
+    a->height = b->height = c->height = fixed(100);
+    layz_append_child(root, a);
+    layz_append_child(root, b);
+    layz_append_child(root, c);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 300, 100, &word_size));
+    layz_api * const api = new_api(NULL);
+    event_log_n = 0;
+
+    // a press focuses a; Tab: to b (a blurred)
+    pointer(api, root, 50, 50, layz_button_left);
+    pointer(api, root, 50, 50, 0);
+    TEST_ASSERT_EQUAL(111, layz_focused(api));
+    event_log_n = 0;
+    const layz_key tab = { LAYZ_KEY_TAB, 0, layz_key_press, '\t' };
+    keys(api, root, &tab, 1);
+    TEST_ASSERT_EQUAL(112, layz_focused(api));
+    const layz_u32 to_b[4][2] = {
+        { 111, layz_event_key }, { 110, layz_event_key }, { 111, layz_event_blur }, { 112, layz_event_focus },
+    };
+    expect_kinds(4, to_b);
+
+    // b keeps Tab: told, focus stays
+    keys(api, root, &tab, 1);
+    TEST_ASSERT_EQUAL(112, layz_focused(api));
+    const layz_u32 kept[1][2] = { { 112, layz_event_key } };
+    expect_kinds(1, kept);
+
+    // from c, Tab wraps to a, Shift+Tab back to c
+    layz_focus(api, root, 113, &word_size);
+    event_log_n = 0;
+    keys(api, root, &tab, 1);
+    TEST_ASSERT_EQUAL(111, layz_focused(api));
+    const layz_key back = { LAYZ_KEY_TAB, LAYZ_MOD_SHIFT, layz_key_press, 0 };
+    keys(api, root, &back, 1);
+    TEST_ASSERT_EQUAL(113, layz_focused(api));
+    event_log_n = 0;
+
+    // a press on nothing focusable: focus goes
+    a->events = layz_events_key;
+    root->events = layz_events_none;
+    pointer(api, root, 250, 50, layz_button_left);
+    pointer(api, root, 250, 50, 0);
+    pointer(api, root, 50, 50, layz_button_left);
+    pointer(api, root, 50, 50, 0);
+    TEST_ASSERT_EQUAL(0, layz_focused(api));
+    event_log_n = 0;
+
+    // a focused node gone from the tree: no focus
+    layz_focus(api, root, 113, &word_size);
+    layz_remove(c);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 300, 100, &word_size));
+    pointer(api, root, -1, -1, 0);
+    TEST_ASSERT_EQUAL(0, layz_focused(api));
+    event_log_n = 0;
+}
+
+static void test_scroll_into_view(void)
+{
+    // a page (120) of a list (121) of 10 rows of 30; row 8 at 240
+    layz_node * const page = handler(0, 120, layz_events_scroll);
+    page->width = fixed(100), page->height = fixed(100);
+    page->clip = layz_clip_y;
+    page->direction = layz_direction_column;
+    layz_node * const list = handler(1, 121, layz_events_scroll);
+    list->width = fixed(100), list->height = fixed(60);
+    list->clip = layz_clip_y;
+    list->direction = layz_direction_column;
+    layz_node * const spacer = node(2);
+    spacer->width = fixed(100), spacer->height = fixed(200);
+    layz_append_child(page, spacer);
+    layz_append_child(page, list);
+    for (int i = 0; i < 10; i++)
+    {
+        layz_node * const row = node(3 + i);
+        row->width = fixed(100), row->height = fixed(30);
+        layz_append_child(list, row);
+    }
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(page, 100, 100, &word_size));
+    event_log_n = 0;
+    // row 8 (list y 240-270, at 440 on the page): the list by -210 (to show
+    // it at its bottom), then the page by -160 (the list's bottom, 260, in)
+    layz_scroll_into_view(&nodes[3 + 8], &word_size);
+    TEST_ASSERT_EQUAL(2, event_log_n);
+    TEST_ASSERT_EQUAL(121, event_log[0].id);
+    TEST_ASSERT_EQUAL_FLOAT(-210, event_log[0].delta.y);
+    TEST_ASSERT_EQUAL(120, event_log[1].id);
+    TEST_ASSERT_EQUAL_FLOAT(-160, event_log[1].delta.y);
+    event_log_n = 0;
+}
+
+static void test_api_options(void)
+{
+    // defaults, and the size growing with the capacities
+    layz_size small = 0, big = 0;
+    layz_options options = { .max_touches = 2, .max_chain = 2 };
+    TEST_ASSERT_EQUAL(layz_alloc, layz_api_init(NULL, &options, 0, NULL, &small));
+    options.max_touches = 20;
+    TEST_ASSERT_EQUAL(layz_alloc, layz_api_init(NULL, &options, 0, NULL, &big));
+    TEST_ASSERT_TRUE(big > small);
+    layz_api * const api = new_api(NULL);
+    const layz_options * const o = layz_api_options(api);
+    TEST_ASSERT_EQUAL_FLOAT(8, o->slop);
+    TEST_ASSERT_EQUAL(16, o->max_chain);
+    TEST_ASSERT_EQUAL(10, o->max_touches);
+    // settings change, capacities don't
+    layz_options changed = *o;
+    changed.slop = 3;
+    changed.max_chain = 99;
+    layz_api_set_options(api, &changed);
+    TEST_ASSERT_EQUAL_FLOAT(3, layz_api_options(api)->slop);
+    TEST_ASSERT_EQUAL(16, layz_api_options(api)->max_chain);
+
+    // a chain of 1: a click told to the innermost handler alone
+    layz_node * const root = handler(0, 130, layz_events_click);
+    root->width = fixed(100), root->height = fixed(100);
+    layz_node * const inner = handler(1, 131, layz_events_click);
+    inner->width = fixed(50), inner->height = fixed(50);
+    layz_append_child(root, inner);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 100, 100, &word_size));
+    const layz_options one = { .max_chain = 1 };
+    layz_api * const narrow = new_api(&one);
+    event_log_n = 0;
+    pointer(narrow, root, 10, 10, layz_button_left);
+    pointer(narrow, root, 10, 10, 0);
+    const layz_u32 alone[3][2] = { { 131, layz_event_press }, { 131, layz_event_release }, { 131, layz_event_click } };
+    expect_kinds(3, alone);
+}
+
+int main(void)
+{
+    UNITY_BEGIN();
+    RUN_TEST(test_row_fits_its_children);
+    RUN_TEST(test_column_and_alignment);
+    RUN_TEST(test_grow_shares_room_and_respects_max);
+    RUN_TEST(test_grow_evens_out_smallest_first);
+    RUN_TEST(test_percent);
+    RUN_TEST(test_shrinks_largest_first_and_wraps_text);
+    RUN_TEST(test_shrinks_no_further_than_mins);
+    RUN_TEST(test_clip_scrolls_and_doesnt_shrink);
+    RUN_TEST(test_floating);
+    RUN_TEST(test_list_helpers);
+    RUN_TEST(test_paint_order);
+    RUN_TEST(test_hit);
+    RUN_TEST(test_scroll_range);
+    RUN_TEST(test_aspect);
+    RUN_TEST(test_floating_clipped);
+    RUN_TEST(test_snap);
+    RUN_TEST(test_safety);
+    RUN_TEST(test_clicks);
+    RUN_TEST(test_hover);
+    RUN_TEST(test_wheel);
+    RUN_TEST(test_mouse_drag);
+    RUN_TEST(test_scrollbar);
+    RUN_TEST(test_taps);
+    RUN_TEST(test_finger_scroll_and_momentum);
+    RUN_TEST(test_pinch);
+    RUN_TEST(test_wheel_momentum);
+    RUN_TEST(test_double_click);
+    RUN_TEST(test_focus_and_keys);
+    RUN_TEST(test_scroll_into_view);
+    RUN_TEST(test_api_options);
+    return UNITY_END();
+}

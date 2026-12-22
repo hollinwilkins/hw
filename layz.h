@@ -1,0 +1,2369 @@
+// Copyright (C) 2026 Hollin Wilkins
+// SPDX-License-Identifier: Zlib
+
+#ifndef LAYZ_H
+#define LAYZ_H
+
+/*
+
+layz.h v0.1.0 - layout library for C
+by Hollin Wilkins
+
+SECURITY
+    This library provides NO SECURITY GUARANTEES whatsoever.
+
+WHAT DOES THIS LIBRARY DO?
+    Lays out a tree of UI nodes, in the manner of clay.h: each node sized
+    (fit to its content, grow into its parent's room, fixed, or a percent of
+    its parent), padded, its children in a row or a column with a gap and
+    aligned, text wrapped by the caller's measure functions, clipped and
+    scrolled, or floating above the rest, anchored to another node. Out come
+    each node's bounds, what of it is visible, its content's size, a paint
+    order and hit testing. What's drawn, and how, is the caller's.
+
+    The tree is the caller's: a layz_node sits in each of its own UI structs,
+    the children an intrusive list (layz_append_child and the rest). layz
+    keeps no memory: build the tree once and change it, or build it again
+    each frame; each layz_layout works it all out again.
+
+COMPILING & LINKING
+    In one C/C++ file that includes this file, do this:
+        #define LAYZ_IMPLEMENTATION
+    before the include. LAYZ_STATIC makes every function static.
+    LAYZ_NO_CRT leaves the C library out (LAYZ_MEMSET can be given).
+
+USING IT
+    typedef struct label { layz_node node; scripz_text * text; } label;
+
+    // a label's text: its longest word, unwrapped and wrapped widths
+    static void label_width(const layz_node * n, void * userdata, float * min, float * width)
+    {
+        const label * l = (const label *)n;   // (node first in label)
+        ...
+    }
+    static float label_height(const layz_node * n, void * userdata, float width) { ... }
+    static const layz_node_vtable label_kind = { 1, label_width, label_height };
+
+    layz_node root, row;
+    label title;
+    layz_node_init(&root, NULL);
+    root.width = (layz_sizing){ .kind = layz_sizing_grow };
+    root.height = (layz_sizing){ .kind = layz_sizing_grow };
+    root.padding = (layz_padding){ 8, 8, 8, 8 };
+    root.direction = layz_direction_column;
+    layz_node_init(&row, NULL);
+    row.gap = 4;
+    layz_node_init(&title.node, &label_kind);
+    layz_append_child(&root, &row);
+    layz_append_child(&row, &title.node);
+
+    layz_layout(&root, window_width, window_height, fonts);   // fonts: userdata
+
+    layz_iter it;
+    layz_iter_init(&it, &root);
+    for (layz_node * n; (n = layz_iter_next(&it)) != NULL;)
+    {
+        // n->bounds: where it is; n->visible: what of it to draw (empty: skip)
+    }
+    layz_node * under = layz_hit(&root, mouse);   // its parents: what handles it
+
+    Scroll views: clip and scroll on a node; layz_clamp_scroll keeps scroll
+    in its range (layz_scroll_min) after a layout. Floating nodes: floating,
+    attach_to, anchor, target_anchor and offset; they're painted after the
+    flow, by order.
+
+    Input: give a node an id and an events mask (layz_events_click, _tap,
+    _scroll, _hover, _drag, _pinch, and their _stop bits), and its kind a
+    handle_event. Events bubble from the node under the pointer up through
+    its parents. Each frame, after layz_layout:
+        layz_input in = { mouse, buttons, wheel, touches, touches_n };
+        layz_update(&input_state, &root, &in, dt, userdata);
+    (layz_api input_state: kept from frame to frame, layz_api_init'd once;
+    its settings after that.) Scroll is reported, not done: a handler adds
+    its event's delta to its node's scroll. The mouse scrolls by its wheel
+    and scrollbars (nodes with scrollbar_of: layz_scrollbar_thumb is where
+    to draw their thumbs), fingers by dragging; both carry on as momentum.
+*/
+
+#ifndef LAYZ_NO_CRT
+#   include <stddef.h>
+#   include <stdbool.h>
+#   include <stdint.h>
+#   include <string.h>
+#   include <math.h>
+#   include <assert.h>
+#endif
+
+#ifndef LAYZ_NO_CRT
+#   ifndef layz_size
+#       define layz_size size_t
+#   endif
+#   ifndef layz_ptr
+#       define layz_ptr uintptr_t
+#   endif
+#   ifndef layz_u8
+#       define layz_u8 uint8_t
+#   endif
+#   ifndef layz_u32
+#       define layz_u32 uint32_t
+#   endif
+#   ifndef layz_u64
+#       define layz_u64 uint64_t
+#   endif
+#   ifndef layz_bool
+#       define layz_bool bool
+#   endif
+#   ifndef layz_true
+#       define layz_true true
+#   endif
+#   ifndef layz_false
+#       define layz_false false
+#   endif
+#   ifndef LAYZ_NULL
+#       define LAYZ_NULL NULL
+#   endif
+#else
+#ifndef layz_size
+#   if defined(__SIZE_TYPE__)
+#       define layz_size __SIZE_TYPE__
+#   elif defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || \
+    defined(__LP64__) || defined(_LP64) || (defined(__WORDSIZE) && __WORDSIZE == 64)
+#       define layz_size unsigned long long
+#   elif defined(__i386__) || defined(_M_IX86) || defined(__arm__) || \
+    defined(__ILP32__) || (defined(__WORDSIZE) && __WORDSIZE == 32)
+#       define layz_size unsigned int
+#   else
+#       define layz_size unsigned long
+#   endif
+#endif
+#   ifndef layz_ptr
+#       if defined(__UINTPTR_TYPE__)
+#           define layz_ptr __UINTPTR_TYPE__
+#       elif defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || \
+        defined(__LP64__) || defined(_LP64) || defined(_WIND64)
+#           define layz_ptr unsigned long long
+#       elif defined(__i386__) || defined(_M_IX86) || defined(__arm__) || \
+        defined(__ILP32__) || defined(_WIN32)
+#           define layz_ptr unsigned int
+#       else
+#           define layz_ptr unsigned long
+#       endif
+#   endif
+#   ifndef layz_u8
+#      define layz_u8 unsigned char
+#   endif
+#   ifndef layz_u32
+#      define layz_u32 unsigned
+#   endif
+#   ifndef layz_u64
+#      define layz_u64 unsigned long long
+#   endif
+#   ifndef layz_bool
+#       define layz_bool int
+#   endif
+#   ifndef layz_true
+#       define layz_true 1
+#   endif
+#   ifndef layz_false
+#       define layz_false 0
+#   endif
+#   ifndef LAYZ_NULL
+#      define LAYZ_NULL 0
+#   endif
+#endif
+
+#ifndef LAYZ_EXPORT
+#   ifdef LAYZ_STATIC
+#       define LAYZ_EXPORT static
+#   else
+#       ifdef __cplusplus
+#           define LAYZ_EXPORT extern "C"
+#       else
+#           define LAYZ_EXPORT extern
+#       endif
+#   endif
+#endif
+
+#ifdef _MSC_VER
+#   define LAYZ_INLINE static __forceinline
+#   define LAYZ_NOINLINE static __declspec(noinline)
+#   define LAYZ_ALIGNOF __alignof
+#else
+#   ifdef __has_attribute
+#       if __has_attribute(always_inline)
+#           define LAYZ_INLINE static inline __attribute__((always_inline))
+#       endif
+#       if __has_attribute(noinline)
+#           define LAYZ_NOINLINE static __attribute__((noinline))
+#       endif
+#   endif
+#   define LAYZ_ALIGNOF __alignof__
+#endif
+#ifndef LAYZ_INLINE
+#   define LAYZ_INLINE static inline
+#endif
+#ifndef LAYZ_NOINLINE
+#   define LAYZ_NOINLINE static
+#endif
+
+#ifndef LAYZ_SQRT
+#   ifndef LAYZ_NO_CRT
+#       define LAYZ_SQRT(x) sqrtf(x)
+#   else
+#       define LAYZ_SQRT(x) __builtin_sqrtf(x)
+#   endif
+#endif
+
+// round to nearest (halves away from 0)
+#ifndef LAYZ_ROUND
+#   ifndef LAYZ_NO_CRT
+#       define LAYZ_ROUND(x) roundf(x)
+#   else
+#       define LAYZ_ROUND(x) ((x) >= 0.0f ? (float)(long long)((x) + 0.5f) : -(float)(long long)(0.5f - (x)))
+#   endif
+#endif
+
+#ifndef LAYZ_MEMCPY
+#   ifndef LAYZ_NO_CRT
+#       define LAYZ_MEMCPY(dst, src, n) memcpy(dst, src, n)
+#   else
+LAYZ_INLINE void * layz__memcpy(void * const dst, const void * const src, const layz_size n)
+{
+    for (layz_size i = 0; i < n; i++) ((layz_u8 *)dst)[i] = ((const layz_u8 *)src)[i];
+    return dst;
+}
+#       define LAYZ_MEMCPY(dst, src, n) layz__memcpy(dst, src, n)
+#   endif
+#endif
+
+#ifndef LAYZ_MEMSET
+#   ifndef LAYZ_NO_CRT
+#       define LAYZ_MEMSET(dst, value, n) memset(dst, value, n)
+#   else
+LAYZ_INLINE void * layz__memset(void * const dst, const int value, const layz_size n)
+{
+    layz_u8 * const bytes = (layz_u8 *)dst;
+    for (layz_size i = 0; i < n; i++) bytes[i] = (layz_u8)value;
+    return dst;
+}
+#       define LAYZ_MEMSET(dst, value, n) layz__memset(dst, value, n)
+#   endif
+#endif
+
+typedef enum layz_result_enum
+{
+    layz_ok = 0,
+    layz_error = 1,
+    layz_alloc = 2,
+} layz_result_enum;
+typedef layz_u32 layz_result;
+
+typedef struct layz_point
+{
+    float x, y;
+} layz_point;
+
+typedef struct layz_bounds
+{
+    layz_point min;
+    layz_point max;
+} layz_bounds;
+
+typedef struct layz_node layz_node;
+
+// A node's own content (text, an image): the narrowest it can be laid out
+// (text: its longest word) and its natural width (text: unwrapped).
+// userdata: layz_layout's (the caller's context: fonts, a text builder).
+typedef void layz_measure_width(const layz_node * node, void * userdata, float * min_width, float * width);
+// its height laid out at width (text: wrapped there)
+typedef float layz_measure_height(const layz_node * node, void * userdata, float width);
+
+// Input events (layz_update). A node takes them by its events mask: each
+// kind's handles bit (handle_event is called with it) and stop bit (it goes
+// no further up), independent: handles alone lets it bubble on, stop alone
+// blocks it unhandled (a modal's backdrop).
+typedef enum layz_events_enum
+{
+    layz_events_none = 0,
+    // the mouse's press, release, click and cancel
+    layz_events_click = 1u << 0,
+    layz_events_click_stop = 1u << 1,
+    // scrolling: the wheel, a finger's drag, two fingers, a scrollbar
+    layz_events_scroll = 1u << 2,
+    layz_events_scroll_stop = 1u << 3,
+    // the mouse's enter and leave
+    layz_events_hover = 1u << 4,
+    layz_events_hover_stop = 1u << 5,
+    // a finger's press, release, tap, long press and cancel
+    layz_events_tap = 1u << 6,
+    layz_events_tap_stop = 1u << 7,
+    // draggable: the mouse's (left button) or a finger's drag
+    layz_events_drag = 1u << 8,
+    layz_events_drag_stop = 1u << 9,
+    // two fingers' pinch
+    layz_events_pinch = 1u << 10,
+    layz_events_pinch_stop = 1u << 11,
+    // focusable (by a press on it, Tab, layz_focus): focus and blur
+    layz_events_focus = 1u << 12,
+    // keys, from the focused node up
+    layz_events_key = 1u << 13,
+    layz_events_key_stop = 1u << 14,
+} layz_events_enum;
+typedef layz_u32 layz_events;
+
+typedef enum layz_button_enum
+{
+    layz_button_left = 1u << 0,
+    layz_button_right = 1u << 1,
+    layz_button_middle = 1u << 2,
+} layz_button_enum;
+typedef layz_u32 layz_button;
+
+typedef enum layz_event_kind_enum
+{
+    layz_event_press = 0,
+    layz_event_release = 1,
+    layz_event_click = 2,
+    layz_event_scroll = 3,
+    layz_event_enter = 4,
+    layz_event_leave = 5,
+    layz_event_tap = 6,
+    layz_event_long_press = 7,
+    // a press that won't be a click or tap (it became a drag, a scroll or
+    // a pinch): its release comes no more
+    layz_event_cancel = 8,
+    layz_event_drag = 9,
+    layz_event_pinch = 10,
+    layz_event_focus = 11,
+    layz_event_blur = 12,
+    layz_event_key = 13,
+} layz_event_kind_enum;
+typedef layz_u32 layz_event_kind;
+
+// a drag's or pinch's
+typedef enum layz_phase_enum
+{
+    layz_phase_begin = 0,
+    layz_phase_move = 1,
+    layz_phase_end = 2,
+} layz_phase_enum;
+typedef layz_u32 layz_phase;
+
+// the finger of the mouse's events
+#define LAYZ_MOUSE 0xffffffffu
+
+// An event, to each node that handles it in turn (deepest first):
+// - finger: the touch's (layz_touch.finger), LAYZ_MOUSE the mouse's
+// - button: the mouse's (press, release, click, cancel)
+// - position: the pointer's (a pinch: between its fingers)
+// - origin: where its press was (drag, tap, long press)
+// - delta: scroll: this node's part (a clipping one's what its scroll range
+//   has room for, the rest bubbling on: scroll += delta scrolls it); drag:
+//   the move since the last (begin: since the press); pinch: its center's
+// - scale: a pinch's, from its begin (1 at it)
+// - clicks: a click's or tap's count (2 a double click, 3 a triple)
+// - key, mods, action, codepoint: a key event's (its layz_key)
+// - target: the deepest node under the pointer (LAYZ_NULL: none); focus,
+//   blur, key: the focused node
+typedef struct layz_event
+{
+    layz_event_kind kind;
+    layz_phase phase;
+    layz_u32 finger;
+    layz_button button;
+    layz_point position;
+    layz_point origin;
+    layz_point delta;
+    float scale;
+    layz_u32 clicks;
+    layz_u32 key;
+    layz_u32 mods;
+    layz_u32 action;
+    layz_u32 codepoint;
+    layz_node * target;
+} layz_event;
+
+typedef void layz_handle_event(layz_node * node, void * userdata, const layz_event * event);
+
+// A kind of node. A measure function NULL: no content of its own (0 by 0),
+// its size its sizing's, padding's and children's. handle_event: the events
+// its events mask takes (NULL: they're taken, nothing told).
+typedef struct layz_node_vtable
+{
+    layz_u32 kind;
+    layz_measure_width * measure_width;
+    layz_measure_height * measure_height;
+    layz_handle_event * handle_event;
+} layz_node_vtable;
+
+typedef enum layz_sizing_kind_enum
+{
+    // its content's (its children's or its measure's), padding included
+    layz_sizing_fit = 0,
+    // its parent's room left, shared with its siblings that grow
+    layz_sizing_grow = 1,
+    // value pixels
+    layz_sizing_fixed = 2,
+    // value (0 to 1) of its parent's content size
+    layz_sizing_percent = 3,
+} layz_sizing_kind_enum;
+typedef layz_u32 layz_sizing_kind;
+
+// along an axis: by kind, then kept in [min, max] (max 0: no limit)
+typedef struct layz_sizing
+{
+    layz_sizing_kind kind;
+    float value;
+    float min, max;
+} layz_sizing;
+
+typedef struct layz_padding
+{
+    float left, top, right, bottom;
+} layz_padding;
+
+typedef enum layz_direction_enum
+{
+    // children left to right
+    layz_direction_row = 0,
+    // children top to bottom
+    layz_direction_column = 1,
+} layz_direction_enum;
+typedef layz_u32 layz_direction;
+
+typedef enum layz_align_enum
+{
+    layz_align_start = 0,
+    layz_align_center = 1,
+    layz_align_end = 2,
+} layz_align_enum;
+typedef layz_u32 layz_align;
+
+typedef enum layz_clip_enum
+{
+    layz_clip_none = 0,
+    layz_clip_x = 1u << 0,
+    layz_clip_y = 1u << 1,
+} layz_clip_enum;
+typedef layz_u32 layz_clip;
+
+typedef enum layz_floating_enum
+{
+    // in its parent's flow
+    layz_floating_none = 0,
+    // out of the flow, placed against its parent
+    layz_floating_parent = 1,
+    // against the root
+    layz_floating_root = 2,
+    // against attach_to
+    layz_floating_node = 3,
+} layz_floating_enum;
+typedef layz_u32 layz_floating;
+
+// a point of a box: x of left, center, right (0-2) + 3 times y of top,
+// center, bottom
+typedef enum layz_anchor_enum
+{
+    layz_anchor_top_left = 0,
+    layz_anchor_top = 1,
+    layz_anchor_top_right = 2,
+    layz_anchor_left = 3,
+    layz_anchor_center = 4,
+    layz_anchor_right = 5,
+    layz_anchor_bottom_left = 6,
+    layz_anchor_bottom = 7,
+    layz_anchor_bottom_right = 8,
+} layz_anchor_enum;
+typedef layz_u32 layz_anchor;
+
+// A node, kept in the user's own (UI) struct: its kind, its place in the
+// tree (children an intrusive list), how it's laid out, and what
+// layz_layout works out.
+struct layz_node
+{
+    const layz_node_vtable * vtable;
+
+    layz_node * parent;
+    layz_node * next;
+    layz_node * prev;
+    layz_node * first_child;
+    layz_node * last_child;
+
+    // its size; with aspect (width / height, 0: none) its height its
+    // width's over aspect (whatever height's kind; in its limits)
+    layz_sizing width;
+    layz_sizing height;
+    float aspect;
+    // inside it, around its children (or content)
+    layz_padding padding;
+    // between children
+    float gap;
+    layz_direction direction;
+    // children's alignment in it, along each axis
+    layz_align align_x;
+    layz_align align_y;
+
+    // children cut off at its bounds, and moved by scroll (a scroll view's
+    // offset: negative to see further right or down)
+    layz_clip clip;
+    layz_point scroll;
+
+    // out of the flow (floating != none): its anchor at attach_to's (its
+    // parent, the root or a node) target anchor, moved by offset
+    layz_floating floating;
+    layz_node * attach_to;
+    layz_anchor anchor;
+    layz_anchor target_anchor;
+    layz_point offset;
+    // a floating node's paint order: higher later (above), the same in the
+    // order they're placed (a floating node after its target's)
+    int order;
+    // a floating node kept inside the clips around its parent (else it
+    // escapes them, into the area)
+    layz_bool floating_clipped;
+
+    // who it is from frame to frame (0: no one; every event but scroll needs
+    // one), and the input events it takes (layz_events)
+    layz_u32 id;
+    layz_events events;
+
+    // a scrollbar (it needs an id): of scrollbar_of (which takes scroll
+    // events), along scrollbar_axis (row: x, column: y); its thumb no
+    // shorter than thumb_min (layz_scrollbar_thumb)
+    layz_node * scrollbar_of;
+    layz_direction scrollbar_axis;
+    float thumb_min;
+
+    // layout's: its box; its children's extent (for scroll limits); and
+    // what's visible of it, inside the clips around it (empty: none)
+    layz_bounds bounds;
+    layz_point content_size;
+    layz_bounds visible;
+
+    // layout's own, between passes: the narrowest it can be and the size
+    // its content asks for (x, y), its size, the clip its children are in,
+    // flags (placed: a floating node's place found), and the paint order's
+    // layers (floating nodes in order, the root's links their ends)
+    struct
+    {
+        float min[2];
+        float fit[2];
+        float size[2];
+        layz_bounds clip;
+        layz_u32 flags;
+        layz_node * next_layer;
+        layz_node * prev_layer;
+    } layz__;
+};
+
+// A node of kind vtable, alone, with no size of its own: fit, in a row, at
+// the start of its parent (any other fields set after)
+LAYZ_EXPORT void layz_node_init(layz_node * node, const layz_node_vtable * vtable);
+
+// node (out of any tree) as parent's last or first child, or next to sibling
+// (in a tree): layz_error, nothing changed, when node is in a tree (has a
+// parent) or would be in itself (parent or sibling inside it, or it)
+LAYZ_EXPORT layz_result layz_append_child(layz_node * parent, layz_node * node);
+LAYZ_EXPORT layz_result layz_prepend_child(layz_node * parent, layz_node * node);
+LAYZ_EXPORT layz_result layz_insert_before(layz_node * sibling, layz_node * node);
+LAYZ_EXPORT layz_result layz_insert_after(layz_node * sibling, layz_node * node);
+// node (and its children) out of its parent
+LAYZ_EXPORT void layz_remove(layz_node * node);
+
+// Lays out root's tree in a width by height area at (0, 0) (root's grow and
+// percent are of it): each node's bounds, content_size and visible.
+// Floating nodes escape the clips around them (visible inside the area).
+// userdata goes to the measure functions as it is.
+// layz_error: a NULL root; an area, a sizing's value or limits, padding, a
+// gap or an aspect negative or not a number; a floating node attached to
+// nothing (node with no attach_to); or floating nodes attached to each other
+// in a cycle.
+LAYZ_EXPORT layz_result layz_layout(layz_node * root, float width, float height, void * userdata);
+
+// Paint order (after a layout of root): back to front, as layers. First the
+// root's tree, parents before children, then each floating node's tree in
+// order (floating nodes inside a tree are layers of their own). Painted in
+// this order, later nodes are drawn above earlier ones.
+//     layz_iter it;
+//     layz_iter_init(&it, root);
+//     for (layz_node * n; (n = layz_iter_next(&it)) != NULL;) draw(n);
+typedef struct layz_iter
+{
+    layz_node * root;
+    // the layer being walked (its floating node, or the root), and the next
+    // node in it
+    layz_node * layer;
+    layz_node * node;
+} layz_iter;
+
+LAYZ_EXPORT void layz_iter_init(layz_iter * it, layz_node * root);
+LAYZ_EXPORT layz_node * layz_iter_next(layz_iter * it);
+
+// The frontmost node (last in paint order) whose visible area holds point:
+// the deepest there, whatever handles it found by its parents. LAYZ_NULL:
+// none (after a layout of root).
+LAYZ_EXPORT layz_node * layz_hit(layz_node * root, layz_point point);
+
+// A scroll container's (clipping) scroll range from its last layout: scroll
+// goes from the returned (0 or negative, its content past its size) to 0.
+// layz_clamp_scroll keeps node->scroll in it (in effect at the next layout).
+LAYZ_EXPORT layz_point layz_scroll_min(const layz_node * node);
+LAYZ_EXPORT void layz_clamp_scroll(layz_node * node);
+
+// Each node's bounds and visible (after a layout of root) with their edges
+// on whole device pixels (scale: device pixels a unit, 1 when they're the
+// same): nodes that meet still meet, with no gaps or overlaps between them.
+LAYZ_EXPORT void layz_snap(layz_node * root, float scale);
+
+// A scrollbar's thumb (after a layout): its bounds in the bar, from its
+// container's view, content and scroll (the whole bar: nothing to scroll)
+LAYZ_EXPORT layz_bounds layz_scrollbar_thumb(const layz_node * bar);
+
+// a finger, down (or lifted: down false, or left out)
+typedef struct layz_touch
+{
+    layz_u32 finger;
+    layz_point position;
+    layz_bool down;
+} layz_touch;
+
+// A key: the app's code for it (LAYZ_KEY_TAB: Tab, which moves focus),
+// modifiers (LAYZ_MOD_SHIFT: Shift+Tab moves back; the rest the app's),
+// press, repeat or release, and the text it types (0: none)
+#define LAYZ_KEY_TAB 9u
+#define LAYZ_MOD_SHIFT 1u
+
+typedef enum layz_key_action_enum
+{
+    layz_key_press = 0,
+    layz_key_repeat = 1,
+    layz_key_release = 2,
+} layz_key_action_enum;
+typedef layz_u32 layz_key_action;
+
+typedef struct layz_key
+{
+    layz_u32 key;
+    layz_u32 mods;
+    layz_key_action action;
+    layz_u32 codepoint;
+} layz_key;
+
+// A frame's input: the mouse (where, its buttons down, its wheel's delta
+// since the last frame), the fingers down and the keys since the last frame
+typedef struct layz_input
+{
+    layz_point mouse;
+    layz_button buttons;
+    layz_point wheel;
+    const layz_touch * touches;
+    layz_u32 touches_n;
+    const layz_key * keys;
+    layz_u32 keys_n;
+} layz_input;
+
+// Input's settings (layz_options_init's defaults for those left 0)
+typedef struct layz_options
+{
+    // how far a press moves to be a drag, not a click or tap (8)
+    float slop;
+    // how long a finger's press held still is a long press (0.5 s)
+    float long_press;
+    // momentum: the part of its speed lost a second (4), and the speed it
+    // stops below (20 a second)
+    float friction;
+    float min_speed;
+    // clicks (or taps) on the same node this soon and close a double (0.4 s)
+    float double_click;
+    // the wheel's steps as momentum (false: trackpads have their own)
+    layz_bool wheel_momentum;
+    // capacities: the most nodes a press or hover reaches up through (16;
+    // the rest go untold), and the most fingers followed at once (10)
+    layz_u32 max_chain;
+    layz_u32 max_touches;
+    // true once layz_options_init has filled it in
+    layz_bool is_initialized;
+} layz_options;
+
+// Input state from frame to frame (one a window): opaque, in the caller's
+// memory.
+typedef struct layz_api layz_api;
+
+LAYZ_EXPORT void layz_options_init(layz_options * options);
+
+// An api in buffer (buffer_len bytes, aligned as malloc's): required_size is
+// what it takes, and layz_alloc when buffer_len is less (0 and LAYZ_NULL:
+// the size alone). options: LAYZ_NULL for the defaults.
+LAYZ_EXPORT layz_result layz_api_init(layz_api ** api, const layz_options * options, layz_size buffer_len, void * buffer, layz_size * required_size);
+LAYZ_EXPORT const layz_options * layz_api_options(const layz_api * api);
+// its settings changed (its capacities, max_chain and max_touches, kept)
+LAYZ_EXPORT void layz_api_set_options(layz_api * api, const layz_options * options);
+
+// A frame's input (after a layout of root; dt: seconds since the last):
+// handle_event called, with userdata, for
+// - the mouse: leave and enter, each button's press (on the nodes under
+//   it), release (on those it pressed) and click (those still under it);
+//   the left button's drag (on a draggable node; a cancel for its click), or
+//   on a scrollbar its thumb's drag or a page
+// - the wheel: scroll (as momentum with wheel_momentum)
+// - each finger: press, release, tap and long press, cancel; its drag (on a
+//   draggable node) or scroll (content following it, momentum after)
+// - two fingers: a pinch (on a pinch node), or else scroll
+// - momentum: scroll, slowing
+// Every event but scroll reaches nodes with ids only.
+LAYZ_EXPORT layz_result layz_update(layz_api * api, layz_node * root, const layz_input * input, float dt, void * userdata);
+
+// The focused node's id (0: none). layz_focus moves focus to id (0: none):
+// blur to the node that had it, focus to the one that has it. Keys go to the
+// focused node and up from it; a Tab none stopped moves focus to the next
+// focusable node in the tree (Shift: the one before), scrolled into view.
+// A press focuses the focusable node under it (none: focus goes).
+LAYZ_EXPORT layz_u32 layz_focused(const layz_api * api);
+LAYZ_EXPORT void layz_focus(layz_api * api, layz_node * root, layz_u32 id, void * userdata);
+
+// node's clipping ancestors scrolled (scroll events: report only, innermost
+// first, each in its range) to show it, as much of it as fits
+LAYZ_EXPORT void layz_scroll_into_view(layz_node * node, void * userdata);
+
+#endif // LAYZ_H
+
+#ifdef LAYZ_IMPLEMENTATION
+#ifndef LAYZ_IMPLEMENTED
+#define LAYZ_IMPLEMENTED
+
+// The layout, as clay's: widths (what content asks for bottom up, then each
+// node's from its parent's, top down), then heights (text measured at its
+// width), then places (in flow, then floating nodes against their targets),
+// then what's visible. No memory: walks follow the tree's links, and
+// between passes each node keeps its own (layz__).
+
+#define LAYZ__PLACED 1u
+#define LAYZ__PLACING 2u
+#define LAYZ__HUGE 3.0e38f
+
+LAYZ_INLINE float layz__min(const float a, const float b) { return a < b ? a : b; }
+LAYZ_INLINE float layz__max(const float a, const float b) { return a > b ? a : b; }
+
+LAYZ_INLINE const layz_sizing * layz__sizing(const layz_node * const n, const int axis)
+{
+    return axis == 0 ? &n->width : &n->height;
+}
+
+LAYZ_INLINE float layz__pad_start(const layz_node * const n, const int axis)
+{
+    return axis == 0 ? n->padding.left : n->padding.top;
+}
+
+LAYZ_INLINE float layz__pad(const layz_node * const n, const int axis)
+{
+    return axis == 0 ? n->padding.left + n->padding.right : n->padding.top + n->padding.bottom;
+}
+
+LAYZ_INLINE float layz__at(const layz_point p, const int axis) { return axis == 0 ? p.x : p.y; }
+
+LAYZ_INLINE float layz__clamp(const layz_sizing * const s, const float v)
+{
+    float r = layz__max(v, s->min);
+    if (s->max > 0.0f) r = layz__min(r, layz__max(s->max, s->min));
+    return r;
+}
+
+LAYZ_INLINE layz_bool layz__in_flow(const layz_node * const n) { return n->floating == layz_floating_none; }
+
+// its sizing's kind along axis: a height by aspect is fixed (by its width)
+LAYZ_INLINE layz_sizing_kind layz__kind(const layz_node * const n, const int axis)
+{
+    return axis == 1 && n->aspect > 0.0f ? (layz_sizing_kind)layz_sizing_fixed : layz__sizing(n, axis)->kind;
+}
+
+LAYZ_INLINE layz_bool layz__clips(const layz_node * const n, const int axis)
+{
+    return (n->clip & (axis == 0 ? layz_clip_x : layz_clip_y)) != 0u;
+}
+
+LAYZ_INLINE layz_bool layz__measured(const layz_node * const n)
+{
+    return n->vtable != LAYZ_NULL && (n->vtable->measure_width != LAYZ_NULL || n->vtable->measure_height != LAYZ_NULL);
+}
+
+// the next node of root's tree, parents before children (skip: past node's
+// children); LAYZ_NULL past the last
+static layz_node * layz__next_pre(layz_node * node, const layz_node * const root, const layz_bool skip)
+{
+    if (!skip && node->first_child != LAYZ_NULL) return node->first_child;
+    while (node != root)
+    {
+        if (node->next != LAYZ_NULL) return node->next;
+        node = node->parent;
+    }
+    return LAYZ_NULL;
+}
+
+static layz_node * layz__deepest_first(layz_node * node)
+{
+    while (node->first_child != LAYZ_NULL) node = node->first_child;
+    return node;
+}
+
+// children before parents
+static layz_node * layz__next_post(layz_node * const node, const layz_node * const root)
+{
+    if (node == root) return LAYZ_NULL;
+    if (node->next != LAYZ_NULL) return layz__deepest_first(node->next);
+    return node->parent;
+}
+
+// What node's content asks for along axis, padding in: fit (its natural
+// size) and min (the narrowest), its children's (in flow) or its measure's,
+// then its sizing's (fixed exactly; percent its own later).
+static void layz__fit(layz_node * const n, const int axis, void * const userdata)
+{
+    const layz_sizing * const s = layz__sizing(n, axis);
+    float fit = 0.0f, min = 0.0f;
+    if (layz__measured(n))
+    {
+        if (axis == 0 && n->vtable->measure_width != LAYZ_NULL)
+        {
+            n->vtable->measure_width(n, userdata, &min, &fit);
+        }
+        else if (axis == 1 && n->vtable->measure_height != LAYZ_NULL)
+        {
+            fit = min = n->vtable->measure_height(n, userdata, layz__max(n->layz__.size[0] - layz__pad(n, 0), 0.0f));
+        }
+    }
+    else
+    {
+        const layz_bool along = (int)n->direction == axis;
+        layz_u32 count = 0;
+        for (const layz_node * c = n->first_child; c != LAYZ_NULL; c = c->next)
+        {
+            if (!layz__in_flow(c)) continue;
+            if (along)
+            {
+                fit += c->layz__.fit[axis];
+                min += c->layz__.min[axis];
+            }
+            else
+            {
+                fit = layz__max(fit, c->layz__.fit[axis]);
+                min = layz__max(min, c->layz__.min[axis]);
+            }
+            count++;
+        }
+        if (along && count > 1u)
+        {
+            fit += n->gap * (float)(count - 1u);
+            min += n->gap * (float)(count - 1u);
+        }
+    }
+    // a clipped axis scrolls: its content doesn't hold it open
+    if (layz__clips(n, axis)) min = 0.0f;
+    const float pad = layz__pad(n, axis);
+    switch (layz__kind(n, axis))
+    {
+        case layz_sizing_fixed:
+            fit = min = layz__clamp(s, axis == 1 && n->aspect > 0.0f ? n->layz__.size[0] / n->aspect : s->value);
+            break;
+        case layz_sizing_percent:
+            fit = min = layz__clamp(s, 0.0f);
+            break;
+        default:
+            fit = layz__clamp(s, fit + pad);
+            min = layz__min(layz__clamp(s, min + pad), fit);
+            break;
+    }
+    n->layz__.fit[axis] = fit;
+    n->layz__.min[axis] = min;
+}
+
+// a node's size across its parent's content (room), or as a floating or
+// root node in room: grow fills it, percent is of it, fit and fixed keep
+// theirs (fit shrinks to it, not past its min, unless shrink is false)
+static float layz__size_in(const layz_node * const n, const int axis, const float room, const layz_bool shrink)
+{
+    const layz_sizing * const s = layz__sizing(n, axis);
+    switch (layz__kind(n, axis))
+    {
+        case layz_sizing_grow: return layz__max(n->layz__.min[axis], layz__clamp(s, room));
+        case layz_sizing_percent: return layz__clamp(s, s->value * room);
+        case layz_sizing_fixed: return n->layz__.fit[axis];
+        default: return shrink ? layz__max(n->layz__.min[axis], layz__min(n->layz__.fit[axis], room)) : n->layz__.fit[axis];
+    }
+}
+
+// n's children's sizes along axis, n's own size known
+static void layz__size_children(layz_node * const n, const int axis)
+{
+    const float content = layz__max(n->layz__.size[axis] - layz__pad(n, axis), 0.0f);
+    const layz_bool clips = layz__clips(n, axis);
+    if ((int)n->direction != axis)
+    {
+        for (layz_node * c = n->first_child; c != LAYZ_NULL; c = c->next)
+        {
+            c->layz__.size[axis] = layz__size_in(c, axis, content, layz__in_flow(c) && !clips);
+        }
+        return;
+    }
+
+    // along the flow: percent of the content, the rest at what they ask
+    // for; then room left grows the growing, or too little shrinks the fit
+    // and growing (the largest first, not past their mins)
+    float total = 0.0f;
+    layz_u32 count = 0;
+    for (layz_node * c = n->first_child; c != LAYZ_NULL; c = c->next)
+    {
+        if (!layz__in_flow(c))
+        {
+            c->layz__.size[axis] = layz__size_in(c, axis, content, layz_false);
+            continue;
+        }
+        const layz_sizing * const s = layz__sizing(c, axis);
+        c->layz__.size[axis] = layz__kind(c, axis) == layz_sizing_percent ? layz__clamp(s, s->value * content) : c->layz__.fit[axis];
+        total += c->layz__.size[axis];
+        count++;
+    }
+    if (count > 1u) total += n->gap * (float)(count - 1u);
+
+    // (each step takes a child to its next size or limit: a few a child)
+    float left = content - total;
+    for (layz_u32 steps = 0; left > 1e-4f && steps < 4u * count + 8u; steps++)
+    {
+        // the smallest growing children up to the next size (or their max)
+        float smallest = LAYZ__HUGE, next = LAYZ__HUGE;
+        layz_u32 m = 0;
+        for (const layz_node * c = n->first_child; c != LAYZ_NULL; c = c->next)
+        {
+            const layz_sizing * const s = layz__sizing(c, axis);
+            if (!layz__in_flow(c) || layz__kind(c, axis) != layz_sizing_grow) continue;
+            const float v = c->layz__.size[axis];
+            if (s->max > 0.0f && v >= s->max) continue;
+            if (v < smallest) { next = smallest; smallest = v; m = 1; }
+            else if (v == smallest) m++;
+            else if (v < next) next = v;
+        }
+        if (m == 0u) break;
+        const float add = layz__min(next - smallest, left / (float)m);
+        for (layz_node * c = n->first_child; c != LAYZ_NULL; c = c->next)
+        {
+            const layz_sizing * const s = layz__sizing(c, axis);
+            if (!layz__in_flow(c) || layz__kind(c, axis) != layz_sizing_grow || c->layz__.size[axis] != smallest) continue;
+            if (s->max > 0.0f && smallest >= s->max) continue;
+            const float grown = s->max > 0.0f ? layz__min(smallest + add, s->max) : smallest + add;
+            left -= grown - smallest;
+            c->layz__.size[axis] = grown;
+        }
+    }
+    for (layz_u32 steps = 0; !clips && left < -1e-4f && steps < 4u * count + 8u; steps++)
+    {
+        // the largest shrinking children down to the next size (or their min)
+        float largest = -1.0f, next = -1.0f;
+        layz_u32 m = 0;
+        for (const layz_node * c = n->first_child; c != LAYZ_NULL; c = c->next)
+        {
+            const layz_sizing_kind k = layz__kind(c, axis);
+            if (!layz__in_flow(c) || (k != layz_sizing_fit && k != layz_sizing_grow)) continue;
+            const float v = c->layz__.size[axis];
+            if (v <= c->layz__.min[axis]) continue;
+            if (v > largest) { next = largest; largest = v; m = 1; }
+            else if (v == largest) m++;
+            else if (v > next) next = v;
+        }
+        if (m == 0u) break;
+        const float take = layz__min(largest - layz__max(next, 0.0f), -left / (float)m);
+        for (layz_node * c = n->first_child; c != LAYZ_NULL; c = c->next)
+        {
+            const layz_sizing_kind k = layz__kind(c, axis);
+            if (!layz__in_flow(c) || (k != layz_sizing_fit && k != layz_sizing_grow) || c->layz__.size[axis] != largest) continue;
+            const float shrunk = layz__max(largest - take, c->layz__.min[axis]);
+            left += largest - shrunk;
+            c->layz__.size[axis] = shrunk;
+        }
+    }
+}
+
+// sizes along axis: what content asks for (bottom up), then each node's
+// (top down), the root's in room
+static void layz__size_axis(layz_node * const root, const int axis, const float room, void * const userdata)
+{
+    for (layz_node * n = layz__deepest_first(root); n != LAYZ_NULL; n = layz__next_post(n, root)) layz__fit(n, axis, userdata);
+    root->layz__.size[axis] = layz__size_in(root, axis, room, layz_true);
+    for (layz_node * n = root; n != LAYZ_NULL; n = layz__next_pre(n, root, layz_false)) layz__size_children(n, axis);
+}
+
+static void layz__set_box(layz_node * const n, const float x, const float y)
+{
+    n->bounds.min.x = x;
+    n->bounds.min.y = y;
+    n->bounds.max.x = x + n->layz__.size[0];
+    n->bounds.max.y = y + n->layz__.size[1];
+}
+
+// n's children in flow placed in it (n placed), and its content size
+static void layz__place_children(layz_node * const n)
+{
+    float total[2] = { 0.0f, 0.0f };
+    layz_u32 count = 0;
+    const int main = n->direction == layz_direction_column ? 1 : 0;
+    for (const layz_node * c = n->first_child; c != LAYZ_NULL; c = c->next)
+    {
+        if (!layz__in_flow(c)) continue;
+        total[main] += c->layz__.size[main];
+        total[1 - main] = layz__max(total[1 - main], c->layz__.size[1 - main]);
+        count++;
+    }
+    if (count > 1u) total[main] += n->gap * (float)(count - 1u);
+    n->content_size.x = total[0] + layz__pad(n, 0);
+    n->content_size.y = total[1] + layz__pad(n, 1);
+
+    const layz_align align[2] = { n->align_x, n->align_y };
+    float start[2], room[2];
+    for (int a = 0; a < 2; a++)
+    {
+        start[a] = layz__at(n->bounds.min, a) + layz__pad_start(n, a) + layz__at(n->scroll, a);
+        room[a] = n->layz__.size[a] - layz__pad(n, a);
+    }
+    float at = start[main] + layz__max(room[main] - total[main], 0.0f) * 0.5f * (float)align[main];
+    for (layz_node * c = n->first_child; c != LAYZ_NULL; c = c->next)
+    {
+        if (!layz__in_flow(c)) continue;
+        const int cross = 1 - main;
+        const float across = start[cross] + layz__max(room[cross] - c->layz__.size[cross], 0.0f) * 0.5f * (float)align[cross];
+        if (main == 0) layz__set_box(c, at, across);
+        else layz__set_box(c, across, at);
+        at += c->layz__.size[main] + n->gap;
+    }
+}
+
+// the places of the nodes in flow below top (placed), to its floating ones
+static void layz__place_tree(layz_node * const top)
+{
+    for (layz_node * n = top; n != LAYZ_NULL;)
+    {
+        const layz_bool floating_below = n != top && !layz__in_flow(n);
+        if (!floating_below) layz__place_children(n);
+        n = layz__next_pre(n, top, floating_below);
+    }
+}
+
+// whether n's place is known: no floating node above it (or it) unplaced;
+// else that node
+static layz_node * layz__unplaced_above(layz_node * n)
+{
+    for (; n != LAYZ_NULL; n = n->parent)
+    {
+        if (!layz__in_flow(n) && (n->layz__.flags & LAYZ__PLACED) == 0u) return n;
+    }
+    return LAYZ_NULL;
+}
+
+static layz_point layz__anchor_point(const layz_bounds b, const layz_anchor anchor)
+{
+    const float fx = 0.5f * (float)(anchor % 3u);
+    const float fy = 0.5f * (float)(anchor / 3u);
+    layz_point p;
+    p.x = b.min.x + (b.max.x - b.min.x) * fx;
+    p.y = b.min.y + (b.max.y - b.min.y) * fy;
+    return p;
+}
+
+// a floating node placed against its target (placed first), then its tree
+static layz_result layz__place_floating(layz_node * const n, layz_node * const root)
+{
+    if ((n->layz__.flags & LAYZ__PLACED) != 0u) return layz_ok;
+    if ((n->layz__.flags & LAYZ__PLACING) != 0u) return layz_error;
+    const layz_node * target = n->floating == layz_floating_parent ? n->parent :
+        n->floating == layz_floating_root ? root : n->attach_to;
+    if (target == LAYZ_NULL || n->anchor > layz_anchor_bottom_right || n->target_anchor > layz_anchor_bottom_right) return layz_error;
+    n->layz__.flags |= LAYZ__PLACING;
+    for (layz_node * above = layz__unplaced_above((layz_node *)target); above != LAYZ_NULL; above = layz__unplaced_above((layz_node *)target))
+    {
+        const layz_result r = layz__place_floating(above, root);
+        if (r != layz_ok) return r;
+    }
+    const layz_point to = layz__anchor_point(target->bounds, n->target_anchor);
+    const float fx = 0.5f * (float)(n->anchor % 3u);
+    const float fy = 0.5f * (float)(n->anchor / 3u);
+    layz__set_box(n, to.x + n->offset.x - n->layz__.size[0] * fx, to.y + n->offset.y - n->layz__.size[1] * fy);
+    n->layz__.flags = (n->layz__.flags & ~LAYZ__PLACING) | LAYZ__PLACED;
+    // into the layers: after the last whose order isn't above its own
+    layz_node * after = root->layz__.prev_layer;
+    while (after != root && after->order > n->order) after = after->layz__.prev_layer;
+    n->layz__.prev_layer = after;
+    n->layz__.next_layer = after->layz__.next_layer;
+    if (after->layz__.next_layer != LAYZ_NULL) after->layz__.next_layer->layz__.prev_layer = n;
+    else root->layz__.prev_layer = n;
+    after->layz__.next_layer = n;
+    layz__place_tree(n);
+    return layz_ok;
+}
+
+LAYZ_INLINE layz_bounds layz__intersect(const layz_bounds a, const layz_bounds b)
+{
+    layz_bounds r;
+    r.min.x = layz__max(a.min.x, b.min.x);
+    r.min.y = layz__max(a.min.y, b.min.y);
+    r.max.x = layz__min(a.max.x, b.max.x);
+    r.max.y = layz__min(a.max.y, b.max.y);
+    if (r.max.x < r.min.x) r.max.x = r.min.x;
+    if (r.max.y < r.min.y) r.max.y = r.min.y;
+    return r;
+}
+
+LAYZ_EXPORT void layz_node_init(layz_node * const node, const layz_node_vtable * const vtable)
+{
+    LAYZ_MEMSET(node, 0, sizeof(*node));
+    node->vtable = vtable;
+}
+
+// whether node can go under parent: out of any tree, and parent not in it
+static layz_bool layz__can_adopt(const layz_node * const parent, const layz_node * const node)
+{
+    if (node == LAYZ_NULL || node->parent != LAYZ_NULL) return layz_false;
+    for (const layz_node * p = parent; p != LAYZ_NULL; p = p->parent)
+    {
+        if (p == node) return layz_false;
+    }
+    return layz_true;
+}
+
+LAYZ_EXPORT layz_result layz_append_child(layz_node * const parent, layz_node * const node)
+{
+    if (parent == LAYZ_NULL || !layz__can_adopt(parent, node)) return layz_error;
+    node->parent = parent;
+    node->prev = parent->last_child;
+    node->next = LAYZ_NULL;
+    if (parent->last_child != LAYZ_NULL) parent->last_child->next = node;
+    else parent->first_child = node;
+    parent->last_child = node;
+    return layz_ok;
+}
+
+LAYZ_EXPORT layz_result layz_prepend_child(layz_node * const parent, layz_node * const node)
+{
+    if (parent == LAYZ_NULL || !layz__can_adopt(parent, node)) return layz_error;
+    node->parent = parent;
+    node->prev = LAYZ_NULL;
+    node->next = parent->first_child;
+    if (parent->first_child != LAYZ_NULL) parent->first_child->prev = node;
+    else parent->last_child = node;
+    parent->first_child = node;
+    return layz_ok;
+}
+
+LAYZ_EXPORT layz_result layz_insert_before(layz_node * const sibling, layz_node * const node)
+{
+    if (sibling == LAYZ_NULL || sibling->parent == LAYZ_NULL || !layz__can_adopt(sibling->parent, node)) return layz_error;
+    layz_node * const parent = sibling->parent;
+    node->parent = parent;
+    node->next = sibling;
+    node->prev = sibling->prev;
+    if (sibling->prev != LAYZ_NULL) sibling->prev->next = node;
+    else parent->first_child = node;
+    sibling->prev = node;
+    return layz_ok;
+}
+
+LAYZ_EXPORT layz_result layz_insert_after(layz_node * const sibling, layz_node * const node)
+{
+    if (sibling == LAYZ_NULL || sibling->parent == LAYZ_NULL || !layz__can_adopt(sibling->parent, node)) return layz_error;
+    layz_node * const parent = sibling->parent;
+    node->parent = parent;
+    node->prev = sibling;
+    node->next = sibling->next;
+    if (sibling->next != LAYZ_NULL) sibling->next->prev = node;
+    else parent->last_child = node;
+    sibling->next = node;
+    return layz_ok;
+}
+
+LAYZ_EXPORT void layz_remove(layz_node * const node)
+{
+    layz_node * const parent = node->parent;
+    if (node->prev != LAYZ_NULL) node->prev->next = node->next;
+    else if (parent != LAYZ_NULL) parent->first_child = node->next;
+    if (node->next != LAYZ_NULL) node->next->prev = node->prev;
+    else if (parent != LAYZ_NULL) parent->last_child = node->prev;
+    node->parent = node->next = node->prev = LAYZ_NULL;
+}
+
+// in a layer (its top): whether n starts a layer of its own (a floating
+// node below the top), so the walk passes it by
+LAYZ_INLINE layz_bool layz__own_layer(const layz_node * const n, const layz_node * const top, const layz_node * const root)
+{
+    return n != top && n != root && !layz__in_flow(n);
+}
+
+// the next node of top's layer, parents before children
+static layz_node * layz__next_in_layer(layz_node * n, const layz_node * const top, const layz_node * const root)
+{
+    for (layz_node * c = n->first_child; c != LAYZ_NULL; c = c->next)
+    {
+        if (!layz__own_layer(c, top, root)) return c;
+    }
+    while (n != top)
+    {
+        for (layz_node * s = n->next; s != LAYZ_NULL; s = s->next)
+        {
+            if (!layz__own_layer(s, top, root)) return s;
+        }
+        n = n->parent;
+    }
+    return LAYZ_NULL;
+}
+
+// the last node of n's part of a layer (its last child's last, ...)
+static layz_node * layz__last_in_layer(layz_node * n, const layz_node * const top, const layz_node * const root)
+{
+    for (;;)
+    {
+        layz_node * c = n->last_child;
+        while (c != LAYZ_NULL && layz__own_layer(c, top, root)) c = c->prev;
+        if (c == LAYZ_NULL) return n;
+        n = c;
+    }
+}
+
+// the node before n in top's layer
+static layz_node * layz__prev_in_layer(layz_node * const n, const layz_node * const top, const layz_node * const root)
+{
+    if (n == top) return LAYZ_NULL;
+    for (layz_node * s = n->prev; s != LAYZ_NULL; s = s->prev)
+    {
+        if (!layz__own_layer(s, top, root)) return layz__last_in_layer(s, top, root);
+    }
+    return n->parent;
+}
+
+LAYZ_EXPORT void layz_iter_init(layz_iter * const it, layz_node * const root)
+{
+    it->root = root;
+    it->layer = root;
+    it->node = root;
+}
+
+LAYZ_EXPORT layz_node * layz_iter_next(layz_iter * const it)
+{
+    while (it->layer != LAYZ_NULL)
+    {
+        layz_node * const n = it->node;
+        if (n != LAYZ_NULL)
+        {
+            it->node = layz__next_in_layer(n, it->layer, it->root);
+            return n;
+        }
+        it->layer = it->layer->layz__.next_layer;
+        it->node = it->layer;
+    }
+    return LAYZ_NULL;
+}
+
+LAYZ_INLINE layz_bool layz__holds(const layz_bounds b, const layz_point p)
+{
+    return p.x >= b.min.x && p.x < b.max.x && p.y >= b.min.y && p.y < b.max.y;
+}
+
+LAYZ_EXPORT layz_node * layz_hit(layz_node * const root, const layz_point point)
+{
+    if (root == LAYZ_NULL) return LAYZ_NULL;
+    // front to back: the last layer first, each from its last node
+    for (layz_node * top = root->layz__.prev_layer != LAYZ_NULL ? root->layz__.prev_layer : root; top != LAYZ_NULL;)
+    {
+        for (layz_node * n = layz__last_in_layer(top, top, root); n != LAYZ_NULL; n = layz__prev_in_layer(n, top, root))
+        {
+            if (layz__holds(n->visible, point)) return n;
+        }
+        top = top == root ? LAYZ_NULL : top->layz__.prev_layer;
+    }
+    return LAYZ_NULL;
+}
+
+LAYZ_EXPORT layz_point layz_scroll_min(const layz_node * const node)
+{
+    layz_point m;
+    m.x = layz__clips(node, 0) ? layz__min(0.0f, (node->bounds.max.x - node->bounds.min.x) - node->content_size.x) : 0.0f;
+    m.y = layz__clips(node, 1) ? layz__min(0.0f, (node->bounds.max.y - node->bounds.min.y) - node->content_size.y) : 0.0f;
+    return m;
+}
+
+LAYZ_EXPORT void layz_clamp_scroll(layz_node * const node)
+{
+    const layz_point m = layz_scroll_min(node);
+    node->scroll.x = layz__min(0.0f, layz__max(node->scroll.x, m.x));
+    node->scroll.y = layz__min(0.0f, layz__max(node->scroll.y, m.y));
+}
+
+// a size layout takes: a number, not negative (x >= 0 is false for NaN)
+LAYZ_INLINE layz_bool layz__good(const float x) { return x >= 0.0f && x <= LAYZ__HUGE; }
+
+static layz_bool layz__good_sizing(const layz_sizing * const s)
+{
+    return s->kind <= layz_sizing_percent && layz__good(s->value) && layz__good(s->min) && layz__good(s->max);
+}
+
+static layz_bool layz__good_node(const layz_node * const n)
+{
+    return layz__good_sizing(&n->width) && layz__good_sizing(&n->height) && layz__good(n->aspect) && layz__good(n->gap) &&
+        layz__good(n->padding.left) && layz__good(n->padding.top) && layz__good(n->padding.right) && layz__good(n->padding.bottom) &&
+        n->direction <= layz_direction_column && n->align_x <= layz_align_end && n->align_y <= layz_align_end &&
+        n->floating <= layz_floating_node;
+}
+
+LAYZ_INLINE float layz__snap1(const float v, const float scale)
+{
+    return LAYZ_ROUND(v * scale) / scale;
+}
+
+LAYZ_EXPORT void layz_snap(layz_node * const root, const float scale)
+{
+    if (root == LAYZ_NULL || !(scale > 0.0f)) return;
+    for (layz_node * n = root; n != LAYZ_NULL; n = layz__next_pre(n, root, layz_false))
+    {
+        n->bounds.min.x = layz__snap1(n->bounds.min.x, scale);
+        n->bounds.min.y = layz__snap1(n->bounds.min.y, scale);
+        n->bounds.max.x = layz__snap1(n->bounds.max.x, scale);
+        n->bounds.max.y = layz__snap1(n->bounds.max.y, scale);
+        n->visible.min.x = layz__snap1(n->visible.min.x, scale);
+        n->visible.min.y = layz__snap1(n->visible.min.y, scale);
+        n->visible.max.x = layz__snap1(n->visible.max.x, scale);
+        n->visible.max.y = layz__snap1(n->visible.max.y, scale);
+    }
+}
+
+LAYZ_EXPORT layz_result layz_layout(layz_node * const root, const float width, const float height, void * const userdata)
+{
+    if (root == LAYZ_NULL || !layz__good(width) || !layz__good(height)) return layz_error;
+    for (const layz_node * n = root; n != LAYZ_NULL; n = layz__next_pre((layz_node *)n, root, layz_false))
+    {
+        if (!layz__good_node(n)) return layz_error;
+    }
+    for (layz_node * n = root; n != LAYZ_NULL; n = layz__next_pre(n, root, layz_false))
+    {
+        n->layz__.flags = 0u;
+        n->layz__.next_layer = n->layz__.prev_layer = LAYZ_NULL;
+    }
+    // the layers: the root alone (its prev_layer the last)
+    root->layz__.prev_layer = root;
+
+    // widths, then heights (measured at their widths)
+    layz__size_axis(root, 0, width, userdata);
+    layz__size_axis(root, 1, height, userdata);
+
+    // places: the root at the origin, in flow, then floating nodes
+    layz__set_box(root, 0.0f, 0.0f);
+    root->layz__.flags |= LAYZ__PLACED;
+    layz__place_tree(root);
+    for (layz_node * n = root; n != LAYZ_NULL; n = layz__next_pre(n, root, layz_false))
+    {
+        if (n == root || layz__in_flow(n)) continue;
+        const layz_result r = layz__place_floating(n, root);
+        if (r != layz_ok) return r;
+    }
+
+    // what's visible: inside the area and the clips around (a floating
+    // node: the area's alone, unless it's floating_clipped)
+    layz_bounds area;
+    area.min.x = area.min.y = 0.0f;
+    area.max.x = width;
+    area.max.y = height;
+    for (layz_node * n = root; n != LAYZ_NULL; n = layz__next_pre(n, root, layz_false))
+    {
+        const layz_bounds around = n == root || (!layz__in_flow(n) && !n->floating_clipped) ? area : n->parent->layz__.clip;
+        n->visible = layz__intersect(n->bounds, around);
+        layz_bounds inside = around;
+        if (layz__clips(n, 0))
+        {
+            inside.min.x = layz__max(inside.min.x, n->bounds.min.x);
+            inside.max.x = layz__min(inside.max.x, n->bounds.max.x);
+        }
+        if (layz__clips(n, 1))
+        {
+            inside.min.y = layz__max(inside.min.y, n->bounds.min.y);
+            inside.max.y = layz__min(inside.max.y, n->bounds.max.y);
+        }
+        n->layz__.clip = layz__intersect(inside, inside);
+    }
+    return layz_ok;
+}
+
+// Input events: each one bubbles up from the deepest node under the
+// pointer through its parents (the tree's, a floating node's too), to the
+// nodes whose events mask handles it, until one stops it.
+
+static void layz__focus_at(layz_api * api, layz_node * root, layz_node * target, void * userdata);
+static void layz__clicks(layz_api * api, layz_node * root, const layz_u32 * chain, layz_u32 chain_n,
+    const layz_u32 * under, layz_u32 under_n, layz_event e, layz_u32 kind, void * userdata);
+
+// what a pointer (the mouse's left button, a finger) is doing
+#define LAYZ__POINTER_PRESS 0u
+#define LAYZ__POINTER_DRAG 1u
+#define LAYZ__POINTER_SCROLL 2u
+#define LAYZ__POINTER_THUMB 3u
+#define LAYZ__POINTER_PINCH 4u
+// past its use (a page, a mouse drag on nothing draggable, a third finger)
+#define LAYZ__POINTER_NONE 5u
+
+// a pointer followed (the mouse's left button, or a finger)
+typedef struct layz__pointer
+{
+    layz_bool active;
+    layz_u32 finger;
+    layz_u32 mode;
+    layz_point start;
+    layz_point last;
+    float held;
+    float idle;
+    layz_bool long_pressed;
+    layz_point velocity;
+    layz_u32 * chain;
+    layz_u32 chain_n;
+    layz_u32 drag_id;
+    layz_u32 scroll_id;
+} layz__pointer;
+
+struct layz_api
+{
+    layz_options options;
+    layz_point mouse;
+    layz_button buttons;
+    // the nodes the right and middle buttons pressed, and those hovered
+    // (each max_chain ids), and two chains' worth for the moment
+    layz_u32 * pressed[2];
+    layz_u32 pressed_n[2];
+    layz_u32 * hovered;
+    layz_u32 hovered_n;
+    layz_u32 * scratch[2];
+    // [0] the mouse's left button, then max_touches fingers
+    layz__pointer * pointers;
+    // momentum: its scroll container, and its velocity
+    layz_u32 fling_id;
+    layz_point fling;
+    // a pinch: its fingers' pointers, its handler, where it began
+    layz_bool pinching;
+    layz_u32 pinch_a, pinch_b;
+    layz_u32 pinch_id;
+    float pinch_distance;
+    layz_point pinch_center;
+    // the clock (dt's), the last click (its node, time, place, kind) and its
+    // count, and the focused node
+    float time;
+    layz_u32 click_id;
+    float click_time;
+    layz_point click_at;
+    layz_u32 click_kind;
+    layz_u32 clicks;
+    layz_u32 focused;
+};
+
+LAYZ_EXPORT void layz_options_init(layz_options * const options)
+{
+    if (options->is_initialized) return;
+    if (options->slop == 0.0f) options->slop = 8.0f;
+    if (options->long_press == 0.0f) options->long_press = 0.5f;
+    if (options->friction == 0.0f) options->friction = 4.0f;
+    if (options->min_speed == 0.0f) options->min_speed = 20.0f;
+    if (options->double_click == 0.0f) options->double_click = 0.4f;
+    if (options->max_chain == 0u) options->max_chain = 16u;
+    if (options->max_touches == 0u) options->max_touches = 10u;
+    options->is_initialized = layz_true;
+}
+
+LAYZ_INLINE layz_size layz__align(const layz_size n) { return (n + 15u) & ~(layz_size)15u; }
+
+LAYZ_EXPORT layz_result layz_api_init(
+    layz_api ** const api,
+    const layz_options * const options,
+    const layz_size buffer_len,
+    void * const buffer,
+    layz_size * const required_size
+)
+{
+    layz_options o;
+    if (options != LAYZ_NULL) o = *options;
+    else LAYZ_MEMSET(&o, 0, sizeof(o));
+    layz_options_init(&o);
+    // the api, its pointers, then their chains, the pressed, hovered and
+    // scratch ones
+    const layz_size pointers_n = 1u + o.max_touches;
+    const layz_size chains_n = pointers_n + 5u;
+    const layz_size at_pointers = layz__align(sizeof(struct layz_api));
+    const layz_size at_chains = at_pointers + layz__align(pointers_n * sizeof(layz__pointer));
+    const layz_size size = at_chains + chains_n * o.max_chain * sizeof(layz_u32);
+    if (required_size != LAYZ_NULL) *required_size = size;
+    if (buffer == LAYZ_NULL || buffer_len < size) return layz_alloc;
+    if (api == LAYZ_NULL) return layz_error;
+    LAYZ_MEMSET(buffer, 0, size);
+    layz_u8 * const bytes = (layz_u8 *)buffer;
+    layz_api * const a = (layz_api *)buffer;
+    layz_u32 * chain = (layz_u32 *)(void *)(bytes + at_chains);
+    a->options = o;
+    a->pointers = (layz__pointer *)(void *)(bytes + at_pointers);
+    for (layz_size i = 0; i < pointers_n; i++, chain += o.max_chain) a->pointers[i].chain = chain;
+    a->pressed[0] = chain, chain += o.max_chain;
+    a->pressed[1] = chain, chain += o.max_chain;
+    a->hovered = chain, chain += o.max_chain;
+    a->scratch[0] = chain, chain += o.max_chain;
+    a->scratch[1] = chain;
+    *api = a;
+    return layz_ok;
+}
+
+LAYZ_EXPORT const layz_options * layz_api_options(const layz_api * const api)
+{
+    return &api->options;
+}
+
+LAYZ_EXPORT void layz_api_set_options(layz_api * const api, const layz_options * const options)
+{
+    layz_options o = *options;
+    o.is_initialized = layz_false;
+    layz_options_init(&o);
+    o.max_chain = api->options.max_chain;
+    o.max_touches = api->options.max_touches;
+    api->options = o;
+}
+
+static layz_node * layz__find(layz_node * const root, const layz_u32 id)
+{
+    if (id == 0u) return LAYZ_NULL;
+    for (layz_node * n = root; n != LAYZ_NULL; n = layz__next_pre(n, root, layz_false))
+    {
+        if (n->id == id) return n;
+    }
+    return LAYZ_NULL;
+}
+
+static void layz__tell(layz_node * const n, void * const userdata, const layz_event * const event)
+{
+    if (n->vtable != LAYZ_NULL && n->vtable->handle_event != LAYZ_NULL) n->vtable->handle_event(n, userdata, event);
+}
+
+// the ids of the nodes from n up that handle (handles bit) up to the first
+// that stops (stop bit), into out (at most max_chain; those without ids
+// left out)
+static layz_u32 layz__chain(const layz_api * const api, const layz_node * n, const layz_events handles, const layz_events stop, layz_u32 * const out)
+{
+    layz_u32 count = 0;
+    for (; n != LAYZ_NULL; n = n->parent)
+    {
+        if ((n->events & handles) != 0u && n->id != 0u && count < api->options.max_chain) out[count++] = n->id;
+        if ((n->events & stop) != 0u) break;
+    }
+    return count;
+}
+
+// the first node from n up (with an id) that handles, unless stopped first
+static layz_node * layz__nearest(layz_node * n, const layz_events handles, const layz_events stop)
+{
+    for (; n != LAYZ_NULL; n = n->parent)
+    {
+        if ((n->events & handles) != 0u && n->id != 0u) return n;
+        if ((n->events & stop) != 0u) break;
+    }
+    return LAYZ_NULL;
+}
+
+static layz_bool layz__has(const layz_u32 * const ids, const layz_u32 n, const layz_u32 id)
+{
+    for (layz_u32 i = 0; i < n; i++)
+    {
+        if (ids[i] == id) return layz_true;
+    }
+    return layz_false;
+}
+
+// each node of ids (found in root's tree) told event
+static void layz__tell_ids(layz_node * const root, const layz_u32 * const ids, const layz_u32 n, void * const userdata, const layz_event * const event)
+{
+    for (layz_u32 i = 0; i < n; i++)
+    {
+        layz_node * const node = layz__find(root, ids[i]);
+        if (node != LAYZ_NULL) layz__tell(node, userdata, event);
+    }
+}
+
+// Scroll by delta, up from n: each handler its part (a clipping one what its
+// range has room for), until it's used up or stopped. The first handler
+// with an id that took some (for momentum) into taker; whether any was taken.
+static layz_bool layz__scroll(layz_node * n, layz_event event, const layz_point delta, void * const userdata, layz_u32 * const taker)
+{
+    layz_point left = delta;
+    layz_bool took = layz_false;
+    event.kind = layz_event_scroll;
+    for (; n != LAYZ_NULL && (left.x != 0.0f || left.y != 0.0f); n = n->parent)
+    {
+        if ((n->events & layz_events_scroll) != 0u)
+        {
+            layz_point take = left;
+            if (n->clip != layz_clip_none)
+            {
+                const layz_point m = layz_scroll_min(n);
+                take.x = layz__clips(n, 0) ? layz__min(0.0f, layz__max(n->scroll.x + left.x, m.x)) - n->scroll.x : 0.0f;
+                take.y = layz__clips(n, 1) ? layz__min(0.0f, layz__max(n->scroll.y + left.y, m.y)) - n->scroll.y : 0.0f;
+            }
+            if (take.x != 0.0f || take.y != 0.0f)
+            {
+                event.delta = take;
+                layz__tell(n, userdata, &event);
+                if (!took && taker != LAYZ_NULL && n->id != 0u) *taker = n->id;
+                took = layz_true;
+            }
+            left.x -= take.x;
+            left.y -= take.y;
+        }
+        if ((n->events & layz_events_scroll_stop) != 0u) break;
+    }
+    return took;
+}
+
+// the nearest scrollbar from n up (with an id and a container)
+static layz_node * layz__scrollbar_at(layz_node * n)
+{
+    for (; n != LAYZ_NULL; n = n->parent)
+    {
+        if (n->scrollbar_of != LAYZ_NULL && n->id != 0u) return n;
+    }
+    return LAYZ_NULL;
+}
+
+// a scrollbar's thumb along its axis: its length, its track's room for it
+// to move, and how far its container scrolls (as a positive range)
+static void layz__thumb(const layz_node * const bar, float * const length, float * const room, float * const range)
+{
+    const layz_node * const c = bar->scrollbar_of;
+    const int a = bar->scrollbar_axis == layz_direction_column ? 1 : 0;
+    const float track = layz__at(bar->bounds.max, a) - layz__at(bar->bounds.min, a);
+    const float view = layz__at(c->bounds.max, a) - layz__at(c->bounds.min, a);
+    const float content = layz__at(c->content_size, a);
+    *range = layz__max(content - view, 0.0f);
+    *length = *range > 0.0f ? layz__min(track, layz__max(bar->thumb_min, track * view / content)) : track;
+    *room = layz__max(track - *length, 0.0f);
+}
+
+LAYZ_EXPORT layz_bounds layz_scrollbar_thumb(const layz_node * const bar)
+{
+    layz_bounds b = bar->bounds;
+    if (bar->scrollbar_of == LAYZ_NULL) return b;
+    float length, room, range;
+    layz__thumb(bar, &length, &room, &range);
+    const int a = bar->scrollbar_axis == layz_direction_column ? 1 : 0;
+    const float at = range > 0.0f ? room * layz__min(1.0f, layz__max(0.0f, -layz__at(bar->scrollbar_of->scroll, a) / range)) : 0.0f;
+    if (a == 0)
+    {
+        b.min.x += at;
+        b.max.x = b.min.x + length;
+    }
+    else
+    {
+        b.min.y += at;
+        b.max.y = b.min.y + length;
+    }
+    return b;
+}
+
+LAYZ_INLINE layz_point layz__point(const float x, const float y)
+{
+    layz_point p;
+    p.x = x;
+    p.y = y;
+    return p;
+}
+
+LAYZ_INLINE layz_point layz__sub(const layz_point a, const layz_point b) { return layz__point(a.x - b.x, a.y - b.y); }
+
+LAYZ_INLINE float layz__length(const layz_point p) { return LAYZ_SQRT(p.x * p.x + p.y * p.y); }
+
+static layz_event layz__event_for(const layz__pointer * const p, const layz_point position, layz_node * const target)
+{
+    layz_event e;
+    LAYZ_MEMSET(&e, 0, sizeof(e));
+    e.finger = p->finger;
+    e.button = p->finger == LAYZ_MOUSE ? (layz_button)layz_button_left : 0u;
+    e.position = position;
+    e.origin = p->start;
+    e.scale = 1.0f;
+    e.target = target;
+    return e;
+}
+
+// a press (the mouse's left button, or a finger) at position
+static void layz__pointer_down(layz_api * const api, layz_node * const root, layz__pointer * const p, const layz_point position, void * const userdata)
+{
+    const layz_bool mouse = p->finger == LAYZ_MOUSE;
+    api->fling_id = 0u;
+    p->active = layz_true;
+    p->mode = LAYZ__POINTER_PRESS;
+    p->start = p->last = position;
+    p->held = p->idle = 0.0f;
+    p->long_pressed = layz_false;
+    p->velocity = layz__point(0.0f, 0.0f);
+    p->chain_n = 0u;
+    p->drag_id = p->scroll_id = 0u;
+    layz_node * const target = layz_hit(root, position);
+    layz_event e = layz__event_for(p, position, target);
+
+    // on a scrollbar: its thumb held, or a page toward the press
+    layz_node * const bar = layz__scrollbar_at(target);
+    if (bar != LAYZ_NULL)
+    {
+        const layz_bounds thumb = layz_scrollbar_thumb(bar);
+        p->drag_id = bar->id;
+        if (layz__holds(thumb, position))
+        {
+            p->mode = LAYZ__POINTER_THUMB;
+            return;
+        }
+        p->mode = LAYZ__POINTER_NONE;
+        layz_node * const c = bar->scrollbar_of;
+        const int a = bar->scrollbar_axis == layz_direction_column ? 1 : 0;
+        const float view = layz__at(c->bounds.max, a) - layz__at(c->bounds.min, a) - layz__pad(c, a);
+        const float page = layz__at(position, a) < layz__at(thumb.min, a) ? view : -view;
+        layz__scroll(c, e, a == 0 ? layz__point(page, 0.0f) : layz__point(0.0f, page), userdata, LAYZ_NULL);
+        return;
+    }
+
+    layz__focus_at(api, root, target, userdata);
+    p->chain_n = layz__chain(api, target, mouse ? layz_events_click : layz_events_tap, mouse ? layz_events_click_stop : layz_events_tap_stop, p->chain);
+    e.kind = layz_event_press;
+    layz__tell_ids(root, p->chain, p->chain_n, userdata, &e);
+    const layz_node * const draggable = layz__nearest(target, layz_events_drag, layz_events_drag_stop);
+    p->drag_id = draggable != LAYZ_NULL ? draggable->id : 0u;
+}
+
+// a pointer moved to position (dt since its last)
+static void layz__pointer_move(layz_api * const api, layz_node * const root, layz__pointer * const p, const layz_point position, const float dt, void * const userdata)
+{
+    const layz_point delta = layz__sub(position, p->last);
+    if (delta.x == 0.0f && delta.y == 0.0f) return;
+    p->last = position;
+    p->idle = 0.0f;
+    if (dt > 0.0f)
+    {
+        p->velocity.x = 0.5f * p->velocity.x + 0.5f * delta.x / dt;
+        p->velocity.y = 0.5f * p->velocity.y + 0.5f * delta.y / dt;
+    }
+    layz_event e = layz__event_for(p, position, LAYZ_NULL);
+    switch (p->mode)
+    {
+        case LAYZ__POINTER_PRESS:
+        {
+            if (layz__length(layz__sub(position, p->start)) <= api->options.slop) return;
+            // a drag now, no click or tap
+            e.target = layz_hit(root, position);
+            e.kind = layz_event_cancel;
+            layz__tell_ids(root, p->chain, p->chain_n, userdata, &e);
+            p->chain_n = 0u;
+            layz_node * const draggable = layz__find(root, p->drag_id);
+            if (draggable != LAYZ_NULL)
+            {
+                p->mode = LAYZ__POINTER_DRAG;
+                e.kind = layz_event_drag;
+                e.phase = layz_phase_begin;
+                e.delta = layz__sub(position, p->start);
+                layz__tell(draggable, userdata, &e);
+            }
+            else if (p->finger != LAYZ_MOUSE)
+            {
+                // a finger's content follows it
+                p->mode = LAYZ__POINTER_SCROLL;
+                layz__scroll(layz_hit(root, p->start), e, layz__sub(position, p->start), userdata, &p->scroll_id);
+            }
+            else p->mode = LAYZ__POINTER_NONE;
+        } break;
+        case LAYZ__POINTER_DRAG:
+        {
+            layz_node * const draggable = layz__find(root, p->drag_id);
+            if (draggable == LAYZ_NULL) return;
+            e.target = layz_hit(root, position);
+            e.kind = layz_event_drag;
+            e.phase = layz_phase_move;
+            e.delta = delta;
+            layz__tell(draggable, userdata, &e);
+        } break;
+        case LAYZ__POINTER_SCROLL:
+            layz__scroll(layz_hit(root, p->start), e, delta, userdata, &p->scroll_id);
+            break;
+        case LAYZ__POINTER_THUMB:
+        {
+            // the content by as much as the thumb follows the pointer
+            const layz_node * const bar = layz__find(root, p->drag_id);
+            if (bar == LAYZ_NULL || bar->scrollbar_of == LAYZ_NULL) return;
+            float length, room, range;
+            layz__thumb(bar, &length, &room, &range);
+            if (!(room > 0.0f)) return;
+            const int a = bar->scrollbar_axis == layz_direction_column ? 1 : 0;
+            const float d = -layz__at(delta, a) * range / room;
+            layz__scroll(bar->scrollbar_of, e, a == 0 ? layz__point(d, 0.0f) : layz__point(0.0f, d), userdata, &p->scroll_id);
+        } break;
+        default: break;
+    }
+}
+
+// momentum from a pointer let go while scrolling (its velocity in scroll)
+static void layz__fling(layz_api * const api, const layz_u32 id, const layz_point velocity)
+{
+    if (id == 0u || layz__length(velocity) < api->options.min_speed) return;
+    api->fling_id = id;
+    api->fling = velocity;
+}
+
+// a pointer let go at position
+static void layz__pointer_up(layz_api * const api, layz_node * const root, layz__pointer * const p, const layz_point position, void * const userdata)
+{
+    const layz_bool mouse = p->finger == LAYZ_MOUSE;
+    layz_node * const target = layz_hit(root, position);
+    layz_event e = layz__event_for(p, position, target);
+    // a finger still a while has no speed left
+    if (p->idle > 0.1f) p->velocity = layz__point(0.0f, 0.0f);
+    switch (p->mode)
+    {
+        case LAYZ__POINTER_PRESS:
+        {
+            e.kind = layz_event_release;
+            layz__tell_ids(root, p->chain, p->chain_n, userdata, &e);
+            if (p->long_pressed) break;
+            layz_u32 * const under = api->scratch[1];
+            const layz_u32 under_n = layz__chain(api, target, mouse ? layz_events_click : layz_events_tap, mouse ? layz_events_click_stop : layz_events_tap_stop, under);
+            e.kind = mouse ? layz_event_click : layz_event_tap;
+            layz__clicks(api, root, p->chain, p->chain_n, under, under_n, e, mouse ? (layz_u32)layz_button_left : 0u, userdata);
+        } break;
+        case LAYZ__POINTER_DRAG:
+        {
+            layz_node * const draggable = layz__find(root, p->drag_id);
+            if (draggable == LAYZ_NULL) break;
+            e.kind = layz_event_drag;
+            e.phase = layz_phase_end;
+            layz__tell(draggable, userdata, &e);
+        } break;
+        case LAYZ__POINTER_SCROLL:
+            layz__fling(api, p->scroll_id, p->velocity);
+            break;
+        case LAYZ__POINTER_THUMB:
+        {
+            const layz_node * const bar = layz__find(root, p->drag_id);
+            if (bar == LAYZ_NULL || bar->scrollbar_of == LAYZ_NULL) break;
+            float length, room, range;
+            layz__thumb(bar, &length, &room, &range);
+            if (!(room > 0.0f)) break;
+            const int a = bar->scrollbar_axis == layz_direction_column ? 1 : 0;
+            const float v = -layz__at(p->velocity, a) * range / room;
+            layz__fling(api, p->scroll_id, a == 0 ? layz__point(v, 0.0f) : layz__point(0.0f, v));
+        } break;
+        default: break;
+    }
+    p->active = layz_false;
+    p->chain_n = 0u;
+}
+
+// two fingers: their pinch's center and spread
+static void layz__pinch_measure(const layz_api * const api, layz_point * const center, float * const distance)
+{
+    const layz__pointer * const a = &api->pointers[api->pinch_a];
+    const layz__pointer * const b = &api->pointers[api->pinch_b];
+    *center = layz__point(0.5f * (a->last.x + b->last.x), 0.5f * (a->last.y + b->last.y));
+    *distance = layz__length(layz__sub(a->last, b->last));
+}
+
+// a second finger down: the two a pinch (their presses, drags and scrolls
+// ended), its handler the nearest pinch node between them
+static void layz__pinch_begin(layz_api * const api, layz_node * const root, const layz_u32 a, const layz_u32 b, void * const userdata)
+{
+    const layz_u32 both[2] = { a, b };
+    for (int k = 0; k < 2; k++)
+    {
+        layz__pointer * const p = &api->pointers[both[k]];
+        layz_event e = layz__event_for(p, p->last, LAYZ_NULL);
+        if (p->mode == LAYZ__POINTER_PRESS && p->chain_n > 0u)
+        {
+            e.kind = layz_event_cancel;
+            layz__tell_ids(root, p->chain, p->chain_n, userdata, &e);
+        }
+        if (p->mode == LAYZ__POINTER_DRAG)
+        {
+            layz_node * const draggable = layz__find(root, p->drag_id);
+            e.kind = layz_event_drag;
+            e.phase = layz_phase_end;
+            if (draggable != LAYZ_NULL) layz__tell(draggable, userdata, &e);
+        }
+        p->chain_n = 0u;
+        p->mode = LAYZ__POINTER_PINCH;
+    }
+    api->pinching = layz_true;
+    api->pinch_a = a;
+    api->pinch_b = b;
+    layz__pinch_measure(api, &api->pinch_center, &api->pinch_distance);
+    layz_node * const target = layz_hit(root, api->pinch_center);
+    layz_node * const pinch = layz__nearest(target, layz_events_pinch, layz_events_pinch_stop);
+    api->pinch_id = pinch != LAYZ_NULL ? pinch->id : 0u;
+    if (pinch == LAYZ_NULL) return;
+    layz_event e = layz__event_for(&api->pointers[a], api->pinch_center, target);
+    e.kind = layz_event_pinch;
+    e.phase = layz_phase_begin;
+    layz__tell(pinch, userdata, &e);
+}
+
+// the pinch's fingers moved: its handler told, or else their center's move
+// scrolls
+static void layz__pinch_move(layz_api * const api, layz_node * const root, void * const userdata)
+{
+    layz_point center;
+    float distance;
+    layz__pinch_measure(api, &center, &distance);
+    const layz_point delta = layz__sub(center, api->pinch_center);
+    const float scale = api->pinch_distance > 0.0f ? distance / api->pinch_distance : 1.0f;
+    layz__pointer * const a = &api->pointers[api->pinch_a];
+    layz_node * const target = layz_hit(root, center);
+    layz_event e = layz__event_for(a, center, target);
+    api->pinch_center = center;
+    layz_node * const pinch = layz__find(root, api->pinch_id);
+    if (pinch != LAYZ_NULL)
+    {
+        e.kind = layz_event_pinch;
+        e.phase = layz_phase_move;
+        e.delta = delta;
+        e.scale = scale;
+        layz__tell(pinch, userdata, &e);
+    }
+    else if (delta.x != 0.0f || delta.y != 0.0f)
+    {
+        layz__scroll(target, e, delta, userdata, LAYZ_NULL);
+    }
+}
+
+static void layz__pinch_end(layz_api * const api, layz_node * const root, void * const userdata)
+{
+    layz_point center;
+    float distance;
+    layz__pinch_measure(api, &center, &distance);
+    layz_node * const pinch = layz__find(root, api->pinch_id);
+    if (pinch != LAYZ_NULL)
+    {
+        layz_event e = layz__event_for(&api->pointers[api->pinch_a], center, layz_hit(root, center));
+        e.kind = layz_event_pinch;
+        e.phase = layz_phase_end;
+        e.scale = api->pinch_distance > 0.0f ? distance / api->pinch_distance : 1.0f;
+        layz__tell(pinch, userdata, &e);
+    }
+    // the finger left behind does nothing more
+    api->pointers[api->pinch_a].mode = LAYZ__POINTER_NONE;
+    api->pointers[api->pinch_b].mode = LAYZ__POINTER_NONE;
+    api->pinching = layz_false;
+    api->pinch_id = 0u;
+}
+
+static const layz_touch * layz__touch_of(const layz_input * const input, const layz_u32 finger)
+{
+    for (layz_u32 i = 0; i < input->touches_n; i++)
+    {
+        if (input->touches[i].finger == finger && input->touches[i].down) return &input->touches[i];
+    }
+    return LAYZ_NULL;
+}
+
+// the fingers: those lifted, moved, then put down (a second one a pinch)
+static void layz__touches(layz_api * const api, layz_node * const root, const layz_input * const input, const float dt, void * const userdata)
+{
+    layz__pointer * const ps = api->pointers;
+    for (layz_u32 i = 1; i <= api->options.max_touches; i++)
+    {
+        if (!ps[i].active) continue;
+        const layz_touch * const t = layz__touch_of(input, ps[i].finger);
+        if (t != LAYZ_NULL)
+        {
+            if (ps[i].mode == LAYZ__POINTER_PINCH) ps[i].last = t->position;
+            else layz__pointer_move(api, root, &ps[i], t->position, dt, userdata);
+            continue;
+        }
+        if (api->pinching && (i == api->pinch_a || i == api->pinch_b)) layz__pinch_end(api, root, userdata);
+        layz__pointer_up(api, root, &ps[i], ps[i].last, userdata);
+    }
+    if (api->pinching) layz__pinch_move(api, root, userdata);
+
+    for (layz_u32 k = 0; k < input->touches_n; k++)
+    {
+        const layz_touch * const t = &input->touches[k];
+        if (!t->down) continue;
+        layz_bool known = layz_false;
+        layz_u32 free_slot = 0u, others = 0u, other = 0u;
+        for (layz_u32 i = 1; i <= api->options.max_touches; i++)
+        {
+            if (!ps[i].active)
+            {
+                if (free_slot == 0u) free_slot = i;
+                continue;
+            }
+            if (ps[i].finger == t->finger) known = layz_true;
+            others++;
+            other = i;
+        }
+        if (known || free_slot == 0u) continue;
+        ps[free_slot].finger = t->finger;
+        if (others == 0u)
+        {
+            layz__pointer_down(api, root, &ps[free_slot], t->position, userdata);
+            continue;
+        }
+        // a second finger pinches with the first (if it's free to); more
+        // do nothing
+        ps[free_slot].active = layz_true;
+        ps[free_slot].start = ps[free_slot].last = t->position;
+        ps[free_slot].mode = LAYZ__POINTER_NONE;
+        ps[free_slot].chain_n = 0u;
+        const layz_u32 mode = ps[other].mode;
+        if (others == 1u && !api->pinching && mode != LAYZ__POINTER_THUMB && mode != LAYZ__POINTER_NONE)
+        {
+            layz__pinch_begin(api, root, other, free_slot, userdata);
+        }
+    }
+
+    // long presses: a finger held still
+    for (layz_u32 i = 1; i <= api->options.max_touches; i++)
+    {
+        layz__pointer * const p = &ps[i];
+        if (!p->active) continue;
+        p->idle += dt;
+        if (p->mode != LAYZ__POINTER_PRESS || p->long_pressed) continue;
+        p->held += dt;
+        if (p->held < api->options.long_press) continue;
+        p->long_pressed = layz_true;
+        layz_event e = layz__event_for(p, p->last, layz_hit(root, p->last));
+        e.kind = layz_event_long_press;
+        layz__tell_ids(root, p->chain, p->chain_n, userdata, &e);
+    }
+}
+
+// the mouse: hover, its left button (presses, drags, scrollbars), its other
+// buttons (press, release, click), its wheel
+static void layz__mouse(layz_api * const api, layz_node * const root, const layz_input * const input, const float dt, void * const userdata)
+{
+    const layz_point position = input->mouse;
+    layz_node * const target = layz_hit(root, position);
+    layz_event event;
+    LAYZ_MEMSET(&event, 0, sizeof(event));
+    event.finger = LAYZ_MOUSE;
+    event.position = event.origin = position;
+    event.scale = 1.0f;
+    event.target = target;
+
+    // hover: who left (innermost first), then who entered (outermost first)
+    layz_u32 * const hovered = api->scratch[0];
+    const layz_u32 hovered_n = layz__chain(api, target, layz_events_hover, layz_events_hover_stop, hovered);
+    event.kind = layz_event_leave;
+    for (layz_u32 i = 0; i < api->hovered_n; i++)
+    {
+        if (!layz__has(hovered, hovered_n, api->hovered[i])) layz__tell_ids(root, &api->hovered[i], 1u, userdata, &event);
+    }
+    event.kind = layz_event_enter;
+    for (layz_u32 i = hovered_n; i-- > 0u;)
+    {
+        if (!layz__has(api->hovered, api->hovered_n, hovered[i])) layz__tell_ids(root, &hovered[i], 1u, userdata, &event);
+    }
+    // (the new ones kept: the arrays swapped)
+    api->scratch[0] = api->hovered;
+    api->hovered = hovered;
+    api->hovered_n = hovered_n;
+
+    // the left button: followed as a pointer
+    layz__pointer * const left = &api->pointers[0];
+    left->finger = LAYZ_MOUSE;
+    const layz_bool down = (input->buttons & layz_button_left) != 0u;
+    if (left->active)
+    {
+        left->idle += dt;
+        layz__pointer_move(api, root, left, position, dt, userdata);
+        if (!down) layz__pointer_up(api, root, left, position, userdata);
+    }
+    else if (down)
+    {
+        layz__pointer_down(api, root, left, position, userdata);
+    }
+
+    // the right and middle buttons: press, release, click
+    for (layz_u32 b = 0; b < 2u; b++)
+    {
+        const layz_button button = (layz_button)(layz_button_right << b);
+        const layz_bool was = (api->buttons & button) != 0u;
+        const layz_bool is = (input->buttons & button) != 0u;
+        if (was == is) continue;
+        event.button = button;
+        if (is)
+        {
+            layz__focus_at(api, root, target, userdata);
+            api->pressed_n[b] = layz__chain(api, target, layz_events_click, layz_events_click_stop, api->pressed[b]);
+            event.kind = layz_event_press;
+            layz__tell_ids(root, api->pressed[b], api->pressed_n[b], userdata, &event);
+            continue;
+        }
+        layz_u32 * const under = api->scratch[1];
+        const layz_u32 under_n = layz__chain(api, target, layz_events_click, layz_events_click_stop, under);
+        event.kind = layz_event_release;
+        layz__tell_ids(root, api->pressed[b], api->pressed_n[b], userdata, &event);
+        event.kind = layz_event_click;
+        layz__clicks(api, root, api->pressed[b], api->pressed_n[b], under, under_n, event, button, userdata);
+        api->pressed_n[b] = 0u;
+    }
+    api->buttons = input->buttons;
+    api->mouse = position;
+
+    // the wheel: scroll now, or momentum (toward the scroll handler under it)
+    if (target == LAYZ_NULL || (input->wheel.x == 0.0f && input->wheel.y == 0.0f)) return;
+    event.button = 0u;
+    if (!api->options.wheel_momentum)
+    {
+        layz__scroll(target, event, input->wheel, userdata, LAYZ_NULL);
+        return;
+    }
+    const layz_node * const into = layz__nearest(target, layz_events_scroll, layz_events_scroll_stop);
+    if (into == LAYZ_NULL) return;
+    if (api->fling_id != into->id) api->fling = layz__point(0.0f, 0.0f);
+    api->fling_id = into->id;
+    // (its distance, slowing at friction, about the wheel's)
+    api->fling.x += input->wheel.x * api->options.friction;
+    api->fling.y += input->wheel.y * api->options.friction;
+}
+
+// momentum: its container scrolled by its velocity, slowing; stopped at its
+// limit or below min_speed
+static void layz__momentum(layz_api * const api, layz_node * const root, const float dt, void * const userdata)
+{
+    if (api->fling_id == 0u || !(dt > 0.0f)) return;
+    layz_node * const into = layz__find(root, api->fling_id);
+    const layz_point v = api->fling;
+    if (into == LAYZ_NULL || layz__length(v) < api->options.min_speed)
+    {
+        api->fling_id = 0u;
+        return;
+    }
+    layz_event e;
+    LAYZ_MEMSET(&e, 0, sizeof(e));
+    e.finger = LAYZ_MOUSE;
+    e.scale = 1.0f;
+    e.position = e.origin = layz__point(0.5f * (into->bounds.min.x + into->bounds.max.x), 0.5f * (into->bounds.min.y + into->bounds.max.y));
+    e.target = into;
+    if (!layz__scroll(into, e, layz__point(v.x * dt, v.y * dt), userdata, LAYZ_NULL))
+    {
+        api->fling_id = 0u;
+        return;
+    }
+    const float keep = 1.0f - layz__min(1.0f, api->options.friction * dt);
+    api->fling = layz__point(v.x * keep, v.y * keep);
+}
+
+
+// a click's count: the last one's + 1 when it's on the same node (first),
+// of the same kind (button or tap), soon and close, else 1
+static layz_u32 layz__count_click(layz_api * const api, const layz_u32 id, const layz_point at, const layz_u32 kind)
+{
+    const layz_bool again = id == api->click_id && kind == api->click_kind &&
+        api->time - api->click_time <= api->options.double_click &&
+        layz__length(layz__sub(at, api->click_at)) <= api->options.slop;
+    api->clicks = again ? api->clicks + 1u : 1u;
+    api->click_id = id;
+    api->click_time = api->time;
+    api->click_at = at;
+    api->click_kind = kind;
+    return api->clicks;
+}
+
+// a press's clicks (those of its chain still under it at release), counted
+static void layz__clicks(layz_api * const api, layz_node * const root, const layz_u32 * const chain, const layz_u32 chain_n,
+    const layz_u32 * const under, const layz_u32 under_n, layz_event e, const layz_u32 kind, void * const userdata)
+{
+    layz_bool counted = layz_false;
+    for (layz_u32 i = 0; i < chain_n; i++)
+    {
+        if (!layz__has(under, under_n, chain[i])) continue;
+        if (!counted)
+        {
+            e.clicks = layz__count_click(api, chain[i], e.position, kind);
+            counted = layz_true;
+        }
+        layz__tell_ids(root, &chain[i], 1u, userdata, &e);
+    }
+}
+
+LAYZ_EXPORT layz_u32 layz_focused(const layz_api * const api)
+{
+    return api != LAYZ_NULL ? api->focused : 0u;
+}
+
+LAYZ_EXPORT void layz_focus(layz_api * const api, layz_node * const root, const layz_u32 id, void * const userdata)
+{
+    if (api == LAYZ_NULL || root == LAYZ_NULL || api->focused == id) return;
+    layz_event e;
+    LAYZ_MEMSET(&e, 0, sizeof(e));
+    e.finger = LAYZ_MOUSE;
+    e.scale = 1.0f;
+    layz_node * const old = layz__find(root, api->focused);
+    api->focused = id;
+    if (old != LAYZ_NULL)
+    {
+        e.kind = layz_event_blur;
+        e.target = old;
+        layz__tell(old, userdata, &e);
+    }
+    layz_node * const now = layz__find(root, id);
+    if (now != LAYZ_NULL)
+    {
+        e.kind = layz_event_focus;
+        e.target = now;
+        layz__tell(now, userdata, &e);
+    }
+}
+
+// the focusable node a press on target focuses (none: 0)
+static void layz__focus_at(layz_api * const api, layz_node * const root, layz_node * const target, void * const userdata)
+{
+    const layz_node * const n = layz__nearest(target, layz_events_focus, layz_events_none);
+    layz_focus(api, root, n != LAYZ_NULL ? n->id : 0u, userdata);
+}
+
+LAYZ_INLINE layz_bool layz__focusable(const layz_node * const n)
+{
+    return (n->events & layz_events_focus) != 0u && n->id != 0u;
+}
+
+// the focusable node after (or before) the focused one in the tree,
+// wrapping (none focused: the first, or the last)
+static layz_node * layz__tab(layz_api * const api, layz_node * const root, const layz_bool back)
+{
+    layz_node * first = LAYZ_NULL, * last = LAYZ_NULL, * before = LAYZ_NULL, * after = LAYZ_NULL;
+    layz_bool seen = layz_false;
+    for (layz_node * n = root; n != LAYZ_NULL; n = layz__next_pre(n, root, layz_false))
+    {
+        if (n->id != 0u && n->id == api->focused)
+        {
+            seen = layz_true;
+            continue;
+        }
+        if (!layz__focusable(n)) continue;
+        if (first == LAYZ_NULL) first = n;
+        last = n;
+        if (!seen) before = n;
+        else if (after == LAYZ_NULL) after = n;
+    }
+    if (!seen) return back ? last : first;
+    if (back) return before != LAYZ_NULL ? before : last;
+    return after != LAYZ_NULL ? after : first;
+}
+
+// the keys: each up from the focused node; Tab, unstopped, moves focus
+static void layz__keys(layz_api * const api, layz_node * const root, const layz_input * const input, void * const userdata)
+{
+    for (layz_u32 k = 0; k < input->keys_n; k++)
+    {
+        const layz_key * const key = &input->keys[k];
+        layz_node * const focused = layz__find(root, api->focused);
+        layz_bool stopped = layz_false;
+        if (focused != LAYZ_NULL)
+        {
+            layz_event e;
+            LAYZ_MEMSET(&e, 0, sizeof(e));
+            e.kind = layz_event_key;
+            e.finger = LAYZ_MOUSE;
+            e.scale = 1.0f;
+            e.key = key->key;
+            e.mods = key->mods;
+            e.action = key->action;
+            e.codepoint = key->codepoint;
+            e.target = focused;
+            for (layz_node * n = focused; n != LAYZ_NULL; n = n->parent)
+            {
+                if ((n->events & layz_events_key) != 0u) layz__tell(n, userdata, &e);
+                if ((n->events & layz_events_key_stop) != 0u)
+                {
+                    stopped = layz_true;
+                    break;
+                }
+            }
+        }
+        if (stopped || key->key != LAYZ_KEY_TAB || key->action == layz_key_release) continue;
+        layz_node * const next = layz__tab(api, root, (key->mods & LAYZ_MOD_SHIFT) != 0u);
+        if (next == LAYZ_NULL) continue;
+        layz_focus(api, root, next->id, userdata);
+        layz_scroll_into_view(next, userdata);
+    }
+}
+
+LAYZ_EXPORT void layz_scroll_into_view(layz_node * const node, void * const userdata)
+{
+    if (node == LAYZ_NULL) return;
+    layz_bounds r = node->bounds;
+    layz_event e;
+    LAYZ_MEMSET(&e, 0, sizeof(e));
+    e.kind = layz_event_scroll;
+    e.finger = LAYZ_MOUSE;
+    e.scale = 1.0f;
+    e.target = node;
+    for (layz_node * a = node->parent; a != LAYZ_NULL; a = a->parent)
+    {
+        if (a->clip == layz_clip_none) continue;
+        const layz_point m = layz_scroll_min(a);
+        float d[2] = { 0.0f, 0.0f };
+        for (int axis = 0; axis < 2; axis++)
+        {
+            if (!layz__clips(a, axis)) continue;
+            const float lo = layz__at(a->bounds.min, axis) + layz__pad_start(a, axis);
+            const float hi = layz__at(a->bounds.max, axis) - (layz__pad(a, axis) - layz__pad_start(a, axis));
+            const float r0 = layz__at(r.min, axis), r1 = layz__at(r.max, axis);
+            float want = 0.0f;
+            // its start in view first (it's bigger than the view: its start)
+            if (r1 > hi) want = hi - r1;
+            if (r0 + want < lo) want = lo - r0;
+            const float s = layz__at(a->scroll, axis);
+            d[axis] = layz__min(0.0f, layz__max(s + want, layz__at(m, axis))) - s;
+        }
+        if (d[0] == 0.0f && d[1] == 0.0f) continue;
+        r.min.x += d[0], r.max.x += d[0];
+        r.min.y += d[1], r.max.y += d[1];
+        if ((a->events & layz_events_scroll) != 0u)
+        {
+            e.delta = layz__point(d[0], d[1]);
+            layz__tell(a, userdata, &e);
+        }
+    }
+}
+
+LAYZ_EXPORT layz_result layz_update(layz_api * const api, layz_node * const root, const layz_input * const input, const float dt, void * const userdata)
+{
+    if (api == LAYZ_NULL || root == LAYZ_NULL || input == LAYZ_NULL || (input->touches_n > 0u && input->touches == LAYZ_NULL) ||
+        (input->keys_n > 0u && input->keys == LAYZ_NULL)) return layz_error;
+    const float step = dt > 0.0f ? dt : 0.0f;
+    api->time += step;
+    // the focused node gone from the tree: no focus
+    if (api->focused != 0u && layz__find(root, api->focused) == LAYZ_NULL) api->focused = 0u;
+    layz__mouse(api, root, input, step, userdata);
+    layz__touches(api, root, input, step, userdata);
+    layz__momentum(api, root, step, userdata);
+    layz__keys(api, root, input, userdata);
+    return layz_ok;
+}
+
+#endif // LAYZ_IMPLEMENTED
+#endif // LAYZ_IMPLEMENTATION
+
+#ifndef LAYZ_LICENSE
+#define LAYZ_LICENSE
+
+/*
+Zlib License
+
+Copyright (c) 2026 Hollin Wilkins
+
+This software is provided 'as-is', without any express or implied
+warranty. In no event will the authors be held liable for any damages
+arising from the use of this software.
+
+Permission is granted to anyone to use this software for any purpose,
+including commercial applications, and to alter it and redistribute it
+freely, subject to the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not
+   claim that you wrote the original software. If you use this software
+   in a product, an acknowledgment in the product documentation would be
+   appreciated but is not required.
+2. Altered source versions must be plainly marked as such, and must not be
+   misrepresented as being the original software.
+3. This notice may not be removed or altered from any source distribution.
+*/
+
+#endif // LAYZ_LICENSE
