@@ -204,6 +204,28 @@ static void test_clip_scrolls_and_doesnt_shrink(void)
     TEST_ASSERT_EQUAL_FLOAT(5, text->visible.max.y);
 }
 
+static void test_clip_fits(void)
+{
+    layz_node * const root = node(0);
+    root->width = fixed(100), root->height = fixed(50);
+    root->clip = layz_clip_x | layz_clip_y;
+    root->clip_fits = layz_true;
+    layz_node * const wide = node(1);
+    wide->width = fixed(80), wide->height = fixed(40);
+    layz_node * const text = node(2);
+    layz_node_init(text, &text_kind);
+    text->width = (layz_sizing){ .kind = layz_sizing_grow };
+    layz_append_child(root, wide);
+    layz_append_child(root, text);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    // the text fits what's left (20: two words a line), as unclipped;
+    // the fixed one doesn't shrink, the rest is cut off
+    check_box(wide, 0, 0, 80, 40);
+    check_box(text, 80, 0, 20, 30);
+    TEST_ASSERT_EQUAL_FLOAT(0, text->visible.min.y);
+    TEST_ASSERT_EQUAL_FLOAT(30, text->visible.max.y);
+}
+
 static void test_floating(void)
 {
     layz_node * const root = node(0);
@@ -1196,6 +1218,7 @@ int main(void)
     RUN_TEST(test_shrinks_largest_first_and_wraps_text);
     RUN_TEST(test_shrinks_no_further_than_mins);
     RUN_TEST(test_clip_scrolls_and_doesnt_shrink);
+    RUN_TEST(test_clip_fits);
     RUN_TEST(test_floating);
     RUN_TEST(test_list_helpers);
     RUN_TEST(test_paint_order);

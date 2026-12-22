@@ -68,7 +68,8 @@ USING IT
     layz_node * under = layz_hit(&root, mouse);   // its parents: what handles it
 
     Scroll views: clip and scroll on a node; layz_clamp_scroll keeps scroll
-    in its range (layz_scroll_min) after a layout. Floating nodes: floating,
+    in its range (layz_scroll_min) after a layout. clip_fits: a clip that
+    only cuts off (its children sized to fit it). Floating nodes: floating,
     attach_to, anchor, target_anchor and offset; they're painted after the
     flow, by order.
 
@@ -504,8 +505,12 @@ struct layz_node
     layz_align align_y;
 
     // children cut off at its bounds, and moved by scroll (a scroll view's
-    // offset: negative to see further right or down)
+    // offset: negative to see further right or down). Along a clipped axis
+    // its children keep the size they ask for (their content scrolls),
+    // unless clip_fits: then they fit it as if it didn't clip, the rest
+    // just cut off (CSS's overflow: hidden)
     layz_clip clip;
+    layz_bool clip_fits;
     layz_point scroll;
 
     // out of the flow (floating != none): its anchor at attach_to's (its
@@ -895,7 +900,8 @@ static float layz__size_in(const layz_node * const n, const int axis, const floa
 static void layz__size_children(layz_node * const n, const int axis)
 {
     const float content = layz__max(n->layz__.size[axis] - layz__pad(n, axis), 0.0f);
-    const layz_bool clips = layz__clips(n, axis);
+    // (a scroll view's children at the size they ask for; clip_fits' fit it)
+    const layz_bool clips = layz__clips(n, axis) && !n->clip_fits;
     if ((int)n->direction != axis)
     {
         for (layz_node * c = n->first_child; c != LAYZ_NULL; c = c->next)
