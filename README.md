@@ -9,6 +9,8 @@ size. Some libraries have optional integration with [hw_mems.h](./hw_mems.h) and
 
 ## Libraries
 
+- [animz.h](./animz.h) - animations: tweens in data-oriented pools with easing, graphs of them (parallel, sequence, delay) and, with coroz.h, animations awaited from coroutines. Tests in [tests/](./tests)
+- [coroz.h](./coroz.h) - coroutine (fiber) scheduling on [minicoro](https://github.com/edubart/minicoro), vendored in [dependencies/minicoro](./dependencies/minicoro): add it to the include path. Tests in [tests/](./tests)
 - [hw_ds.h](./hw_ds.h) - hash map, array list, and chunk list generic types
 - [hw_gutil.h](./hw_gutil.h) - graphics utility functions for WebGPU, GLFW3, and HDR color management
 - [layz.h](./layz.h) - layout of a user-owned tree of UI nodes (an intrusive list), in the manner of clay: fit, grow, fixed and percent sizing, padding, gaps, alignment, measured content (wrapping text), clips and scrolling, floating nodes; bounds out, drawing left to the caller. Tests in [tests/](./tests)
