@@ -901,6 +901,7 @@ SCRIPZ_INLINE void * scripz__memset(void * const dst, const int value, const scr
 #include "hw_mems.h"
 #include "kb_text_shape.h"
 #include "hw_otf.h"
+#include "hw_simd.h"
 
 /*
 SECURITY NOTICE
@@ -1769,7 +1770,7 @@ typedef struct scripz__font
 
 static hwds_u32 scripz__string_hash(const scripz__string string)
 {
-    return hwds_jenkins32(string.data, string.length);
+    return hwsimd_hash32(string.data, (hwsimd_u32)string.length, 0u);
 }
 
 static hwds_bool scripz__string_equal(const scripz__string a, const scripz__string b)
@@ -3259,9 +3260,7 @@ static scripz_u64 scripz__fonts_instance(scripz_fonts * const fonts, const scrip
     for (scripz_u32 a = 0; a < SCRIPZ_MAX_AXES; a++) any |= coords[a] != 0;
     if (!any || fonts->instances_max == 0u) return 0u;
 
-    scripz_u32 hash = 0u;
-    hwds_jenkins32_update(&hash, &font_id, sizeof(font_id));
-    hwds_jenkins32_update(&hash, coords, sizeof(scripz_i16) * SCRIPZ_MAX_AXES);
+    const scripz_u32 hash = hwsimd_hash32(coords, sizeof(scripz_i16) * SCRIPZ_MAX_AXES, font_id);
     const scripz_u32 mask = fonts->instance_index_mask;
     scripz_u32 i = hash & mask;
     for (; fonts->instance_index[i] != 0u; i = (i + 1u) & mask)

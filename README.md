@@ -14,7 +14,7 @@ size. Some libraries have optional integration with [hw_mems.h](./hw_mems.h) and
 - [hw_maxrect.h](./hw_maxrect.h) - [Maxrect](https://eatplayhate.me/2013/09/17/adventures-in-engine-construction-rectangle-packing/) packing algorithm and multi atlas
 - [hw_otf.h](./hw_otf.h) - TrueType/OpenType font tables: glyph outlines, boxes, advances, cmap and names, with variable fonts (fvar, avar, gvar, HVAR)
 - [hw_mems.h](./hw_mems.h) - bump allocator, system allocator, and abstract allocator types
-- [hw_simd.h](./hw_simd.h) - abstraction over SSE, NEON, WASM SIMD, and fallback to scalar math operations
+- [hw_simd.h](./hw_simd.h) - abstraction over SSE, NEON, WASM SIMD, and fallback to scalar math operations: float and u32 lanes, and a fast 4-lane hash (hwsimd_hash32)
 - [slugz.h](./slugz.h) - CPU side of [Slug](https://sluglibrary.com/) (Eric Lengyel): packs quadratic curves and bands for GPU rendering
 - [windz.h](./windz.h) - CPU side of [Windfoil](https://github.com/texel-org/windfoil-algorithm): splits curves into xy-monotone quadratic pieces and files them into row bands for box-filtered GPU coverage
 - [scripz.h](./scripz.h) - text layout: font loading, shaping (via [kb_text_shape.h](https://github.com/JimmyLefevre/kb)), variable fonts and outlines (via [hw_otf.h](./hw_otf.h)), line breaking and flow; rendering is left to the caller. kb_text_shape.h is vendored in [dependencies/kb](./dependencies/kb): add it to the include path.
