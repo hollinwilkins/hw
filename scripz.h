@@ -411,6 +411,11 @@ API DOCUMENTATION
         )
             Measures a piece of text. Must be called AFTER `scripz_text_flow`.
 
+        scripz_size scripz_text_get_paragraphs_len(
+            const scripz_text * text        // text buffer
+        )
+            Number of paragraphs in text.
+
         const scripz_paragraph * scripz_text_get_paragraph(
             const scripz_text * text,       // text buffer
             scripz_size index               // paragraph index
@@ -1643,6 +1648,7 @@ SCRIPZ_EXPORT scripz_result scripz_text_measure(
     float * width, float * height
 );
 
+SCRIPZ_EXPORT scripz_size scripz_text_get_paragraphs_len(const scripz_text * text);
 SCRIPZ_EXPORT const scripz_paragraph * scripz_text_get_paragraph(const scripz_text * text,scripz_size index);
 SCRIPZ_EXPORT const scripz_run * scripz_text_get_run(const scripz_text * text, scripz_size index);
 
@@ -3495,7 +3501,12 @@ static scripz_result scripz__flush(scripz_api * const api)
     if (api->paragraph_utf8.len == 1)
     {
         const scripz__bidi_class c = scripz__bidi_uba_class(bidi->codepoint[0]);
-        if (c == scripz__bidi_class_b || c == scripz__bidi_class_s || c >= scripz__bidi_class_bn) return scripz_ok;
+        if (c == scripz__bidi_class_b || c == scripz__bidi_class_s || c >= scripz__bidi_class_bn)
+        {
+            // (done with it: not shaped, nor kept for the next paragraph)
+            api->paragraph_utf8.len = 0;
+            return scripz_ok;
+        }
     }
 
     scripz_size span_index = 0;
@@ -5308,6 +5319,11 @@ SCRIPZ_EXPORT scripz_result scripz_text_measure(
     *height = text->height;
 
     return scripz_ok;
+}
+
+SCRIPZ_EXPORT scripz_size scripz_text_get_paragraphs_len(const scripz_text * const text)
+{
+    return text->last_error == scripz_ok ? text->paragraphs_len : 0;
 }
 
 SCRIPZ_EXPORT const scripz_paragraph * scripz_text_get_paragraph(

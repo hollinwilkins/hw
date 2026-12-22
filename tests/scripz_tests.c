@@ -215,6 +215,33 @@ static void test_static_fonts_have_no_coordinates(void)
     scripz_text_deinit_alloc(text, &mems_system_allocator);
 }
 
+// Paragraphs at newlines, each its own codepoints (an empty line's newline
+// not carried into the next), and their count.
+static void test_paragraphs(void)
+{
+    scripz_text * text = text_new();
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_begin(sz, text));
+    scripz_set_family(sz, "IBM Plex Mono");
+    scripz_write(sz, "ab\n\ncd\n");
+    finish(text);
+    TEST_ASSERT_EQUAL_UINT32(3, scripz_text_get_paragraphs_len(text));
+    const scripz_u32 clusters[] = { 0, 3, 4 }, lens[] = { 3, 1, 3 };
+    for (scripz_size i = 0; i < 3; i++)
+    {
+        const scripz_paragraph * const p = scripz_text_get_paragraph(text, i);
+        TEST_ASSERT_EQUAL_UINT32(clusters[i], p->cluster);
+        TEST_ASSERT_EQUAL_UINT32(lens[i], scripz_paragraph_get_codepoints_len(p));
+    }
+    TEST_ASSERT_EQUAL_INT32('c', scripz_paragraph_get_codepoints(scripz_text_get_paragraph(text, 2))[0]);
+    // (the last line's glyphs from its first codepoint)
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_display_iter_begin(iter, text, scripz_align_left));
+    scripz_display d;
+    scripz_u32 first = 99;
+    while (scripz_display_iter_next(iter, &d)) if (d.kind == scripz_display_kind_glyph && first == 99 && d.data.glyph.y > 40.0f) first = d.data.glyph.cluster;
+    TEST_ASSERT_EQUAL_UINT32(0, first);
+    scripz_text_deinit_alloc(text, &mems_system_allocator);
+}
+
 static void test_too_many_variations(void)
 {
     scripz_text * text = text_new();
@@ -352,6 +379,7 @@ int main(void)
     RUN_TEST(test_variations_vary_shaping_and_outlines);
     RUN_TEST(test_variation_coordinates);
     RUN_TEST(test_static_fonts_have_no_coordinates);
+    RUN_TEST(test_paragraphs);
     RUN_TEST(test_too_many_variations);
     RUN_TEST(test_instance_ids);
     RUN_TEST(test_instance_slots_reused);
