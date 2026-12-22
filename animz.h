@@ -3238,7 +3238,7 @@ static void animz__flush_completes(animz_api * const api)
     {
         const animz__node_complete * complete = api->node_completes.items + i;
 
-        if (complete->on_complete != COROZ_NULL)
+        if (complete->on_complete != ANIMZ_NULL)
         {
             complete->on_complete(api, complete->userdata, complete->status);
         }
