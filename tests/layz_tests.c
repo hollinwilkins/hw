@@ -1321,7 +1321,7 @@ static void test_spread_and_align_self(void)
     root->align_x = layz_align_space_between;
     TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
     TEST_ASSERT_EQUAL_FLOAT(0, a->bounds.min.x);
-    root->align_x = 7;
+    root->align_x = 8;
     TEST_ASSERT_EQUAL(layz_error, layz_layout(root, 500, 500, &word_size));
 }
 
@@ -1641,6 +1641,68 @@ static void test_basis(void)
     TEST_ASSERT_EQUAL_UINT32(1, b->layz__.line);
 }
 
+// text with its baseline 8 down its first line (10 a line)
+static float words_baseline(const layz_node * const n, void * const userdata, const float width)
+{
+    (void)n, (void)userdata, (void)width;
+    return 8.0f;
+}
+
+static const layz_node_vtable lined_kind = { .kind = 4, .measure_width = words_width, .measure_height = words_height, .measure_baseline = words_baseline };
+
+static void test_baseline(void)
+{
+    layz_node * const root = node(0);
+    root->width = fixed(300);
+    root->align_y = layz_align_baseline;
+    // a: text (baseline 8); b: text padded 12 above (baseline 20); c: a box
+    // 30 tall (its bottom); d: centered, not lined up
+    layz_node * const a = &nodes[1];
+    layz_node * const b = &nodes[2];
+    layz_node_init(a, &lined_kind);
+    layz_node_init(b, &lined_kind);
+    b->padding.top = 12;
+    layz_node * const c = node(3);
+    c->width = fixed(10), c->height = fixed(30);
+    layz_node * const d = node(4);
+    d->width = fixed(10), d->height = fixed(4);
+    d->align_self = layz_self_center;
+    layz_append_child(root, a);
+    layz_append_child(root, b);
+    layz_append_child(root, c);
+    layz_append_child(root, d);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    // ascent 30 (c's): a at 22, b at 10, c at 0; height 30 + descent 2
+    TEST_ASSERT_EQUAL_FLOAT(22, a->bounds.min.y);
+    TEST_ASSERT_EQUAL_FLOAT(10, b->bounds.min.y);
+    TEST_ASSERT_EQUAL_FLOAT(0, c->bounds.min.y);
+    TEST_ASSERT_EQUAL_FLOAT(32, root->layz__.size[1]);
+    TEST_ASSERT_EQUAL_FLOAT(14, d->bounds.min.y);
+    // the row's baseline: its line's (30), for a row around it
+    TEST_ASSERT_EQUAL_FLOAT(30, root->layz__.baseline);
+    layz_node * const outer = node(5);
+    outer->align_y = layz_align_baseline;
+    layz_node * const e = &nodes[6];
+    layz_node_init(e, &lined_kind);
+    layz_append_child(outer, e);
+    layz_append_child(outer, root);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(outer, 500, 500, &word_size));
+    TEST_ASSERT_EQUAL_FLOAT(22, e->bounds.min.y);
+    TEST_ASSERT_EQUAL_FLOAT(0, root->bounds.min.y);
+    // its own, in a row aligned otherwise; wrapped lines each their own
+    layz_remove(root);
+    outer->align_y = layz_align_start;
+    root->align_y = layz_align_start;
+    a->align_self = layz_self_baseline;
+    b->align_self = layz_self_baseline;
+    root->wrap = 1;
+    root->width = fixed(70);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    // a and b in lines of their own (60 each): each at its line's top
+    TEST_ASSERT_EQUAL_FLOAT(0, a->bounds.min.y);
+    TEST_ASSERT_EQUAL_FLOAT(10, b->bounds.min.y);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -1684,5 +1746,6 @@ int main(void)
     RUN_TEST(test_grid_placement);
     RUN_TEST(test_grid_alignment);
     RUN_TEST(test_basis);
+    RUN_TEST(test_baseline);
     return UNITY_END();
 }
