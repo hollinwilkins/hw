@@ -528,6 +528,16 @@ struct layz_node
     // from shrinking below what its content asks for, either way
     float grow;
     layz_bool no_shrink;
+    // its children in lines (wrap): a new one when the next child (at the
+    // size it asks for) wouldn't fit along its flow, each line's room
+    // shared out as a line of its own (grow, shrink, align); lines line_gap
+    // apart, as tall (in a row) as their tallest, a grow across them as
+    // tall as its line, the lines aligned across it by align_lines
+    // (layz_align). A row's lines are found as it's sized; a column's
+    // only once it's placed (its width isn't made to fit them)
+    layz_bool wrap;
+    float line_gap;
+    layz_align align_lines;
 
     // children cut off at its bounds, and moved by scroll (a scroll view's
     // offset: negative to see further right or down). Along a clipped axis
@@ -579,6 +589,8 @@ struct layz_node
         float min[2];
         float fit[2];
         float size[2];
+        // its line in its parent's (wrap), and its own lines
+        layz_u32 line, lines;
         layz_bounds clip;
         layz_u32 flags;
         layz_node * next_layer;
@@ -605,7 +617,7 @@ LAYZ_EXPORT void layz_remove(layz_node * node);
 // Floating nodes escape the clips around them (visible inside the area).
 // userdata goes to the measure functions as it is.
 // layz_error: a NULL root; an area, a sizing's value or limits, padding, a
-// gap, an aspect or a grow negative or not a number; a floating node attached to
+// gap, a line_gap, an aspect or a grow negative or not a number; a floating node attached to
 // nothing (node with no attach_to); or floating nodes attached to each other
 // in a cycle.
 LAYZ_EXPORT layz_result layz_layout(layz_node * root, float width, float height, void * userdata);
@@ -872,6 +884,32 @@ static void layz__fit(layz_node * const n, const int axis, void * const userdata
             fit = min = n->vtable->measure_height(n, userdata, layz__max(n->layz__.size[0] - layz__pad(n, 0), 0.0f));
         }
     }
+    else if (n->wrap && n->direction == layz_direction_row && axis == 1)
+    {
+        // a row's lines (found as it was sized), each as tall as its
+        // tallest, stacked
+        float line_fit = 0.0f, line_min = 0.0f;
+        layz_u32 line = 0, lines = 0;
+        for (const layz_node * c = n->first_child; c != LAYZ_NULL; c = c->next)
+        {
+            if (!layz__in_flow(c)) continue;
+            if (lines == 0u || c->layz__.line != line)
+            {
+                fit += line_fit, min += line_min;
+                line_fit = line_min = 0.0f;
+                line = c->layz__.line;
+                lines++;
+            }
+            line_fit = layz__max(line_fit, c->layz__.fit[axis]);
+            line_min = layz__max(line_min, c->layz__.min[axis]);
+        }
+        fit += line_fit, min += line_min;
+        if (lines > 1u)
+        {
+            fit += n->line_gap * (float)(lines - 1u);
+            min += n->line_gap * (float)(lines - 1u);
+        }
+    }
     else
     {
         const layz_bool along = (int)n->direction == axis;
@@ -882,7 +920,8 @@ static void layz__fit(layz_node * const n, const int axis, void * const userdata
             if (along)
             {
                 fit += c->layz__.fit[axis];
-                min += c->layz__.min[axis];
+                // (wrapping: as narrow as its widest child, one a line)
+                min = n->wrap ? layz__max(min, c->layz__.min[axis]) : min + c->layz__.min[axis];
             }
             else
             {
@@ -894,7 +933,7 @@ static void layz__fit(layz_node * const n, const int axis, void * const userdata
         if (along && count > 1u)
         {
             fit += n->gap * (float)(count - 1u);
-            min += n->gap * (float)(count - 1u);
+            if (!n->wrap) min += n->gap * (float)(count - 1u);
         }
     }
     // a clipped axis scrolls: its content doesn't hold it open
@@ -934,33 +973,18 @@ static float layz__size_in(const layz_node * const n, const int axis, const floa
     }
 }
 
-// n's children's sizes along axis, n's own size known
-static void layz__size_children(layz_node * const n, const int axis)
+// a line of n's children's sizes along its flow (axis), in content: percent
+// of the content, the rest at what they ask for; then room left grows the
+// growing, or too little shrinks the fit and growing (the largest first,
+// not past their mins)
+static void layz__size_line(layz_node * const n, const int axis, const float content, const layz_u32 line, const layz_bool clips)
 {
-    const float content = layz__max(n->layz__.size[axis] - layz__pad(n, axis), 0.0f);
-    // (a scroll view's children at the size they ask for; clip_fits' fit it)
-    const layz_bool clips = layz__clips(n, axis) && !n->clip_fits;
-    if ((int)n->direction != axis)
-    {
-        for (layz_node * c = n->first_child; c != LAYZ_NULL; c = c->next)
-        {
-            c->layz__.size[axis] = layz__size_in(c, axis, content, layz__in_flow(c) && !clips);
-        }
-        return;
-    }
-
-    // along the flow: percent of the content, the rest at what they ask
-    // for; then room left grows the growing, or too little shrinks the fit
-    // and growing (the largest first, not past their mins)
+    #define LAYZ__IN(c) (layz__in_flow(c) && (c)->layz__.line == line)
     float total = 0.0f;
     layz_u32 count = 0;
     for (layz_node * c = n->first_child; c != LAYZ_NULL; c = c->next)
     {
-        if (!layz__in_flow(c))
-        {
-            c->layz__.size[axis] = layz__size_in(c, axis, content, layz_false);
-            continue;
-        }
+        if (!LAYZ__IN(c)) continue;
         const layz_sizing * const s = layz__sizing(c, axis);
         c->layz__.size[axis] = layz__kind(c, axis) == layz_sizing_percent ? layz__clamp(s, s->value * content) : c->layz__.fit[axis];
         total += c->layz__.size[axis];
@@ -978,7 +1002,7 @@ static void layz__size_children(layz_node * const n, const int axis)
         for (const layz_node * c = n->first_child; c != LAYZ_NULL; c = c->next)
         {
             const layz_sizing * const s = layz__sizing(c, axis);
-            if (!layz__in_flow(c) || layz__kind(c, axis) != layz_sizing_grow) continue;
+            if (!LAYZ__IN(c) || layz__kind(c, axis) != layz_sizing_grow) continue;
             const float v = c->layz__.size[axis];
             if (s->max > 0.0f && v >= s->max) continue;
             const float level = v / layz__weight(c);
@@ -991,7 +1015,7 @@ static void layz__size_children(layz_node * const n, const int axis)
         for (layz_node * c = n->first_child; c != LAYZ_NULL; c = c->next)
         {
             const layz_sizing * const s = layz__sizing(c, axis);
-            if (!layz__in_flow(c) || layz__kind(c, axis) != layz_sizing_grow) continue;
+            if (!LAYZ__IN(c) || layz__kind(c, axis) != layz_sizing_grow) continue;
             const float v = c->layz__.size[axis], w = layz__weight(c);
             if (v / w != smallest || (s->max > 0.0f && v >= s->max)) continue;
             const float grown = s->max > 0.0f ? layz__min(v + add * w, s->max) : v + add * w;
@@ -1007,7 +1031,7 @@ static void layz__size_children(layz_node * const n, const int axis)
         for (const layz_node * c = n->first_child; c != LAYZ_NULL; c = c->next)
         {
             const layz_sizing_kind k = layz__kind(c, axis);
-            if (!layz__in_flow(c) || (k != layz_sizing_fit && k != layz_sizing_grow)) continue;
+            if (!LAYZ__IN(c) || (k != layz_sizing_fit && k != layz_sizing_grow)) continue;
             const float v = c->layz__.size[axis];
             if (v <= c->layz__.min[axis]) continue;
             if (v > largest) { next = largest; largest = v; m = 1; }
@@ -1019,12 +1043,94 @@ static void layz__size_children(layz_node * const n, const int axis)
         for (layz_node * c = n->first_child; c != LAYZ_NULL; c = c->next)
         {
             const layz_sizing_kind k = layz__kind(c, axis);
-            if (!layz__in_flow(c) || (k != layz_sizing_fit && k != layz_sizing_grow) || c->layz__.size[axis] != largest) continue;
+            if (!LAYZ__IN(c) || (k != layz_sizing_fit && k != layz_sizing_grow) || c->layz__.size[axis] != largest) continue;
             const float shrunk = layz__max(largest - take, c->layz__.min[axis]);
             left += largest - shrunk;
             c->layz__.size[axis] = shrunk;
         }
     }
+    #undef LAYZ__IN
+}
+
+// n's children's sizes along axis, n's own size known
+static void layz__size_children(layz_node * const n, const int axis)
+{
+    const float content = layz__max(n->layz__.size[axis] - layz__pad(n, axis), 0.0f);
+    // (a scroll view's children at the size they ask for; clip_fits' fit it)
+    const layz_bool clips = layz__clips(n, axis) && !n->clip_fits;
+    if ((int)n->direction != axis)
+    {
+        if (n->wrap && n->direction == layz_direction_row)
+        {
+            // across a row's lines: each as tall as its tallest, a grow as
+            // tall as its line (percent of the content)
+            for (layz_node * first = n->first_child; first != LAYZ_NULL;)
+            {
+                if (!layz__in_flow(first))
+                {
+                    first->layz__.size[axis] = layz__size_in(first, axis, content, layz_false);
+                    first = first->next;
+                    continue;
+                }
+                const layz_u32 line = first->layz__.line;
+                float tall = 0.0f;
+                layz_node * end = first;
+                for (; end != LAYZ_NULL && (!layz__in_flow(end) || end->layz__.line == line); end = end->next)
+                {
+                    if (!layz__in_flow(end)) continue;
+                    const layz_sizing_kind k = layz__kind(end, axis);
+                    tall = layz__max(tall, k == layz_sizing_percent ? layz__size_in(end, axis, content, layz_true) : end->layz__.fit[axis]);
+                }
+                for (layz_node * c = first; c != end; c = c->next)
+                {
+                    const layz_sizing_kind k = layz__kind(c, axis);
+                    c->layz__.size[axis] = !layz__in_flow(c) ? layz__size_in(c, axis, content, layz_false) :
+                        k == layz_sizing_percent ? layz__size_in(c, axis, content, layz_true) : layz__size_in(c, axis, tall, layz_false);
+                }
+                first = end;
+            }
+            return;
+        }
+        for (layz_node * c = n->first_child; c != LAYZ_NULL; c = c->next)
+        {
+            c->layz__.size[axis] = layz__size_in(c, axis, content, layz__in_flow(c) && !clips);
+        }
+        return;
+    }
+
+    // along the flow: its children into lines (one, unless it wraps), each
+    // sized as a line of its own
+    layz_u32 lines = 1;
+    float used = 0.0f;
+    layz_u32 in_line = 0;
+    for (layz_node * c = n->first_child; c != LAYZ_NULL; c = c->next)
+    {
+        if (!layz__in_flow(c))
+        {
+            c->layz__.size[axis] = layz__size_in(c, axis, content, layz_false);
+            continue;
+        }
+        if (n->wrap)
+        {
+            const layz_sizing * const s = layz__sizing(c, axis);
+            const float ask = layz__kind(c, axis) == layz_sizing_percent ? layz__clamp(s, s->value * content) : c->layz__.fit[axis];
+            const float need = ask + (in_line > 0u ? n->gap : 0.0f);
+            if (in_line > 0u && used + need > content + 1e-4f)
+            {
+                lines++;
+                used = ask;
+                in_line = 1;
+            }
+            else
+            {
+                used += need;
+                in_line++;
+            }
+        }
+        c->layz__.line = lines - 1u;
+    }
+    n->layz__.lines = lines;
+    for (layz_u32 line = 0; line < lines; line++) layz__size_line(n, axis, content, line, clips);
 }
 
 // sizes along axis: what content asks for (bottom up), then each node's
@@ -1044,23 +1150,23 @@ static void layz__set_box(layz_node * const n, const float x, const float y)
     n->bounds.max.y = y + n->layz__.size[1];
 }
 
-// n's children in flow placed in it (n placed), and its content size
+// a spread's room before the first and between each (count of them, free
+// left over)
+static void layz__spread(const layz_align a, const float free, const layz_u32 count, float * const before, float * const between)
+{
+    *before = free * layz__align_share(a);
+    *between = 0.0f;
+    if (a == layz_align_space_between && count > 1u) *between = free / (float)(count - 1u);
+    else if (a == layz_align_space_around && count > 0u) *between = free / (float)count, *before = 0.5f * *between;
+    else if (a == layz_align_space_evenly) *between = *before = free / (float)(count + 1u);
+}
+
+// n's children in flow placed in it (n placed), line by line, and its
+// content size
 static void layz__place_children(layz_node * const n)
 {
-    float total[2] = { 0.0f, 0.0f };
-    layz_u32 count = 0;
-    const int main = n->direction == layz_direction_column ? 1 : 0;
-    for (const layz_node * c = n->first_child; c != LAYZ_NULL; c = c->next)
-    {
-        if (!layz__in_flow(c)) continue;
-        total[main] += c->layz__.size[main];
-        total[1 - main] = layz__max(total[1 - main], c->layz__.size[1 - main]);
-        count++;
-    }
-    if (count > 1u) total[main] += n->gap * (float)(count - 1u);
-    n->content_size.x = total[0] + layz__pad(n, 0);
-    n->content_size.y = total[1] + layz__pad(n, 1);
-
+    const int main = n->direction == layz_direction_column ? 1 : 0, cross = 1 - main;
+    const layz_bool wrap = n->wrap;
     const layz_align align[2] = { n->align_x, n->align_y };
     float start[2], room[2];
     for (int a = 0; a < 2; a++)
@@ -1068,23 +1174,70 @@ static void layz__place_children(layz_node * const n)
         start[a] = layz__at(n->bounds.min, a) + layz__pad_start(n, a) + layz__at(n->scroll, a);
         room[a] = n->layz__.size[a] - layz__pad(n, a);
     }
-    // along the flow: the room left before them, and between each (a
-    // spread's)
-    const float free = layz__max(room[main] - total[main], 0.0f);
-    float before = free * layz__align_share(align[main]), between = 0.0f;
-    if (align[main] == layz_align_space_between && count > 1u) between = free / (float)(count - 1u);
-    else if (align[main] == layz_align_space_around && count > 0u) between = free / (float)count, before = 0.5f * between;
-    else if (align[main] == layz_align_space_evenly) between = before = free / (float)(count + 1u);
-    float at = start[main] + before;
-    for (layz_node * c = n->first_child; c != LAYZ_NULL; c = c->next)
+    // its lines' extents: along (the longest), across (stacked, line_gap
+    // apart)
+    float longest = 0.0f, across = 0.0f;
+    layz_u32 lines = 0;
+    for (const layz_node * first = n->first_child; first != LAYZ_NULL;)
     {
-        if (!layz__in_flow(c)) continue;
-        const int cross = 1 - main;
-        const float share = c->align_self != layz_self_auto ? 0.5f * (float)(c->align_self - 1u) : layz__align_share(align[cross]);
-        const float across = start[cross] + layz__max(room[cross] - c->layz__.size[cross], 0.0f) * share;
-        if (main == 0) layz__set_box(c, at, across);
-        else layz__set_box(c, across, at);
-        at += c->layz__.size[main] + n->gap + between;
+        if (!layz__in_flow(first)) { first = first->next; continue; }
+        float along = 0.0f, tall = 0.0f;
+        layz_u32 count = 0;
+        const layz_node * c = first;
+        for (; c != LAYZ_NULL && (!layz__in_flow(c) || !wrap || c->layz__.line == first->layz__.line); c = c->next)
+        {
+            if (!layz__in_flow(c)) continue;
+            along += c->layz__.size[main];
+            tall = layz__max(tall, c->layz__.size[cross]);
+            count++;
+        }
+        if (count > 1u) along += n->gap * (float)(count - 1u);
+        longest = layz__max(longest, along);
+        across += tall;
+        lines++;
+        first = c;
+    }
+    if (lines > 1u) across += n->line_gap * (float)(lines - 1u);
+    float total[2];
+    total[main] = longest, total[cross] = across;
+    n->content_size.x = total[0] + layz__pad(n, 0);
+    n->content_size.y = total[1] + layz__pad(n, 1);
+
+    // the lines across (one: the whole room's), then each line's children
+    // along it (a spread's), each across its line (its own, or n's)
+    float line_at, line_between;
+    if (wrap) layz__spread(n->align_lines, layz__max(room[cross] - across, 0.0f), lines, &line_at, &line_between);
+    else line_at = line_between = 0.0f;
+    line_at += start[cross];
+    for (layz_node * first = n->first_child; first != LAYZ_NULL;)
+    {
+        if (!layz__in_flow(first)) { first = first->next; continue; }
+        float along = 0.0f, tall = 0.0f;
+        layz_u32 count = 0;
+        layz_node * end = first;
+        for (; end != LAYZ_NULL && (!layz__in_flow(end) || !wrap || end->layz__.line == first->layz__.line); end = end->next)
+        {
+            if (!layz__in_flow(end)) continue;
+            along += end->layz__.size[main];
+            tall = layz__max(tall, end->layz__.size[cross]);
+            count++;
+        }
+        if (count > 1u) along += n->gap * (float)(count - 1u);
+        const float line_room = wrap ? tall : room[cross];
+        float before, between;
+        layz__spread(align[main], layz__max(room[main] - along, 0.0f), count, &before, &between);
+        float at = start[main] + before;
+        for (layz_node * c = first; c != end; c = c->next)
+        {
+            if (!layz__in_flow(c)) continue;
+            const float share = c->align_self != layz_self_auto ? 0.5f * (float)(c->align_self - 1u) : layz__align_share(align[cross]);
+            const float off = line_at + layz__max(line_room - c->layz__.size[cross], 0.0f) * share;
+            if (main == 0) layz__set_box(c, at, off);
+            else layz__set_box(c, off, at);
+            at += c->layz__.size[main] + n->gap + between;
+        }
+        line_at += line_room + n->line_gap + line_between;
+        first = end;
     }
 }
 
@@ -1359,7 +1512,8 @@ static layz_bool layz__good_node(const layz_node * const n)
     return layz__good_sizing(&n->width) && layz__good_sizing(&n->height) && layz__good(n->aspect) && layz__good(n->gap) &&
         layz__good(n->padding.left) && layz__good(n->padding.top) && layz__good(n->padding.right) && layz__good(n->padding.bottom) &&
         n->direction <= layz_direction_column && n->align_x <= layz_align_space_evenly && n->align_y <= layz_align_space_evenly &&
-        n->align_self <= layz_self_end && layz__good(n->grow) && n->floating <= layz_floating_node;
+        n->align_self <= layz_self_end && layz__good(n->grow) && layz__good(n->line_gap) && n->align_lines <= layz_align_space_evenly &&
+        n->floating <= layz_floating_node;
 }
 
 LAYZ_INLINE float layz__snap1(const float v, const float scale)

@@ -1325,6 +1325,87 @@ static void test_spread_and_align_self(void)
     TEST_ASSERT_EQUAL(layz_error, layz_layout(root, 500, 500, &word_size));
 }
 
+static void test_wrap(void)
+{
+    layz_node * const root = node(0);
+    root->width = fixed(100);
+    root->wrap = 1;
+    root->gap = 10, root->line_gap = 5;
+    layz_node * const a = node(1);
+    layz_node * const b = node(2);
+    layz_node * const c = node(3);
+    layz_node * const d = node(4);
+    a->width = fixed(40), a->height = fixed(10);
+    b->width = fixed(40), b->height = fixed(20);
+    c->width = fixed(40), c->height = fixed(10);
+    // d: the rest of its line, as tall as it
+    d->width = grow(), d->height = grow();
+    layz_append_child(root, a);
+    layz_append_child(root, b);
+    layz_append_child(root, c);
+    layz_append_child(root, d);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    check_box(a, 0, 0, 40, 10);
+    check_box(b, 50, 0, 40, 20);
+    check_box(c, 0, 25, 40, 10);
+    check_box(d, 50, 25, 50, 10);
+    // its height: its lines'
+    check_box(root, 0, 0, 100, 35);
+    TEST_ASSERT_EQUAL_FLOAT(35, root->content_size.y);
+    // across: in their line (a centered in the first's 20), lines centered
+    root->height = fixed(55);
+    root->align_y = layz_align_center;
+    root->align_lines = layz_align_center;
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    check_box(a, 0, 15, 40, 10);
+    check_box(b, 50, 10, 40, 20);
+    check_box(c, 0, 35, 40, 10);
+    root->align_lines = layz_align_space_between;
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    TEST_ASSERT_EQUAL_FLOAT(0, b->bounds.min.y);
+    TEST_ASSERT_EQUAL_FLOAT(45, c->bounds.min.y);
+    // each line spread along on its own
+    root->align_y = layz_align_start;
+    root->align_lines = layz_align_start;
+    root->align_x = layz_align_end;
+    layz_remove(d);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    check_box(a, 10, 0, 40, 10);
+    check_box(c, 60, 25, 40, 10);
+    // as narrow as its widest child: a fit wrap row's min
+    root->width = (layz_sizing){ 0 };
+    layz_node * const outer = node(5);
+    outer->width = fixed(45);
+    layz_append_child(outer, root);
+    root->align_x = layz_align_start;
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(outer, 500, 500, &word_size));
+    TEST_ASSERT_EQUAL_FLOAT(45, root->layz__.size[0]);
+    check_box(b, 0, 15, 40, 20);
+    check_box(c, 0, 40, 40, 10);
+
+    // a column wraps by height, its lines side by side
+    layz_node * const col = node(6);
+    col->direction = layz_direction_column;
+    col->height = fixed(50), col->width = fixed(100);
+    col->wrap = 1, col->gap = 5, col->line_gap = 4;
+    layz_node * const e = node(7);
+    layz_node * const f = node(8);
+    layz_node * const g = node(9);
+    e->width = fixed(10), e->height = fixed(20);
+    f->width = fixed(30), f->height = fixed(20);
+    g->width = fixed(10), g->height = fixed(20);
+    layz_append_child(col, e);
+    layz_append_child(col, f);
+    layz_append_child(col, g);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(col, 500, 500, &word_size));
+    check_box(e, 0, 0, 10, 20);
+    check_box(f, 0, 25, 30, 20);
+    check_box(g, 34, 0, 10, 20);
+    TEST_ASSERT_EQUAL_FLOAT(44, col->content_size.x);
+    col->line_gap = -1;
+    TEST_ASSERT_EQUAL(layz_error, layz_layout(col, 500, 500, &word_size));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -1362,5 +1443,6 @@ int main(void)
     RUN_TEST(test_grow_weights);
     RUN_TEST(test_no_shrink);
     RUN_TEST(test_spread_and_align_self);
+    RUN_TEST(test_wrap);
     return UNITY_END();
 }
