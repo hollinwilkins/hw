@@ -1730,7 +1730,10 @@ static animz_size animz__nearest_power_of_2(animz_size i)
     i |= i >> 4;
     i |= i >> 8;
     i |= i >> 16;
+    // (64-bit sizes only: shifting a 32-bit one, wasm32's, by 32 is undefined)
+#if (defined(__SIZEOF_SIZE_T__) && __SIZEOF_SIZE_T__ > 4) || defined(_WIN64)
     i |= i >> 32;
+#endif
 
     return i + 1;
 }

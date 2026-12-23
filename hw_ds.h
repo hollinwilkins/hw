@@ -479,7 +479,11 @@ static hwds_size hwds__round_pow2(hwds_size a) {
     if (a <= 1) return 1;
     a--;
     a |= a >> 1; a |= a >> 2; a |= a >> 4;
-    a |= a >> 8; a |= a >> 16; a |= a >> 32;
+    a |= a >> 8; a |= a >> 16;
+    // (64-bit sizes only: shifting a 32-bit one, wasm32's, by 32 is undefined)
+#if (defined(__SIZEOF_SIZE_T__) && __SIZEOF_SIZE_T__ > 4) || defined(_WIN64)
+    a |= a >> 32;
+#endif
     return a + 1;
 }
 
