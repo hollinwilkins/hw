@@ -1775,6 +1775,83 @@ static void test_wrap_column_width(void)
     TEST_ASSERT_EQUAL_FLOAT(60, root->layz__.size[0]);
 }
 
+static void test_row_repeats_and_definite(void)
+{
+    // rows: repeat(auto-fill, 20px) in 100 (gap 5): 4
+    static const layz_track rows[] = { { layz_track_fixed, 20, 0, 0 } };
+    layz_track_size sizes[32];
+    layz_grid grid = {
+        .rows = rows, .rows_n = 1, .auto_row = { layz_track_fixed, 7, 0, 0 }, .sizes = sizes, .sizes_cap = 32,
+        .row_repeat_at = 0, .row_repeat_n = 1,
+    };
+    layz_node * const root = node(0);
+    root->width = fixed(50), root->height = fixed(100);
+    root->line_gap = 5;
+    root->grid = &grid;
+    layz_node * const a = node(1);
+    // a: the last row (-2 / -1)
+    a->row = -2, a->row_end = -1;
+    layz_append_child(root, a);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    TEST_ASSERT_EQUAL_UINT32(4, grid.row_repeats);
+    TEST_ASSERT_EQUAL_FLOAT(75, a->bounds.min.y);
+    // auto-fit: the empty ones collapse
+    grid.row_repeat_fit = 1;
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    TEST_ASSERT_EQUAL_FLOAT(0, a->bounds.min.y);
+    root->grid = NULL;
+
+    // a wrapping column 50% of a 100 tall parent: its lines by 50
+    layz_node * const parent = node(2);
+    parent->height = fixed(100);
+    layz_node * const col = node(3);
+    col->direction = layz_direction_column;
+    col->wrap = 1;
+    col->height = (layz_sizing){ .kind = layz_sizing_percent, .value = 0.5f };
+    layz_append_child(parent, col);
+    for (int i = 4; i < 7; i++)
+    {
+        layz_node * const k = node(i);
+        k->width = fixed(10), k->height = fixed(20);
+        layz_append_child(col, k);
+    }
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(parent, 500, 500, &word_size));
+    TEST_ASSERT_EQUAL_FLOAT(50, col->layz__.definite);
+    // 2 a line: 2 lines, 20 wide
+    TEST_ASSERT_EQUAL_FLOAT(20, col->layz__.size[0]);
+    // and stretched across a row of a known height
+    col->height = (layz_sizing){ 0 };
+    parent->align_y = layz_align_stretch;
+    parent->height = fixed(30);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(parent, 500, 500, &word_size));
+    TEST_ASSERT_EQUAL_FLOAT(30, col->layz__.definite);
+    TEST_ASSERT_EQUAL_FLOAT(30, col->layz__.size[0]);
+}
+
+static void test_grid_baseline(void)
+{
+    // (60 wide: the texts on a line each)
+    static const layz_track columns[] = { { layz_track_fixed, 60, 0, 0 }, { layz_track_fixed, 60, 0, 0 } };
+    layz_track_size sizes[8];
+    layz_grid grid = { .columns = columns, .columns_n = 2, .auto_row = { layz_track_auto, 0, 0, 0 }, .sizes = sizes, .sizes_cap = 8 };
+    layz_node * const root = node(0);
+    root->grid = &grid;
+    root->align_y = layz_align_baseline;
+    // a: text (baseline 8, 10 tall); b: text padded 12 above (baseline 20)
+    layz_node * const a = &nodes[1];
+    layz_node * const b = &nodes[2];
+    layz_node_init(a, &lined_kind);
+    layz_node_init(b, &lined_kind);
+    b->padding.top = 12;
+    layz_append_child(root, a);
+    layz_append_child(root, b);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    // ascent 20: a at 12; the row 20 + 2 (descents)
+    TEST_ASSERT_EQUAL_FLOAT(12, a->bounds.min.y);
+    TEST_ASSERT_EQUAL_FLOAT(0, b->bounds.min.y);
+    TEST_ASSERT_EQUAL_FLOAT(22, sizes[2].size);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -1821,5 +1898,7 @@ int main(void)
     RUN_TEST(test_baseline);
     RUN_TEST(test_auto_fill);
     RUN_TEST(test_wrap_column_width);
+    RUN_TEST(test_row_repeats_and_definite);
+    RUN_TEST(test_grid_baseline);
     return UNITY_END();
 }
