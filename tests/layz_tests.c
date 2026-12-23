@@ -532,7 +532,7 @@ static void test_safety(void)
 }
 
 // events: a log of (node id, kind, button) and the scroll deltas
-typedef struct logged { layz_u32 id, kind, button; layz_point delta; } logged;
+typedef struct logged { layz_u32 id, kind, button; layz_point delta; layz_u32 mods; } logged;
 static logged event_log[64];
 static int event_log_n;
 
@@ -540,7 +540,7 @@ static void log_event(layz_node * const n, void * const userdata, const layz_eve
 {
     TEST_ASSERT_EQUAL_PTR(&word_size, userdata);
     TEST_ASSERT_TRUE(event_log_n < 64);
-    event_log[event_log_n++] = (logged){ n->id, e->kind, e->button, e->delta };
+    event_log[event_log_n++] = (logged){ n->id, e->kind, e->button, e->delta, e->mods };
 }
 
 static const layz_node_vtable handler_kind = { .kind = 2, .handle_event = log_event };
@@ -949,6 +949,68 @@ static void test_finger_scroll_and_momentum(void)
         event_log_n = 0;
     }
     TEST_ASSERT_TRUE(frames > 5 && frames < 200);
+}
+
+// drag_held (text selection's): the mouse's drag; a finger's only once it's
+// long pressed (before, it scrolls); a draggable nearer first. The pointer's
+// events carry the modifiers held.
+static void test_drag_held(void)
+{
+    // a page (90) scrolling and drag_held, holding a draggable card (91)
+    layz_node * const page = handler(0, 90, layz_events_scroll | layz_events_drag_held | layz_events_tap | layz_events_click);
+    page->width = fixed(100), page->height = fixed(100);
+    page->direction = layz_direction_column;
+    page->clip = layz_clip_y;
+    layz_node * const card = handler(1, 91, layz_events_drag);
+    card->width = fixed(100), card->height = fixed(20);
+    layz_node * const tall = node(2);
+    tall->width = fixed(100), tall->height = fixed(1000);
+    layz_append_child(page, card);
+    layz_append_child(page, tall);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(page, 100, 100, &word_size));
+    layz_api * const api = new_api(NULL);
+    event_log_n = 0;
+
+    // the mouse, with Shift: the page dragged, its press Shift's
+    input(api, page, (layz_input){ .mouse = { 50, 60 }, .buttons = layz_button_left, .mods = LAYZ_MOD_SHIFT }, 0.016f);
+    TEST_ASSERT_EQUAL(1, event_log_n);
+    TEST_ASSERT_EQUAL(layz_event_press, event_log[0].kind);
+    TEST_ASSERT_EQUAL(LAYZ_MOD_SHIFT, event_log[0].mods);
+    event_log_n = 0;
+    pointer(api, page, 50, 80, layz_button_left);
+    pointer(api, page, 50, 80, 0);
+    const layz_u32 dragged[3][2] = { { 90, layz_event_cancel }, { 90, layz_event_drag }, { 90, layz_event_drag } };
+    expect_kinds(3, dragged);
+    // on the card: the card's
+    pointer(api, page, 50, 10, layz_button_left);
+    pointer(api, page, 50, 40, layz_button_left);
+    pointer(api, page, 50, 40, 0);
+    TEST_ASSERT_EQUAL(91, event_log[2].id);
+    TEST_ASSERT_EQUAL(layz_event_drag, event_log[2].kind);
+    event_log_n = 0;
+
+    // a finger's quick drag: scrolled
+    const layz_touch quick[2] = { { 4, { 50, 80 }, layz_true }, { 4, { 50, 50 }, layz_true } };
+    for (int i = 0; i < 2; i++) touch(api, page, &quick[i], 1, 0.016f);
+    touch(api, page, NULL, 0, 0.016f);
+    TEST_ASSERT_TRUE(event_log_n >= 3);
+    TEST_ASSERT_EQUAL(layz_event_scroll, event_log[2].kind);
+    for (int i = 0; i < 200 && event_log_n > 0; i++)
+    {
+        event_log_n = 0;
+        touch(api, page, NULL, 0, 0.016f);
+    }
+    event_log_n = 0;
+
+    // held, then moved: a long press, then the page dragged
+    const layz_touch held = { 5, { 50, 80 }, layz_true }, moved = { 5, { 50, 50 }, layz_true };
+    for (int i = 0; i < 40; i++) touch(api, page, &held, 1, 0.016f);
+    touch(api, page, &moved, 1, 0.016f);
+    touch(api, page, NULL, 0, 0.016f);
+    const layz_u32 long_dragged[5][2] = {
+        { 90, layz_event_press }, { 90, layz_event_long_press }, { 90, layz_event_cancel }, { 90, layz_event_drag }, { 90, layz_event_drag },
+    };
+    expect_kinds(5, long_dragged);
 }
 
 static void test_pinch(void)
@@ -1880,6 +1942,7 @@ int main(void)
     RUN_TEST(test_scrollbar);
     RUN_TEST(test_taps);
     RUN_TEST(test_finger_scroll_and_momentum);
+    RUN_TEST(test_drag_held);
     RUN_TEST(test_pinch);
     RUN_TEST(test_wheel_momentum);
     RUN_TEST(test_double_click);

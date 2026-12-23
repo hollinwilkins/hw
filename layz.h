@@ -315,6 +315,10 @@ typedef enum layz_events_enum
     // keys, from the focused node up
     layz_events_key = 1u << 13,
     layz_events_key_stop = 1u << 14,
+    // draggable by the mouse, and by a finger held first (a long press; a
+    // finger's drag otherwise scrolls), a draggable nearer the press first:
+    // text selection's (drag_stop stops it too)
+    layz_events_drag_held = 1u << 15,
 } layz_events_enum;
 typedef layz_u32 layz_events;
 
@@ -369,7 +373,8 @@ typedef layz_u32 layz_phase;
 //   the move since the last (begin: since the press); pinch: its center's
 // - scale: a pinch's, from its begin (1 at it)
 // - clicks: a click's or tap's count (2 a double click, 3 a triple)
-// - key, mods, action, codepoint: a key event's (its layz_key)
+// - key, action, codepoint: a key event's (its layz_key); mods: a key
+//   event's, the pointer's the modifiers held (layz_input's)
 // - target: the deepest node under the pointer (LAYZ_NULL: none); focus,
 //   blur, key: the focused node
 typedef struct layz_event
@@ -818,6 +823,9 @@ typedef struct layz_input
     layz_u32 touches_n;
     const layz_key * keys;
     layz_u32 keys_n;
+    // the modifiers held now (LAYZ_MOD_*, as keys'): the pointer's events
+    // carry them (a Shift+click)
+    layz_u32 mods;
 } layz_input;
 
 // Input's settings (layz_options_init's defaults for those left 0)
@@ -2455,6 +2463,9 @@ typedef struct layz__pointer
     layz_u32 chain_n;
     layz_u32 drag_id;
     layz_u32 scroll_id;
+    // (a finger's drag_held node: dragged once it's long pressed)
+    layz_u32 held_id;
+    layz_u32 mods;
 } layz__pointer;
 
 struct layz_api
@@ -2714,6 +2725,7 @@ static layz_event layz__event_for(const layz__pointer * const p, const layz_poin
     layz_event e;
     LAYZ_MEMSET(&e, 0, sizeof(e));
     e.finger = p->finger;
+    e.mods = p->mods;
     e.button = p->finger == LAYZ_MOUSE ? (layz_button)layz_button_left : 0u;
     e.position = position;
     e.origin = p->start;
@@ -2734,7 +2746,7 @@ static void layz__pointer_down(layz_api * const api, layz_node * const root, lay
     p->long_pressed = layz_false;
     p->velocity = layz__point(0.0f, 0.0f);
     p->chain_n = 0u;
-    p->drag_id = p->scroll_id = 0u;
+    p->drag_id = p->scroll_id = p->held_id = 0u;
     layz_node * const target = layz_hit(root, position);
     layz_event e = layz__event_for(p, position, target);
 
@@ -2763,7 +2775,9 @@ static void layz__pointer_down(layz_api * const api, layz_node * const root, lay
     e.kind = layz_event_press;
     layz__tell_ids(root, p->chain, p->chain_n, userdata, &e);
     const layz_node * const draggable = layz__nearest(target, layz_events_drag, layz_events_drag_stop);
-    p->drag_id = draggable != LAYZ_NULL ? draggable->id : 0u;
+    const layz_node * const held = draggable == LAYZ_NULL ? layz__nearest(target, layz_events_drag_held, layz_events_drag_stop) : LAYZ_NULL;
+    p->drag_id = draggable != LAYZ_NULL ? draggable->id : mouse && held != LAYZ_NULL ? held->id : 0u;
+    p->held_id = !mouse && held != LAYZ_NULL ? held->id : 0u;
 }
 
 // a pointer moved to position (dt since its last)
@@ -2789,6 +2803,8 @@ static void layz__pointer_move(layz_api * const api, layz_node * const root, lay
             e.kind = layz_event_cancel;
             layz__tell_ids(root, p->chain, p->chain_n, userdata, &e);
             p->chain_n = 0u;
+            // (a finger long pressed: its drag_held node's drag)
+            if (p->long_pressed && p->held_id != 0u) p->drag_id = p->held_id;
             layz_node * const draggable = layz__find(root, p->drag_id);
             if (draggable != LAYZ_NULL)
             {
@@ -3366,6 +3382,7 @@ LAYZ_EXPORT layz_result layz_update(layz_api * const api, layz_node * const root
         (input->keys_n > 0u && input->keys == LAYZ_NULL)) return layz_error;
     const float step = dt > 0.0f ? dt : 0.0f;
     api->time += step;
+    for (layz_u32 i = 0; i <= api->options.max_touches; i++) api->pointers[i].mods = input->mods;
     // the focused node gone from the tree: no focus
     if (api->focused != 0u && layz__find(root, api->focused) == LAYZ_NULL) api->focused = 0u;
     layz__mouse(api, root, input, step, userdata);
