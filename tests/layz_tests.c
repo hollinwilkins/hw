@@ -1414,7 +1414,9 @@ static void test_grid(void)
     };
     static const layz_track rows[] = { { layz_track_fixed, 20, 0, 0 } };
     layz_track_size sizes[8];
-    layz_grid grid = { columns, 3, rows, 1, { layz_track_auto, 0, 0, 0 }, sizes, 8, 0, 0 };
+    layz_grid grid = {
+        .columns = columns, .columns_n = 3, .rows = rows, .rows_n = 1, .auto_row = { layz_track_auto, 0, 0, 0 }, .sizes = sizes, .sizes_cap = 8,
+    };
     layz_node * const root = node(0);
     root->width = fixed(170);
     root->grid = &grid;
@@ -1515,6 +1517,130 @@ static void test_stretch(void)
     check_box(c, 20, 25, 10, 0);
 }
 
+static void test_grid_placement(void)
+{
+    // 3 explicit columns of 10, implicit ones 5
+    static const layz_track columns[] = { { layz_track_fixed, 10, 0, 0 }, { layz_track_fixed, 10, 0, 0 }, { layz_track_fixed, 10, 0, 0 } };
+    layz_track_size sizes[16];
+    layz_grid grid = {
+        .columns = columns, .columns_n = 3, .auto_row = { layz_track_fixed, 10, 0, 0 }, .auto_column = { layz_track_fixed, 5, 0, 0 },
+        .sizes = sizes, .sizes_cap = 16,
+    };
+    layz_node * const root = node(0);
+    root->grid = &grid;
+    layz_node * const a = node(1);
+    layz_node * const b = node(2);
+    layz_node * const c = node(3);
+    layz_node * const d = node(4);
+    // a: 1 / -1 (all three); b: its end line -1, 1 wide: the third; c: column 5
+    // (implicit: 4 and 5, 5 wide); d: auto
+    a->column = 1, a->column_end = -1;
+    a->width = grow();
+    b->column_end = -1, b->row = 2;
+    c->column = 5, c->row = 2;
+    layz_append_child(root, a);
+    layz_append_child(root, b);
+    layz_append_child(root, c);
+    layz_append_child(root, d);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    TEST_ASSERT_EQUAL_UINT32(5, grid.columns_used);
+    TEST_ASSERT_EQUAL_FLOAT(5, sizes[3].size);
+    TEST_ASSERT_EQUAL_FLOAT(0, a->bounds.min.x);
+    TEST_ASSERT_EQUAL_FLOAT(30, a->bounds.max.x);
+    TEST_ASSERT_EQUAL_FLOAT(20, b->bounds.min.x);
+    TEST_ASSERT_EQUAL_FLOAT(10, b->bounds.min.y);
+    TEST_ASSERT_EQUAL_FLOAT(35, c->bounds.min.x);
+    // d: after a, in row 1 (its free columns 4)
+    TEST_ASSERT_EQUAL_FLOAT(30, d->bounds.min.x);
+    TEST_ASSERT_EQUAL_FLOAT(0, d->bounds.min.y);
+    // sparse vs dense: e (3 wide) fits only in row 3; f (1 wide) then goes
+    // after it, or (dense) into the first hole: row 1's fifth column
+    layz_node * const e = node(5);
+    layz_node * const f = node(6);
+    e->column_span = 3;
+    layz_append_child(root, e);
+    layz_append_child(root, f);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    TEST_ASSERT_EQUAL_FLOAT(0, e->bounds.min.x);
+    TEST_ASSERT_EQUAL_FLOAT(20, e->bounds.min.y);
+    TEST_ASSERT_EQUAL_FLOAT(30, f->bounds.min.x);
+    TEST_ASSERT_EQUAL_FLOAT(20, f->bounds.min.y);
+    grid.dense = 1;
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    TEST_ASSERT_EQUAL_FLOAT(35, f->bounds.min.x);
+    TEST_ASSERT_EQUAL_FLOAT(0, f->bounds.min.y);
+}
+
+static void test_grid_alignment(void)
+{
+    static const layz_track columns[] = { { layz_track_auto, 0, 0, 0 }, { layz_track_fixed, 20, 0, 0 } };
+    layz_track_size sizes[4];
+    layz_grid grid = { .columns = columns, .columns_n = 2, .auto_row = { layz_track_auto, 0, 0, 0 }, .sizes = sizes, .sizes_cap = 4 };
+    layz_node * const root = node(0);
+    root->width = fixed(100), root->height = fixed(50);
+    root->grid = &grid;
+    layz_node * const a = node(1);
+    layz_node * const b = node(2);
+    a->width = fixed(10), a->height = fixed(10);
+    b->width = fixed(10), b->height = fixed(10);
+    layz_append_child(root, a);
+    layz_append_child(root, b);
+    // tracks 10 + 20: 70 left; centered
+    grid.align_columns = layz_align_center;
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    TEST_ASSERT_EQUAL_FLOAT(35, a->bounds.min.x);
+    TEST_ASSERT_EQUAL_FLOAT(45, b->bounds.min.x);
+    grid.align_columns = layz_align_space_between;
+    grid.align_rows = layz_align_end;
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    TEST_ASSERT_EQUAL_FLOAT(80, b->bounds.min.x);
+    TEST_ASSERT_EQUAL_FLOAT(40, b->bounds.min.y);
+    // stretch: the auto column takes the room
+    grid.align_columns = layz_align_stretch;
+    grid.align_rows = layz_align_start;
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    TEST_ASSERT_EQUAL_FLOAT(80, sizes[0].size);
+    // justify_self in its cell
+    root->align_x = layz_align_stretch;
+    a->width = (layz_sizing){ 0 };
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    TEST_ASSERT_EQUAL_FLOAT(80, a->bounds.max.x - a->bounds.min.x);
+    a->justify_self = layz_self_end;
+    a->width = fixed(10);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    TEST_ASSERT_EQUAL_FLOAT(70, a->bounds.min.x);
+}
+
+static void test_basis(void)
+{
+    layz_node * const root = node(0);
+    root->width = fixed(100), root->height = fixed(10);
+    layz_node * const a = &nodes[1];
+    layz_node * const b = &nodes[2];
+    layz_node_init(a, &text_kind);
+    layz_node_init(b, &text_kind);
+    // texts (60 natural) growing from a basis of 0: the room by weight
+    a->grow = 1, b->grow = 3;
+    a->basis = fixed(0), b->basis = fixed(0);
+    layz_append_child(root, a);
+    layz_append_child(root, b);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    TEST_ASSERT_EQUAL_FLOAT(25, a->layz__.size[0]);
+    TEST_ASSERT_EQUAL_FLOAT(75, b->layz__.size[0]);
+    // a percent basis (of the content), not past its narrowest
+    a->grow = b->grow = 0;
+    a->basis = (layz_sizing){ .kind = layz_sizing_percent, .value = 0.3f };
+    b->basis = (layz_sizing){ .kind = layz_sizing_percent, .value = 0.01f };
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    TEST_ASSERT_EQUAL_FLOAT(30, a->layz__.size[0]);
+    TEST_ASSERT_EQUAL_FLOAT(10, b->layz__.size[0]);
+    // wraps by it
+    root->wrap = 1;
+    a->basis = b->basis = fixed(60);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    TEST_ASSERT_EQUAL_UINT32(1, b->layz__.line);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -1555,5 +1681,8 @@ int main(void)
     RUN_TEST(test_wrap);
     RUN_TEST(test_grid);
     RUN_TEST(test_stretch);
+    RUN_TEST(test_grid_placement);
+    RUN_TEST(test_grid_alignment);
+    RUN_TEST(test_basis);
     return UNITY_END();
 }

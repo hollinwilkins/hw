@@ -490,7 +490,12 @@ typedef struct layz_track_size
 // node's align_x and align_y (a spread: start) and its own align_self
 // (vertically). Rows past rows_n are auto_row's. sizes: room for its
 // columns (at least 1) then its rows (layout fails without enough); after
-// a layout, their sizes.
+// a layout, their sizes. Columns past columns_n (a child's, placed there
+// or spanning more) are auto_column's. dense: each auto-placed child in the
+// first free cells from the grid's start (else after the last's).
+// align_columns, align_rows: its tracks in its content, as a flow's
+// children (layz_align): stretch grows its auto tracks into the room left
+// (with no fr to take it).
 typedef struct layz_grid
 {
     const layz_track * columns;
@@ -498,6 +503,9 @@ typedef struct layz_grid
     const layz_track * rows;
     layz_u32 rows_n;
     layz_track auto_row;
+    layz_track auto_column;
+    layz_bool dense;
+    layz_align align_columns, align_rows;
     layz_track_size * sizes;
     layz_u32 sizes_cap;
     // layout's: its columns and rows
@@ -597,9 +605,16 @@ struct layz_node
     layz_align align_lines;
     // its children in a grid (NULL: a row or a column)
     layz_grid * grid;
-    // in its parent's grid: its first column and row (1 on; 0 auto-placed)
-    // and how many it spans (0: 1)
-    layz_u32 column, row, column_span, row_span;
+    // in its parent's grid: its lines (from 1; negative from the end of
+    // the grid's explicit tracks: -1 its last line; 0 none): a start and
+    // end, or a start or end and a span (0: 1), or neither (auto-placed)
+    int column, column_end, row, row_end;
+    layz_u32 column_span, row_span;
+    // along its parent's flow, the size it starts from before it grows or
+    // shrinks (and wraps by): fixed or percent (fit: its sizing's)
+    layz_sizing basis;
+    // its own alignment horizontally in its parent grid's cells
+    layz_self justify_self;
 
     // children cut off at its bounds, and moved by scroll (a scroll view's
     // offset: negative to see further right or down). Along a clipped axis
@@ -850,6 +865,7 @@ LAYZ_EXPORT void layz_scroll_into_view(layz_node * node, void * userdata);
 #define LAYZ__HUGE 3.0e38f
 
 LAYZ_INLINE float layz__min(const float a, const float b) { return a < b ? a : b; }
+LAYZ_INLINE int layz__max_i(const int a, const int b) { return a > b ? a : b; }
 LAYZ_INLINE float layz__max(const float a, const float b) { return a > b ? a : b; }
 
 LAYZ_INLINE const layz_sizing * layz__sizing(const layz_node * const n, const int axis)
@@ -889,8 +905,9 @@ LAYZ_INLINE layz_sizing_kind layz__kind(const layz_node * const n, const int axi
     // (grow along its parent's flow; stretched across it, or in its grid's
     // cells)
     if (n->grow > 0.0f && p->grid == LAYZ_NULL && (int)p->direction == axis) return (layz_sizing_kind)layz_sizing_grow;
+    const layz_self self = p->grid != LAYZ_NULL && axis == 0 ? n->justify_self : n->align_self;
     if ((axis == 0 ? p->align_x : p->align_y) == layz_align_stretch && (p->grid != LAYZ_NULL || (int)p->direction != axis) &&
-        (n->align_self == layz_self_auto || (p->grid != LAYZ_NULL && axis == 0))) return (layz_sizing_kind)layz_sizing_grow;
+        self == layz_self_auto) return (layz_sizing_kind)layz_sizing_grow;
     return k;
 }
 
@@ -946,13 +963,33 @@ static layz_track layz__grid_track(const layz_grid * const g, const int axis, co
 {
     if (axis == 0)
     {
-        if (g->columns_n > 0u) return g->columns[t];
+        if (t < g->columns_n) return g->columns[t];
+        if (g->columns_n > 0u || t > 0u) return g->auto_column;
         layz_track a;
         LAYZ_MEMSET(&a, 0, sizeof(a));
         a.kind = layz_track_auto;
         return a;
     }
     return t < g->rows_n ? g->rows[t] : g->auto_row;
+}
+
+// a child's place along an axis of a grid of tracks explicit tracks: its
+// first track (-1: auto-placed) and how many it spans
+static void layz__grid_lines(const int start, const int end, const layz_u32 span_asked, const layz_u32 tracks, int * const first, layz_u32 * const span)
+{
+    #define LAYZ__LINE(l) ((l) > 0 ? (l) : (l) < 0 ? layz__max_i((int)tracks + 2 + (l), 1) : 0)
+    const int s = LAYZ__LINE(start), e = LAYZ__LINE(end);
+    #undef LAYZ__LINE
+    *span = span_asked > 1u ? span_asked : 1u;
+    if (s > 0 && e > 0)
+    {
+        const int a = s < e ? s : e, b = s < e ? e : s;
+        *first = a - 1;
+        *span = b > a ? (layz_u32)(b - a) : 1u;
+    }
+    else if (s > 0) *first = s - 1;
+    else if (e > 0) *first = layz__max_i(e - 1 - (int)*span, 0);
+    else *first = -1;
 }
 
 // whether cells (col, row, spans) are free of the children placed so far
@@ -975,62 +1012,79 @@ static void layz__grid_set(layz_node * const c, const layz_u32 col, const layz_u
 }
 
 // n's children into its grid's cells (before it's sized): layz_error if
-// its sizes can't hold its rows
+// its sizes can't hold its tracks
 static layz_result layz__grid_place(layz_node * const n)
 {
     layz_grid * const g = n->grid;
-    const layz_u32 cols = layz__grid_columns(g);
+    const layz_u32 explicit_cols = layz__grid_columns(g);
+    // (its columns: explicit, and to the last a child is placed in or spans)
+    layz_u32 cols = explicit_cols;
+    for (layz_node * c = n->first_child; c != LAYZ_NULL; c = c->next)
+    {
+        if (!layz__in_flow(c)) continue;
+        int first;
+        layz_u32 span;
+        layz__grid_lines(c->column, c->column_end, c->column_span, g->columns_n, &first, &span);
+        const layz_u32 end = (first >= 0 ? (layz_u32)first : 0u) + span;
+        if (end > cols) cols = end;
+    }
     // (no row past what sizes can hold: auto-placing stops there)
     const layz_u32 cap = g->sizes_cap > cols ? g->sizes_cap - cols : 0u;
     layz_u32 rows = g->rows_n;
-    #define LAYZ__SPANS(c) const layz_u32 cs = (c)->column_span > 1u ? ((c)->column_span < cols ? (c)->column_span : cols) : 1u; \
-        const layz_u32 rs = (c)->row_span > 1u ? (c)->row_span : 1u
+    #define LAYZ__PLACE(c) int col, row; layz_u32 cs, rs; \
+        layz__grid_lines((c)->column, (c)->column_end, (c)->column_span, g->columns_n, &col, &cs); \
+        layz__grid_lines((c)->row, (c)->row_end, (c)->row_span, g->rows_n, &row, &rs)
     // a column and a row: where they say
     for (layz_node * c = n->first_child; c != LAYZ_NULL; c = c->next)
     {
-        if (!layz__in_flow(c) || c->column == 0u || c->row == 0u) continue;
-        LAYZ__SPANS(c);
-        const layz_u32 col = c->column - 1u < cols - cs ? c->column - 1u : cols - cs;
-        layz__grid_set(c, col, c->row - 1u, cs, rs, &rows);
+        if (!layz__in_flow(c)) continue;
+        LAYZ__PLACE(c);
+        if (col < 0 || row < 0) continue;
+        if ((layz_u32)row + rs > cap) return layz_error;
+        layz__grid_set(c, (layz_u32)col, (layz_u32)row, cs, rs, &rows);
     }
     // a row: its first free columns (else its first)
     for (layz_node * c = n->first_child; c != LAYZ_NULL; c = c->next)
     {
-        if (!layz__in_flow(c) || (c->layz__.flags & LAYZ__CELLED) != 0u || c->row == 0u) continue;
-        LAYZ__SPANS(c);
-        layz_u32 col = 0;
-        while (col + cs < cols && !layz__grid_free(n, col, c->row - 1u, cs, rs)) col++;
-        if (!layz__grid_free(n, col, c->row - 1u, cs, rs)) col = 0;
-        layz__grid_set(c, col, c->row - 1u, cs, rs, &rows);
+        if (!layz__in_flow(c) || (c->layz__.flags & LAYZ__CELLED) != 0u) continue;
+        LAYZ__PLACE(c);
+        if (row < 0) continue;
+        (void)col;
+        if ((layz_u32)row + rs > cap) return layz_error;
+        layz_u32 at = 0;
+        while (at + cs < cols && !layz__grid_free(n, at, (layz_u32)row, cs, rs)) at++;
+        if (!layz__grid_free(n, at, (layz_u32)row, cs, rs)) at = 0;
+        layz__grid_set(c, at, (layz_u32)row, cs, rs, &rows);
     }
-    // the rest in order: the first free cells after the last's (a column:
-    // in it, its first free row from there)
+    // the rest in order: the first free cells after the last's (dense: from
+    // the start; a column: in it, its first free row from there)
     layz_u32 at_col = 0, at_row = 0;
     for (layz_node * c = n->first_child; c != LAYZ_NULL; c = c->next)
     {
         if (!layz__in_flow(c) || (c->layz__.flags & LAYZ__CELLED) != 0u) continue;
-        LAYZ__SPANS(c);
-        if (c->column != 0u)
+        LAYZ__PLACE(c);
+        (void)row;
+        if (g->dense) at_col = at_row = 0;
+        if (col >= 0)
         {
-            const layz_u32 col = c->column - 1u < cols - cs ? c->column - 1u : cols - cs;
-            if (col < at_col) at_row++;
-            while (at_row < cap && !layz__grid_free(n, col, at_row, cs, rs)) at_row++;
-            if (at_row >= cap) return layz_error;
-            layz__grid_set(c, col, at_row, cs, rs, &rows);
-            at_col = col + cs;
+            if ((layz_u32)col < at_col) at_row++;
+            while (at_row + rs <= cap && !layz__grid_free(n, (layz_u32)col, at_row, cs, rs)) at_row++;
+            if (at_row + rs > cap) return layz_error;
+            layz__grid_set(c, (layz_u32)col, at_row, cs, rs, &rows);
+            at_col = (layz_u32)col + cs;
             continue;
         }
         for (;;)
         {
             if (at_col + cs > cols) at_col = 0, at_row++;
-            if (at_row >= cap) return layz_error;
+            if (at_row + rs > cap) return layz_error;
             if (layz__grid_free(n, at_col, at_row, cs, rs)) break;
             at_col++;
         }
         layz__grid_set(c, at_col, at_row, cs, rs, &rows);
         at_col += cs;
     }
-    #undef LAYZ__SPANS
+    #undef LAYZ__PLACE
     if (cols + rows > g->sizes_cap) return layz_error;
     g->columns_used = cols;
     g->rows_used = rows;
@@ -1159,6 +1213,26 @@ static void layz__grid_size_tracks(layz_node * const n, const int axis, const fl
         if (k.max > 0.0f) s[t].size = layz__min(s[t].size, layz__max(k.max, s[t].layz__min));
         left -= s[t].size;
     }
+    // room left, no fr: auto tracks grown into it (stretch)
+    const layz_align along = axis == 0 ? g->align_columns : g->align_rows;
+    if (left > 1e-4f && along == layz_align_stretch)
+    {
+        layz_u32 autos = 0;
+        layz_bool fr = layz_false;
+        for (layz_u32 t = 0; t < count; t++)
+        {
+            const layz_track_kind kind = layz__grid_track(g, axis, t).kind;
+            autos += kind == layz_track_auto;
+            fr = fr || kind == layz_track_fr;
+        }
+        for (layz_u32 t = 0; t < count && autos > 0u && !fr; t++)
+        {
+            const layz_track k = layz__grid_track(g, axis, t);
+            if (k.kind != layz_track_auto) continue;
+            s[t].size += left / (float)autos;
+            if (k.max > 0.0f) s[t].size = layz__min(s[t].size, layz__max(k.max, s[t].layz__min));
+        }
+    }
     // too little: auto toward its narrowest, by how far it can go
     if (left < -1e-4f)
     {
@@ -1179,13 +1253,27 @@ static void layz__grid_size_tracks(layz_node * const n, const int axis, const fl
 }
 
 // a child's cells' extent along axis (its tracks and the gaps between)
+static void layz__spread(layz_align a, float free, layz_u32 count, float * before, float * between);
+
+// a child's cells' extent along axis (its tracks and the gaps between),
+// and where they start (at: the tracks aligned in the grid's content)
 static float layz__grid_span(const layz_node * const n, const layz_node * const c, const int axis, float * const at)
 {
     const layz_grid * const g = n->grid;
+    const layz_u32 count = axis == 0 ? g->columns_used : g->rows_used;
     const layz_track_size * const s = g->sizes + (axis == 0 ? 0u : g->columns_used);
-    const float gap = axis == 0 ? n->gap : n->line_gap;
+    float gap = axis == 0 ? n->gap : n->line_gap;
     const layz_u32 first = c->layz__.cell[axis], span = c->layz__.cell[2 + axis];
-    float x = 0.0f, size = 0.0f;
+    float before = 0.0f;
+    if (at != LAYZ_NULL)
+    {
+        float extent = count > 1u ? gap * (float)(count - 1u) : 0.0f, between;
+        for (layz_u32 t = 0; t < count; t++) extent += s[t].size;
+        const float room = n->layz__.size[axis] - layz__pad(n, axis);
+        layz__spread(axis == 0 ? g->align_columns : g->align_rows, layz__max(room - extent, 0.0f), count, &before, &between);
+        gap += between;
+    }
+    float x = before, size = 0.0f;
     for (layz_u32 t = 0; t < first; t++) x += s[t].size + gap;
     for (layz_u32 t = first; t < first + span; t++) size += s[t].size;
     size += gap * (float)(span - 1u);
@@ -1319,6 +1407,20 @@ static float layz__size_in(const layz_node * const n, const int axis, const floa
     }
 }
 
+// what a child asks for along its parent's flow, in content: its basis
+// (in its limits, at least its narrowest), a percent's, else its fit
+static float layz__ask(const layz_node * const c, const int axis, const float content)
+{
+    const layz_sizing * const s = layz__sizing(c, axis);
+    const layz_sizing_kind k = layz__kind(c, axis);
+    if (k != layz_sizing_fixed && k != layz_sizing_percent && (c->basis.kind == layz_sizing_fixed || c->basis.kind == layz_sizing_percent))
+    {
+        const float b = c->basis.kind == layz_sizing_fixed ? c->basis.value : c->basis.value * content;
+        return layz__max(layz__clamp(s, b), c->layz__.min[axis]);
+    }
+    return k == layz_sizing_percent ? layz__clamp(s, s->value * content) : c->layz__.fit[axis];
+}
+
 // a line of n's children's sizes along its flow (axis), in content: percent
 // of the content, the rest at what they ask for; then room left grows the
 // growing, or too little shrinks the fit and growing (the largest first,
@@ -1331,8 +1433,7 @@ static void layz__size_line(layz_node * const n, const int axis, const float con
     for (layz_node * c = n->first_child; c != LAYZ_NULL; c = c->next)
     {
         if (!LAYZ__IN(c)) continue;
-        const layz_sizing * const s = layz__sizing(c, axis);
-        c->layz__.size[axis] = layz__kind(c, axis) == layz_sizing_percent ? layz__clamp(s, s->value * content) : c->layz__.fit[axis];
+        c->layz__.size[axis] = layz__ask(c, axis, content);
         total += c->layz__.size[axis];
         count++;
     }
@@ -1469,8 +1570,7 @@ static void layz__size_children(layz_node * const n, const int axis)
         }
         if (n->wrap)
         {
-            const layz_sizing * const s = layz__sizing(c, axis);
-            const float ask = layz__kind(c, axis) == layz_sizing_percent ? layz__clamp(s, s->value * content) : c->layz__.fit[axis];
+            const float ask = layz__ask(c, axis, content);
             const float need = ask + (in_line > 0u ? n->gap : 0.0f);
             if (in_line > 0u && used + need > content + 1e-4f)
             {
@@ -1545,8 +1645,8 @@ static void layz__place_children(layz_node * const n)
             {
                 float off;
                 const float cell = layz__grid_span(n, c, a, &off);
-                const float share = a == 1 && c->align_self != layz_self_auto ? 0.5f * (float)(c->align_self - 1u) :
-                    layz__align_share(a == 0 ? n->align_x : n->align_y);
+                const layz_self self = a == 0 ? c->justify_self : c->align_self;
+                const float share = self != layz_self_auto ? 0.5f * (float)(self - 1u) : layz__align_share(a == 0 ? n->align_x : n->align_y);
                 at[a] = layz__at(n->bounds.min, a) + layz__pad_start(n, a) + layz__at(n->scroll, a) + off +
                     layz__max(cell - c->layz__.size[a], 0.0f) * share;
             }
@@ -1903,6 +2003,7 @@ static layz_bool layz__good_track(const layz_track * const t)
 
 static layz_bool layz__good_grid(const layz_grid * const g)
 {
+    if (g->align_columns > layz_align_stretch || g->align_rows > layz_align_stretch || !layz__good_track(&g->auto_column)) return layz_false;
     if (g->sizes == LAYZ_NULL || (g->columns_n > 0u && g->columns == LAYZ_NULL) || (g->rows_n > 0u && g->rows == LAYZ_NULL)) return layz_false;
     for (layz_u32 t = 0; t < g->columns_n; t++) if (!layz__good_track(&g->columns[t])) return layz_false;
     for (layz_u32 t = 0; t < g->rows_n; t++) if (!layz__good_track(&g->rows[t])) return layz_false;
@@ -1915,7 +2016,8 @@ static layz_bool layz__good_node(const layz_node * const n)
         layz__good(n->padding.left) && layz__good(n->padding.top) && layz__good(n->padding.right) && layz__good(n->padding.bottom) &&
         n->direction <= layz_direction_column && n->align_x <= layz_align_stretch && n->align_y <= layz_align_stretch &&
         n->align_self <= layz_self_end && layz__good(n->grow) && layz__good(n->line_gap) && n->align_lines <= layz_align_space_evenly &&
-        n->floating <= layz_floating_node && (n->grid == LAYZ_NULL || layz__good_grid(n->grid));
+        n->floating <= layz_floating_node && (n->grid == LAYZ_NULL || layz__good_grid(n->grid)) && n->justify_self <= layz_self_end &&
+        layz__good_sizing(&n->basis);
 }
 
 LAYZ_INLINE float layz__snap1(const float v, const float scale)
