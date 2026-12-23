@@ -432,13 +432,30 @@ typedef enum layz_direction_enum
 } layz_direction_enum;
 typedef layz_u32 layz_direction;
 
+// children's alignment along an axis: at its start, center or end; along
+// its flow also with its room left spread out: between them, around each
+// (half at the ends), or evenly (the ends too). Across the flow those are
+// start.
 typedef enum layz_align_enum
 {
     layz_align_start = 0,
     layz_align_center = 1,
     layz_align_end = 2,
+    layz_align_space_between = 3,
+    layz_align_space_around = 4,
+    layz_align_space_evenly = 5,
 } layz_align_enum;
 typedef layz_u32 layz_align;
+
+// a node's own alignment across its parent's flow (auto: its parent's)
+typedef enum layz_self_enum
+{
+    layz_self_auto = 0,
+    layz_self_start = 1,
+    layz_self_center = 2,
+    layz_self_end = 3,
+} layz_self_enum;
+typedef layz_u32 layz_self;
 
 typedef enum layz_clip_enum
 {
@@ -500,9 +517,17 @@ struct layz_node
     // between children
     float gap;
     layz_direction direction;
-    // children's alignment in it, along each axis
+    // children's alignment in it, along each axis (layz_align)
     layz_align align_x;
     layz_align align_y;
+    // its own, across its parent's flow
+    layz_self align_self;
+    // along its parent's flow: grow > 0 grows it (a fit sizing as a grow),
+    // its share weighted: growing children grow to the same size per unit
+    // of grow (a grow sizing's is 1, unless grow says); no_shrink keeps it
+    // from shrinking below what its content asks for, either way
+    float grow;
+    layz_bool no_shrink;
 
     // children cut off at its bounds, and moved by scroll (a scroll view's
     // offset: negative to see further right or down). Along a clipped axis
@@ -580,7 +605,7 @@ LAYZ_EXPORT void layz_remove(layz_node * node);
 // Floating nodes escape the clips around them (visible inside the area).
 // userdata goes to the measure functions as it is.
 // layz_error: a NULL root; an area, a sizing's value or limits, padding, a
-// gap or an aspect negative or not a number; a floating node attached to
+// gap, an aspect or a grow negative or not a number; a floating node attached to
 // nothing (node with no attach_to); or floating nodes attached to each other
 // in a cycle.
 LAYZ_EXPORT layz_result layz_layout(layz_node * root, float width, float height, void * userdata);
@@ -775,11 +800,22 @@ LAYZ_INLINE float layz__clamp(const layz_sizing * const s, const float v)
 
 LAYZ_INLINE layz_bool layz__in_flow(const layz_node * const n) { return n->floating == layz_floating_none; }
 
-// its sizing's kind along axis: a height by aspect is fixed (by its width)
+// its sizing's kind along axis: a height by aspect is fixed (by its width);
+// a fit with grow grows along its parent's flow
 LAYZ_INLINE layz_sizing_kind layz__kind(const layz_node * const n, const int axis)
 {
-    return axis == 1 && n->aspect > 0.0f ? (layz_sizing_kind)layz_sizing_fixed : layz__sizing(n, axis)->kind;
+    if (axis == 1 && n->aspect > 0.0f) return (layz_sizing_kind)layz_sizing_fixed;
+    const layz_sizing_kind k = layz__sizing(n, axis)->kind;
+    if (k == layz_sizing_fit && n->grow > 0.0f && n->parent != LAYZ_NULL && n->floating == layz_floating_none &&
+        (int)n->parent->direction == axis) return (layz_sizing_kind)layz_sizing_grow;
+    return k;
 }
+
+// a growing node's weight
+LAYZ_INLINE float layz__weight(const layz_node * const n) { return n->grow > 0.0f ? n->grow : 1.0f; }
+
+// an align's share of the room left (the spreads: start)
+LAYZ_INLINE float layz__align_share(const layz_align a) { return a <= layz_align_end ? 0.5f * (float)a : 0.0f; }
 
 LAYZ_INLINE layz_bool layz__clips(const layz_node * const n, const int axis)
 {
@@ -863,6 +899,8 @@ static void layz__fit(layz_node * const n, const int axis, void * const userdata
     }
     // a clipped axis scrolls: its content doesn't hold it open
     if (layz__clips(n, axis)) min = 0.0f;
+    // (no_shrink: not narrower than it asks for)
+    if (n->no_shrink) min = fit;
     const float pad = layz__pad(n, axis);
     switch (layz__kind(n, axis))
     {
@@ -934,28 +972,30 @@ static void layz__size_children(layz_node * const n, const int axis)
     float left = content - total;
     for (layz_u32 steps = 0; left > 1e-4f && steps < 4u * count + 8u; steps++)
     {
-        // the smallest growing children up to the next size (or their max)
-        float smallest = LAYZ__HUGE, next = LAYZ__HUGE;
-        layz_u32 m = 0;
+        // the smallest growing children (by size over weight) up to the
+        // next (or their max)
+        float smallest = LAYZ__HUGE, next = LAYZ__HUGE, weights = 0.0f;
         for (const layz_node * c = n->first_child; c != LAYZ_NULL; c = c->next)
         {
             const layz_sizing * const s = layz__sizing(c, axis);
             if (!layz__in_flow(c) || layz__kind(c, axis) != layz_sizing_grow) continue;
             const float v = c->layz__.size[axis];
             if (s->max > 0.0f && v >= s->max) continue;
-            if (v < smallest) { next = smallest; smallest = v; m = 1; }
-            else if (v == smallest) m++;
-            else if (v < next) next = v;
+            const float level = v / layz__weight(c);
+            if (level < smallest) { next = smallest; smallest = level; weights = layz__weight(c); }
+            else if (level == smallest) weights += layz__weight(c);
+            else if (level < next) next = level;
         }
-        if (m == 0u) break;
-        const float add = layz__min(next - smallest, left / (float)m);
+        if (!(weights > 0.0f)) break;
+        const float add = layz__min(next - smallest, left / weights);
         for (layz_node * c = n->first_child; c != LAYZ_NULL; c = c->next)
         {
             const layz_sizing * const s = layz__sizing(c, axis);
-            if (!layz__in_flow(c) || layz__kind(c, axis) != layz_sizing_grow || c->layz__.size[axis] != smallest) continue;
-            if (s->max > 0.0f && smallest >= s->max) continue;
-            const float grown = s->max > 0.0f ? layz__min(smallest + add, s->max) : smallest + add;
-            left -= grown - smallest;
+            if (!layz__in_flow(c) || layz__kind(c, axis) != layz_sizing_grow) continue;
+            const float v = c->layz__.size[axis], w = layz__weight(c);
+            if (v / w != smallest || (s->max > 0.0f && v >= s->max)) continue;
+            const float grown = s->max > 0.0f ? layz__min(v + add * w, s->max) : v + add * w;
+            left -= grown - v;
             c->layz__.size[axis] = grown;
         }
     }
@@ -1028,15 +1068,23 @@ static void layz__place_children(layz_node * const n)
         start[a] = layz__at(n->bounds.min, a) + layz__pad_start(n, a) + layz__at(n->scroll, a);
         room[a] = n->layz__.size[a] - layz__pad(n, a);
     }
-    float at = start[main] + layz__max(room[main] - total[main], 0.0f) * 0.5f * (float)align[main];
+    // along the flow: the room left before them, and between each (a
+    // spread's)
+    const float free = layz__max(room[main] - total[main], 0.0f);
+    float before = free * layz__align_share(align[main]), between = 0.0f;
+    if (align[main] == layz_align_space_between && count > 1u) between = free / (float)(count - 1u);
+    else if (align[main] == layz_align_space_around && count > 0u) between = free / (float)count, before = 0.5f * between;
+    else if (align[main] == layz_align_space_evenly) between = before = free / (float)(count + 1u);
+    float at = start[main] + before;
     for (layz_node * c = n->first_child; c != LAYZ_NULL; c = c->next)
     {
         if (!layz__in_flow(c)) continue;
         const int cross = 1 - main;
-        const float across = start[cross] + layz__max(room[cross] - c->layz__.size[cross], 0.0f) * 0.5f * (float)align[cross];
+        const float share = c->align_self != layz_self_auto ? 0.5f * (float)(c->align_self - 1u) : layz__align_share(align[cross]);
+        const float across = start[cross] + layz__max(room[cross] - c->layz__.size[cross], 0.0f) * share;
         if (main == 0) layz__set_box(c, at, across);
         else layz__set_box(c, across, at);
-        at += c->layz__.size[main] + n->gap;
+        at += c->layz__.size[main] + n->gap + between;
     }
 }
 
@@ -1310,8 +1358,8 @@ static layz_bool layz__good_node(const layz_node * const n)
 {
     return layz__good_sizing(&n->width) && layz__good_sizing(&n->height) && layz__good(n->aspect) && layz__good(n->gap) &&
         layz__good(n->padding.left) && layz__good(n->padding.top) && layz__good(n->padding.right) && layz__good(n->padding.bottom) &&
-        n->direction <= layz_direction_column && n->align_x <= layz_align_end && n->align_y <= layz_align_end &&
-        n->floating <= layz_floating_node;
+        n->direction <= layz_direction_column && n->align_x <= layz_align_space_evenly && n->align_y <= layz_align_space_evenly &&
+        n->align_self <= layz_self_end && layz__good(n->grow) && n->floating <= layz_floating_node;
 }
 
 LAYZ_INLINE float layz__snap1(const float v, const float scale)

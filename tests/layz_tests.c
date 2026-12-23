@@ -1207,6 +1207,124 @@ static void test_api_options(void)
     expect_kinds(3, alone);
 }
 
+static void test_grow_weights(void)
+{
+    layz_node * const root = node(0);
+    root->width = fixed(120), root->height = fixed(10);
+    layz_node * const a = node(1);
+    layz_node * const b = node(2);
+    layz_node * const c = node(3);
+    // a: a grow (1); b: a fit growing at 2; c: fixed
+    a->width = grow();
+    b->grow = 2;
+    c->width = fixed(30);
+    layz_append_child(root, a);
+    layz_append_child(root, b);
+    layz_append_child(root, c);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    check_box(a, 0, 0, 30, 0);
+    check_box(b, 30, 0, 60, 0);
+    check_box(c, 90, 0, 30, 0);
+    // b's max: the rest to a
+    b->width.max = 40;
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    check_box(a, 0, 0, 50, 0);
+    check_box(b, 50, 0, 40, 0);
+    // a grow across its parent's flow: no weighting (it grows to fill)
+    root->direction = layz_direction_column;
+    root->height = fixed(100);
+    a->height = fixed(10), b->height = (layz_sizing){ 0 };
+    b->width.max = 0;
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    TEST_ASSERT_EQUAL_FLOAT(120, a->layz__.size[0]);
+    // (b grows down the column, a fit across it)
+    TEST_ASSERT_EQUAL_FLOAT(90, b->layz__.size[1]);
+    TEST_ASSERT_EQUAL_FLOAT(0, b->layz__.size[0]);
+    b->grow = -1;
+    TEST_ASSERT_EQUAL(layz_error, layz_layout(root, 500, 500, &word_size));
+}
+
+static void test_no_shrink(void)
+{
+    layz_node * const root = node(0);
+    root->width = fixed(80), root->height = fixed(10);
+    // two texts, 60 wide (10 at the narrowest): 40 too wide
+    layz_node * const a = &nodes[1];
+    layz_node * const b = &nodes[2];
+    layz_node_init(a, &text_kind);
+    layz_node_init(b, &text_kind);
+    layz_append_child(root, a);
+    layz_append_child(root, b);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    TEST_ASSERT_EQUAL_FLOAT(40, a->layz__.size[0]);
+    TEST_ASSERT_EQUAL_FLOAT(40, b->layz__.size[0]);
+    a->no_shrink = 1;
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    TEST_ASSERT_EQUAL_FLOAT(60, a->layz__.size[0]);
+    TEST_ASSERT_EQUAL_FLOAT(20, b->layz__.size[0]);
+    // (across a column too)
+    root->direction = layz_direction_column;
+    root->height = fixed(100);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    TEST_ASSERT_EQUAL_FLOAT(60, a->layz__.size[0]);
+    TEST_ASSERT_EQUAL_FLOAT(60, b->layz__.size[0]);
+    root->width = fixed(30);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    TEST_ASSERT_EQUAL_FLOAT(60, a->layz__.size[0]);
+    TEST_ASSERT_EQUAL_FLOAT(30, b->layz__.size[0]);
+}
+
+static void test_spread_and_align_self(void)
+{
+    layz_node * const root = node(0);
+    root->width = fixed(100), root->height = fixed(40);
+    layz_node * const a = node(1);
+    layz_node * const b = node(2);
+    layz_node * const c = node(3);
+    a->width = fixed(10), a->height = fixed(10);
+    b->width = fixed(10), b->height = fixed(10);
+    c->width = fixed(20), c->height = fixed(10);
+    layz_append_child(root, a);
+    layz_append_child(root, b);
+    layz_append_child(root, c);
+    // 60 left over
+    root->align_x = layz_align_space_between;
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    check_box(a, 0, 0, 10, 10);
+    check_box(b, 40, 0, 10, 10);
+    check_box(c, 80, 0, 20, 10);
+    root->align_x = layz_align_space_around;
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    check_box(a, 10, 0, 10, 10);
+    check_box(b, 40, 0, 10, 10);
+    check_box(c, 70, 0, 20, 10);
+    root->align_x = layz_align_space_evenly;
+    root->gap = 4;
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    // (52 left over: 13 each, gaps too)
+    check_box(a, 13, 0, 10, 10);
+    check_box(b, 40, 0, 10, 10);
+    check_box(c, 67, 0, 20, 10);
+    // across: the root's, unless its own; a spread across is start
+    root->align_y = layz_align_center;
+    b->align_self = layz_self_end;
+    c->align_self = layz_self_start;
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    TEST_ASSERT_EQUAL_FLOAT(15, a->bounds.min.y);
+    TEST_ASSERT_EQUAL_FLOAT(30, b->bounds.min.y);
+    TEST_ASSERT_EQUAL_FLOAT(0, c->bounds.min.y);
+    root->align_y = layz_align_space_between;
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    TEST_ASSERT_EQUAL_FLOAT(0, a->bounds.min.y);
+    // one child spread between: at the start
+    layz_remove(b), layz_remove(c);
+    root->align_x = layz_align_space_between;
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    TEST_ASSERT_EQUAL_FLOAT(0, a->bounds.min.x);
+    root->align_x = 6;
+    TEST_ASSERT_EQUAL(layz_error, layz_layout(root, 500, 500, &word_size));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -1241,5 +1359,8 @@ int main(void)
     RUN_TEST(test_focus_and_keys);
     RUN_TEST(test_scroll_into_view);
     RUN_TEST(test_api_options);
+    RUN_TEST(test_grow_weights);
+    RUN_TEST(test_no_shrink);
+    RUN_TEST(test_spread_and_align_self);
     return UNITY_END();
 }
