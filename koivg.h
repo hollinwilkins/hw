@@ -598,6 +598,18 @@ typedef struct kvg_transform
     float c[6];
 } kvg_transform;
 
+// A plane seen through a perspective camera (kvg_set_projection): the
+// scope's space, after its transform, onto the target's pixels. h is a
+// homography by rows: (x, y) lands at (h0 x + h1 y + h2, h3 x + h4 y + h5)
+// over w = h6 x + h7 y + h8, and only where w > 0 (in front of the camera).
+// depth is the plane's clip-space z by the same columns, so a pixel's NDC
+// depth is depth · h⁻¹ · (px, py, 1): affine in the target's pixels.
+typedef struct kvg_projection
+{
+    float h[9];
+    float depth[3];
+} kvg_projection;
+
 #define KVG_SCALE(x, y) { \
     .c = { x, 0.0, 0.0, y, 0.0, 0.0 } \
 }
@@ -731,17 +743,21 @@ typedef enum kvg_compose_enum
 } kvg_compose_enum;
 typedef kvg_u32 kvg_compose;
 
+// A blurred rounded rect (stddev 0.5 or so: a sharp, antialiased one), in
+// the scope's fill: rect (under transform, if any), its corners' radii
+// (top left, top right, bottom right, bottom left, in rect's space; each at
+// most half its shorter side) and the gaussian's stddev. invert: what's
+// outside it. border: the ring between it and inner_rect (its own radii).
 typedef struct kvg_blur
 {
     const kvg_transform * transform;
     kvg_bounds rect;
-    kvg_color color;
-    float radius;
+    float radii[4];
     float stddev;
     kvg_bool invert;
     kvg_bool border;
     kvg_bounds inner_rect;
-    float inner_radius;
+    float inner_radii[4];
 } kvg_blur;
 
 typedef enum kvg_fill_kind_enum
@@ -1036,14 +1052,18 @@ typedef enum kvg_gradient_format_enum
     kvg_gradient_format_unorm_srgb = 2,
 } kvg_gradient_format_enum;
 
-// What renders frames: a koi context's device, or the CPU into koivg's own
-// f32 target (kvg_get_target_pixels). The default is koi when a koi context
-// is current, else the CPU.
+// What renders frames: a koi context's device, the CPU into koivg's own
+// f32 target (kvg_get_target_pixels), or both: hybrid, the CPU's front end
+// (paths to strips, and where they go) with the device's draws filling
+// pixels, its layers in slots of two textures (no kernels: OpenGL ES 3.0 and
+// WebGL 2 as well as the rest). The default is koi when a koi context is
+// current (hybrid on OpenGL ES), else the CPU.
 typedef enum kvg_backend_enum
 {
     kvg_backend_default = 0,
     kvg_backend_koi = 1,
     kvg_backend_cpu = 2,
+    kvg_backend_hybrid = 3,
 } kvg_backend_enum;
 typedef kvg_u32 kvg_backend;
 
@@ -1108,6 +1128,8 @@ typedef struct kvg_frame_stats
     kvg_size overflowed_frames;
     // with the next frame policy: a frame's counts are still being read
     kvg_bool pending;
+    // frames hit tested but dropped unread (more than KVG_HIT_QUEUE waiting)
+    kvg_size dropped_hit_frames;
 } kvg_frame_stats;
 
 typedef struct kvg_options
@@ -1263,6 +1285,15 @@ typedef enum kvg_encoding_enum
 // kvg_end_frame.
 KVG_EXPORT kvg_result kvg_encode(const kvg_texture * target, kvg_encoding encoding);
 
+// kvg_encode's inverse: koivg's target (its viewport) from source's pixels
+// (from its origin, layer 0), decoded from encoding, premultiplied as
+// kvg_encode writes them: what the next frame draws over, in place of a
+// clear (a backdrop filter blurs them). flip_y: source's rows go bottom up
+// (an OpenGL framebuffer's). Between frames, as kvg_clear: a pending clear
+// is dropped. source: a .texture on the koi and hybrid backends, .cpu
+// pixels (rgba8, rgba8_srgb, rgba16f or rgba32f) on the CPU's.
+KVG_EXPORT kvg_result kvg_load(const kvg_texture * source, kvg_encoding encoding, kvg_bool flip_y);
+
 // The same into the program's own texture, recorded into its own command
 // buffer (encoder), which koivg never commits: the program commits it (and
 // presents, say). The frame's work is finished first: submitted on koi's
@@ -1319,10 +1350,18 @@ KVG_EXPORT kvg_result kvg_set_luma_preset(kvg_luma_preset preset);
 // each frame, every probe finds the tagged draws covering a pixel (at least
 // the hit threshold, inside the clips around them) within its slop of its
 // point. A probe's hits, by id: those under its point first (topmost
-// first), then the nearest. The GPU's come a frame late (kvg_get_hits' frame
-// says which); the CPU's at the end of the frame.
+// first), then the nearest. Every frame with probes is hit tested, and the
+// frames come in order through kvg_next_hits: the GPU's a frame or more
+// late, the CPU's at the end of the frame. (An input event's probe, set
+// for frame N, is answered when frame N comes: a double click's two presses
+// by the frames each was seen in.)
 #ifndef KVG_MAX_HIT_PROBES
 #   define KVG_MAX_HIT_PROBES 16
+#endif
+// the frames hit tested and not yet read that are kept (past it, the
+// oldest are dropped: kvg_frame_stats' dropped_hit_frames)
+#ifndef KVG_HIT_QUEUE
+#   define KVG_HIT_QUEUE 8
 #endif
 #ifndef KVG_MAX_HITS
 #   define KVG_MAX_HITS 16
@@ -1335,6 +1374,10 @@ typedef struct kvg_hit_probe
     kvg_point point;
     // how far from the point a draw is still hit (pixels)
     float slop;
+    // the app's own (what the probe's for: a click, a hover; a u32 at least,
+    // through uintptr_t), kept with its hits (kvg_get_hit_probes); koivg
+    // doesn't read it
+    void * userdata;
 } kvg_hit_probe;
 
 typedef struct kvg_hit
@@ -1354,8 +1397,15 @@ KVG_EXPORT kvg_result kvg_set_hit_only(kvg_bool hit_only);
 KVG_EXPORT kvg_result kvg_set_hit_threshold(float threshold);
 // the probes, from the next frame encoded on (at most KVG_MAX_HIT_PROBES)
 KVG_EXPORT kvg_result kvg_set_hit_probes(const kvg_hit_probe * probes, kvg_size probes_n);
-// probe probe_id's hits in the latest frame hit tested (at most max; frame
-// 0: none yet, or not a probe there)
+// the next frame hit tested, oldest first, for kvg_get_hits to read: its
+// number in *frame (frames count from 1); 0: none left (the one read stays).
+// Each frame, drain them: while (kvg_next_hits(&f) == kvg_ok && f != 0) ...
+KVG_EXPORT kvg_result kvg_next_hits(kvg_u64 * frame);
+// the probes of the frame kvg_next_hits stepped to, as they were set (ids,
+// points, userdata; at most max)
+KVG_EXPORT kvg_result kvg_get_hit_probes(kvg_hit_probe * probes, kvg_size max, kvg_size * probes_n);
+// probe probe_id's hits in the frame kvg_next_hits stepped to (at most max;
+// frame: that frame, or 0 when it had no such probe)
 KVG_EXPORT kvg_result kvg_get_hits(kvg_u32 probe_id, kvg_hit * hits, kvg_size max, kvg_size * hits_n, kvg_u64 * frame);
 KVG_EXPORT kvg_result kvg_get_frame_stats(kvg_frame_stats * stats);
 KVG_EXPORT kvg_result kvg_set_viewport(
@@ -1373,8 +1423,20 @@ KVG_EXPORT kvg_result kvg_set_feature(kvg_feature feature, kvg_bool enabled);
 
 KVG_EXPORT kvg_result kvg_set_name(const char * name);
 KVG_EXPORT kvg_result kvg_set_transform(const kvg_transform * transform);
+// the scope's transform (its space to the target's pixels)
+KVG_EXPORT kvg_result kvg_get_transform(kvg_transform * transform);
 KVG_EXPORT kvg_result kvg_mul_transform(const kvg_transform * transform);
 KVG_EXPORT kvg_result kvg_mul_transform_reverse(const kvg_transform * transform);
+// The scope's projection (NULL for none, the default): what it draws, after
+// its transform, is on a plane in perspective (kvg_projection). Lines stay
+// crisp at any angle. Under one, rects and rect clips are rect records in
+// perspective (a rect clip a coverage clip, not a fast one), text is winds
+// (as turned text is), winds are mapped per pixel; blurs and masks are drawn
+// with the projection's affine part at their centers; and a blur filter's
+// radius is the projection's scale at the scope's origin. Not in a scene.
+KVG_EXPORT kvg_result kvg_set_projection(const kvg_projection * projection);
+// the scope's projection: kvg_false when it has none
+KVG_EXPORT kvg_bool kvg_get_projection(kvg_projection * projection);
 KVG_EXPORT kvg_result kvg_scale(float x, float y);
 KVG_EXPORT kvg_result kvg_scale_uniform(float s);
 KVG_EXPORT kvg_result kvg_translate(float x, float y);
@@ -1436,6 +1498,8 @@ typedef enum kvg_filter_kind_enum
     kvg_filter_convolve = 15,
     kvg_filter_diffuse_lighting = 16,
     kvg_filter_specular_lighting = 17,
+    // the program's own (kvg_create_effect)
+    kvg_filter_effect = 18,
 } kvg_filter_kind_enum;
 typedef kvg_u32 kvg_filter_kind;
 
@@ -1486,9 +1550,13 @@ typedef struct kvg_lighting
     float cone;
 } kvg_lighting;
 
+typedef struct kvg_effect kvg_effect;
+
 typedef struct kvg_filter
 {
     kvg_filter_kind kind;
+    // (effect: how far, in the layer's units, its code may sample from a
+    // pixel; what it reads past that may be cut off)
     float amount;
     // drop_shadow
     kvg_point offset;
@@ -1497,7 +1565,19 @@ typedef struct kvg_filter
     const float * matrix;
     const kvg_convolution * convolution;
     const kvg_lighting * lighting;
+    // effect, and its parameters for this use (params_n floats, at most
+    // KVG_MAX_EFFECT_PARAMS; copied now): what its code reads from its
+    // params slot at the index it's given
+    const kvg_effect * effect;
+    const float * params;
+    kvg_u32 params_n;
 } kvg_filter;
+#define KVG_MAX_EFFECT_PARAMS 256
+// the effects' parameters a frame holds, all uses (floats; each use from a
+// multiple of 4)
+#ifndef KVG_FRAME_EFFECT_PARAMS
+#   define KVG_FRAME_EFFECT_PARAMS 8192
+#endif
 
 // Filters the innermost layer with filters, in order (CSS's filter list,
 // at most KVG_MAX_FILTERS): call it once, right after kvg_push_layer, before
@@ -1508,6 +1588,45 @@ typedef struct kvg_filter
 // kvg_push_target.
 KVG_EXPORT kvg_result kvg_set_layer_filters(const kvg_filter * filters, kvg_size filters_n);
 KVG_EXPORT kvg_result kvg_set_layer_filter(const kvg_filter * filter);
+
+// An effect: a filter of the program's own (kvg_filter_effect), its code
+// compiled now and run on the GPU for each pixel of the filtered layer. The
+// code (Koi C's hook language: koicc's README, "Runtime shader hooks")
+// defines
+//
+//   koi_f32_4 kvg_effect_color(koi_f32_2 pixel, koi_f32_2 to_uv, koi_f32_4 color, int at)
+//
+// returning the pixel's new color: pixel is its center in target pixels,
+// color what the layer has there (linear, premultiplied), and it may read
+// the layer anywhere near, as koi_hook_sample_level(source, uv, 0.0f) with
+// uv = pixel times to_uv (sampled smoothly; past the layer, transparent).
+// Each use has its own parameters (kvg_filter's params): in the params
+// slot from word at (a multiple of 4), koi_hook_load(params, at + i) the
+// i-th, koi_hook_load_f32_4(params, at / 4 + i) the i-th four; past them,
+// another use's (or 0 past all). Its uniforms (koi_hook_uniform float k;
+// ... at most 1024 bytes) are the effect's, every use's: set by name, and
+// copied into the frame as it ends (one value a frame).
+//
+//   koi_hook_uniform float t;
+//   koi_f32_4 kvg_effect_color(koi_f32_2 pixel, koi_f32_2 to_uv, koi_f32_4 color, int at)
+//   {
+//       float amplitude = koi_hook_load(params, at);
+//       koi_f32_2 p = koi_f32_2_make(pixel.x + amplitude * sinf(pixel.y * 0.05f + t), pixel.y);
+//       return koi_hook_sample_level(source, koi_mul(p, to_uv), 0.0f);
+//   }
+//
+// Effects run on koi's backends (and the hybrid's); the CPU backend draws
+// the layer as it is. A compile error: kvg_error, with its place and why in
+// *error (which may be NULL). Deleted after the frames that use it.
+typedef struct kvg_effect_error
+{
+    int line, column;
+    char message[256];
+} kvg_effect_error;
+KVG_EXPORT kvg_result kvg_create_effect(const char * source, kvg_effect ** effect, kvg_effect_error * error);
+KVG_EXPORT void kvg_delete_effect(kvg_effect * effect);
+// a uniform by name: n floats (a vector's components, a matrix's columns)
+KVG_EXPORT kvg_result kvg_set_effect_uniform(kvg_effect * effect, const char * name, const float * values, kvg_u32 n);
 
 // Filters the innermost layer's backdrop (the filters as
 // kvg_set_layer_filters'). Its root is the innermost layer pushed around it
@@ -1759,6 +1878,18 @@ KVG_EXPORT void kvg_transform_then_translate(kvg_transform * transform, float x,
 KVG_EXPORT void kvg_transform_then_translate_uniform(kvg_transform * transform, float s);
 KVG_EXPORT void kvg_transform_then_rotate(kvg_transform * transform, float radians);
 
+// The projection of a plane: matrix (column-major, as GL and Unity keep it)
+// takes the plane's points (x, y, 0, 1) to clip space, as a
+// projection·view·model matrix does, and the viewport (x, y, width, height,
+// in target pixels, y down) is where clip space's -1..1 lands. A plane whose
+// space is y down (as koivg's is) has that flip in its model matrix.
+KVG_EXPORT void kvg_projection_init(kvg_projection * projection, const float matrix[16], float x, float y, float width, float height);
+// a target pixel back onto the plane (through h's inverse): kvg_false when
+// it's on or past the plane's horizon
+KVG_EXPORT kvg_bool kvg_projection_unproject(const kvg_projection * projection, float * x, float * y);
+// a point on the plane onto the target: kvg_false when it's behind the camera
+KVG_EXPORT kvg_bool kvg_projection_apply(const kvg_projection * projection, float * x, float * y);
+
 KVG_EXPORT void kvg_transform_apply_xy(const kvg_transform * transform, float * x, float * y);
 KVG_EXPORT void kvg_transform_mul(kvg_transform * transform, const kvg_transform * other);
 KVG_EXPORT void kvg_transform_mul_reverse(kvg_transform * transform, const kvg_transform * other);
@@ -1819,6 +1950,12 @@ typedef enum kvg__coverage_tag_enum
     // bounds and (first instance, count, quality, 0); its instances (two
     // words each: target bounds, atlas rect) after the coverage records
     kvg__coverage_tag_masks = 6u,
+    // a run of winds (windfoil shapes, a run of text's glyphs) under one
+    // draw: its record's two words as a mask run's, its quality KVG__RUN_WINDS;
+    // its header (three words, kvg__wind_run_header) then its instances (four
+    // words each: target bounds, shape, shape bounds, band and origin) after
+    // the coverage records
+    kvg__coverage_tag_winds = 7u,
     kvg__coverage_tag_kind_mask = 7u,
 
     kvg__coverage_tag_style = 1u << 3u,
@@ -1837,6 +1974,18 @@ typedef struct kvg__coverage_monoid
     kvg_u32 path_index;          // Σ kind == path & !PREVIOUS
     kvg_u32 data_offset;         // Σ data_size(kind) & !PREVIOUS  (vec4<u32> units)
 } kvg__coverage_monoid;
+
+// A transform's projection, kept beside it when a frame has any: h onto the
+// target's pixels (by rows), lines past w_min (the nearest w drawn) moved
+// onto it and every line kept in box (x0, y0, x1, y1). w_min 0: none. Beside
+// a brush transform, h is the inverse (target pixels to the plane).
+typedef struct kvg__projection
+{
+    float h[9];
+    float w_min;
+    float box[4];
+    float _reserved[2];
+} kvg__projection;
 
 typedef enum kvg__draw_tag_enum
 {
@@ -2067,6 +2216,46 @@ typedef struct kvg__strip
     kvg_u32 coverage_index;
 } kvg__strip;
 
+// A hybrid draw's instance: a run of pixels on one row group (up to a wide
+// tile across, KVG__TILE_HEIGHT rows down) of a slot or the target, and
+// what fills them.
+//   a: where it draws (x | y << 16); word (width, dense columns, rows, op:
+//      KVG__HYBRID_*); its alpha columns, coverage record, or the slot it
+//      reads (x | y << 16); its draw
+//   b: its scene pixel (x | y << 16); the backdrop it reads, or a copy's
+//      source (x | y << 16); its mask level (x | y << 16, or ~0u: none);
+//      a clip's coverage record it's in, + 1 (0: none)
+//   clip: its fast clips' rect
+typedef struct kvg__hybrid_instance
+{
+    koi_u32_4 a;
+    koi_u32_4 b;
+    koi_f32_4 clip;
+} kvg__hybrid_instance;
+
+#define KVG__HYBRID_WIDTH_MASK 0x1ffu
+#define KVG__HYBRID_DENSE_SHIFT 9u
+#define KVG__HYBRID_ROWS_SHIFT 18u
+#define KVG__HYBRID_OP_SHIFT 22u
+#define KVG__HYBRID_OP_MASK (7u << 22u)
+#define KVG__HYBRID_RECT (1u << 25u)
+// a mix draw's composite (its own layer): the draw's mix, nothing else
+#define KVG__HYBRID_IMPLICIT (1u << 26u)
+// it reads the second of the two textures bound
+#define KVG__HYBRID_SOURCE_B (1u << 27u)
+
+// a draw's paint times its coverage, blended over
+#define KVG__HYBRID_FILL 0u
+// transparent, replacing
+#define KVG__HYBRID_CLEAR 1u
+// the source's pixels, replacing
+#define KVG__HYBRID_COPY 2u
+// a layer's pixels (color filtered, with its opacity) times its coverage, blended over
+#define KVG__HYBRID_OVER 3u
+// a layer's pixels blended with its backdrop (a copy) by its mix and compose, replacing
+#define KVG__HYBRID_COMPOSE 4u
+#define KVG__HYBRID_NO_MASK 0xffffffffu
+
 #define KVG__STRIP_RECT (1u << 31u)
 // a rect strip's alpha for a mask run's instance: its words' offset, the
 // run's quality << 29, and this flag
@@ -2074,12 +2263,19 @@ typedef struct kvg__strip
 #define KVG__STRIP_ALPHA_OFFSET ((1u << 29u) - 1u)
 // a run's instances at most (an instance's tile x is its index in the run)
 #define KVG__MASKS_RUN_MAX 64u
+// a wind run's quality (its strips' alphas tell its instances by it)
+#define KVG__RUN_WINDS 3u
+// a run's instance's words: a wind's, else a mask's
+#define KVG__RUN_STRIDE(quality) ((quality) == KVG__RUN_WINDS ? 4u : 2u)
 
 // analytic coverage records (see GPU: ANALYTIC COVERAGE)
 #define KVG__ANALYTIC_HEADER 3u
 #define KVG__ANALYTIC_INVERT (1u << 3u)
 #define KVG__ANALYTIC_BORDER (1u << 4u)
 #define KVG__ANALYTIC_EVEN_ODD (1u << 5u)
+// a rect in perspective: its header maps target pixels onto its unit square
+// over w, its params (g, h, i) w's (g x + h y + i, positive in front)
+#define KVG__ANALYTIC_PROJECTIVE (1u << 6u)
 // the tile of an analytic entry's bounds (its line field)
 #define KVG__TILE_ANALYTIC 0xffffffffu
 
@@ -2123,6 +2319,9 @@ typedef struct kvg__paint
 // a coarse draw (the fast path skips it) and its mix (kvg_mix)
 #define KVG__PAINT_MIX_SHIFT 24u
 #define KVG__PAINT_MIX_MASK (0xfu << 24u)
+// a paint whose space is a projection's (t2.w and t3.w its w's): mapped
+// per pixel, not interpolated
+#define KVG__PAINT_PROJECTIVE (1u << 28u)
 #define KVG__PAINT_COARSE (1u << 30u)
 #define KVG__PAINT_COVERAGE_RECT (1u << 31u)
 
@@ -2252,6 +2451,28 @@ typedef struct kvg__style
 #define HWDS_SEGMENT_LIST_IMPLEMENTATION
 #define HWDS_NAME kvg__transforms
 #define HWDS_ITEM kvg_transform
+#include "hw_ds.h"
+
+#define HWDS_SEGMENT_LIST_DECLARATION
+#define HWDS_SEGMENT_LIST_IMPLEMENTATION
+#define HWDS_NAME kvg__projections
+#define HWDS_ITEM kvg__projection
+#include "hw_ds.h"
+
+// a draw's box on its projection's plane (key: the projection), for the
+// scheduler: on a plane what's apart there is apart (its boxes on the
+// target, around tilted shapes, overlap)
+typedef struct kvg__plane_box
+{
+    kvg_u32 draw;
+    const void * key;
+    kvg_bounds box;
+} kvg__plane_box;
+
+#define HWDS_SEGMENT_LIST_DECLARATION
+#define HWDS_SEGMENT_LIST_IMPLEMENTATION
+#define HWDS_NAME kvg__plane_boxes
+#define HWDS_ITEM kvg__plane_box
 #include "hw_ds.h"
 
 #define HWDS_SEGMENT_LIST_DECLARATION
@@ -2590,6 +2811,12 @@ typedef struct kvg__pass
     kvg_bool continues;
     // a backdrop's capture ends it: its filter layer + 1, filtered after it
     kvg_u32 backdrop;
+    // the merged pass it runs in (kvg__scheduler_merge); a coarse one's fine
+    // pass (its merged pass's coarse ranges binding one texture: one fine
+    // draw, at its first)
+    kvg_u32 group;
+    kvg_u32 fine;
+    kvg_bool fine_first;
 } kvg__pass;
 
 #define HWDS_SEGMENT_LIST_DECLARATION
@@ -2657,6 +2884,11 @@ typedef struct kvg__masks_run
     kvg_u32 quality;
     kvg_u32 target;
     kvg_bounds bounds;
+    // a wind run's: target pixels to its glyphs' space (before its
+    // normalizing), its even-odd fill and its header (its instances' index)
+    float to_glyphs[9];
+    kvg_bool even_odd;
+    kvg_u32 header;
 } kvg__masks_run;
 
 struct kvg_encoder
@@ -2708,10 +2940,58 @@ struct kvg_encoder
     // its gradients' stops, to expand them again where it's drawn
     kvg_bool scene;
     kvg_bool keep_outside;
+    // a scope has had a projection this frame (kvg_set_projection): without
+    // one, nothing's looked up
+    kvg_bool projections_used;
     kvg_u32 masks_outside;
     kvg__encoder_gradients gradients;
     kvg__encoder_stops stops;
+    // the api's scopes (the current one's projection, kvg__encoder_projecting)
+    const struct kvg__scopes * scopes;
+    // each transform's and brush transform's projection, once the frame has
+    // one (NULL till then: none)
+    struct kvg__encoder_projections * projected;
 };
+
+// a frame's projections beside its transforms and brush transforms
+typedef struct kvg__encoder_projections
+{
+    kvg__projections transforms;
+    kvg__projections brushes;
+    // draws' boxes on their planes, in draw order (kvg__encoder_plane_box)
+    kvg__plane_boxes planes;
+} kvg__encoder_projections;
+
+// the encoder's projections, made at its first
+static kvg__encoder_projections * kvg__encoder_projections_of(kvg_encoder * const encoder)
+{
+    if (encoder->projected != KVG_NULL) return encoder->projected;
+    kvg__encoder_projections * const p = (kvg__encoder_projections *)mems_allocator_alloc(
+        &encoder->allocator, MEMS_ALIGNOF(kvg__encoder_projections), sizeof(kvg__encoder_projections)
+    );
+    if (p != KVG_NULL) KVG_MEMSET(p, 0, sizeof(*p));
+    encoder->projected = p;
+    return p;
+}
+
+// the last draw's box on its plane (key: its projection), with any it had
+static kvg_result kvg__encoder_plane_box(kvg_encoder * const encoder, const void * const key, const kvg_bounds box)
+{
+    if (encoder->draw_tags.len == 0u) return kvg_ok;
+    kvg__encoder_projections * const p = kvg__encoder_projections_of(encoder);
+    if (p == KVG_NULL) return kvg_alloc;
+    const kvg_u32 draw = (kvg_u32)(encoder->draw_tags.len - 1u);
+    kvg__plane_box * const last = p->planes.len > 0u ? kvg__plane_boxes_get(&p->planes, p->planes.len - 1u) : KVG_NULL;
+    if (last != KVG_NULL && last->draw == draw && last->key == key)
+    {
+        kvg_bounds_extend_in_place(&last->box, &box);
+        return kvg_ok;
+    }
+    kvg__plane_box * const add = kvg__plane_boxes_append_alloc(&p->planes, &encoder->allocator);
+    if (add == KVG_NULL) return kvg_alloc;
+    *add = (kvg__plane_box){ draw, key, box };
+    return kvg_ok;
+}
 
 // draws [first, last) bind texture (NULL: the atlas)
 typedef struct kvg__scene_texture
@@ -2794,6 +3074,9 @@ typedef struct kvg__filter_step
     kvg_bool preserve_alpha;
     // lighting, in target pixels: kvg__light_params' floats
     float light[16];
+    // effect: the program's, and its parameters' first word in the frame's
+    const kvg_effect * effect;
+    kvg_u32 params_at;
 } kvg__filter_step;
 
 // the GPU's hits: a count, then entries (probe id, hit id, draw, distance
@@ -2812,6 +3095,30 @@ typedef struct kvg__hit_result
     kvg_u32 hits_n;
     kvg_hit hits[KVG_MAX_HITS];
 } kvg__hit_result;
+
+// a frame's hits: its probes (as set) and each one's
+typedef struct kvg__hit_frame
+{
+    kvg_u64 frame;
+    kvg_u32 results_n;
+    kvg_hit_probe probes[KVG_MAX_HIT_PROBES];
+    kvg__hit_result results[KVG_MAX_HIT_PROBES];
+} kvg__hit_frame;
+
+// the GPU's hit tests in flight, a frame's each: its probes' ids, its hits'
+// buffer (device->buffers.hit_out[slot]) read back into staging
+// (kvg__frame_buffers' free list names each hit_out)
+#define KVG__HIT_SLOTS 4u
+typedef struct kvg__hit_slot
+{
+    koi_event * event;
+    kvg_u64 frame;
+    kvg_u32 probes_n;
+    kvg_hit_probe probes[KVG_MAX_HIT_PROBES];
+    // the entries read back: as many as its probes and tagged draws can hit
+    kvg_u32 entries_n;
+    kvg__hit_staging staging;
+} kvg__hit_slot;
 
 typedef struct kvg__filter_layer
 {
@@ -2864,6 +3171,9 @@ typedef struct kvg__scope
     kvg_feature features;
     // what pushed this scope: kvg__scope_kind
     kvg_u32 kind;
+    // a plane in perspective it's on, after its transform (kvg_set_projection:
+    // a copy in the frame's arena), or NULL
+    const kvg_projection * projection;
 } kvg__scope;
 
 // A stored paint: its pointers aimed at copies here; a gradient's stops
@@ -3040,7 +3350,12 @@ typedef struct kvg__frame_info
     kvg_u32 atlas_height;
     // where mask runs' instances start in the coverage data (vec4s)
     kvg_u32 mask_instances_base;
-    kvg_u32 pad[3];
+    // the transforms' and brush transforms' projections (0 without any)
+    kvg_u32 projections_n;
+    kvg_u32 brush_projections_n;
+    // (scalars, not an array: WGSL's uniform rules want arrays' elements 16
+    // bytes apart; it's a uniform, see kvg__frame_buffers.info_buffer)
+    kvg_u32 pad0;
 } kvg__frame_info;
 
 typedef char kvg__frame_info_size_check[sizeof(kvg__frame_info) % 16 == 0 ? 1 : -1];
@@ -3051,7 +3366,9 @@ typedef struct kvg__frame_buffers
 
     // the frame's inputs, an upload per element type; the streams below up
     // to coverage_data, schedule_draws and coarse_passes are views into them
-    koi_dptr(kvg_u8) uploads[7];
+    koi_dptr(kvg_u8) uploads[5];
+    // (a uniform buffer: __uniform__ in the kernels that read it, so it's
+    // no storage buffer of theirs)
     koi_dptr(kvg__frame_info) info_buffer;
     koi_dptr(kvg_u32) path_tags;
     koi_dptr(kvg_point) points;
@@ -3061,6 +3378,8 @@ typedef struct kvg__frame_buffers
     koi_dptr(kvg__draw_tag) draw_tags;
     koi_dptr(kvg_u32) draw_paints;
     koi_dptr(kvg_transform) brush_transforms;
+    koi_dptr(kvg__projection) projections;
+    koi_dptr(kvg__projection) brush_projections;
     koi_dptr(koi_u32_4) brush_data;
     koi_dptr(koi_u32_4) coverage_data;
     // analytic coverage entries this frame: each may add a tile and a location
@@ -3081,8 +3400,25 @@ typedef struct kvg__frame_buffers
     // fast clips' rects (see kvg__layer_rect)
     koi_dptr(koi_f32_4) layer_rects;
     koi_dptr(kvg_u32) draw_clip_indices;
+    // the run's u32 buffers the strip kernels take together, one binding
+    // (kvg__device_strip_pool): draw_clip_indices, strip_sizes,
+    // location_tiles, strip_counts, strip_offsets and a copy of the coverage
+    // tags
+    koi_dptr(kvg_u8) strip_pool;
+    koi_dptr(kvg_u32) strip_coverage_tags;
+    // the locations (capacity + 1) the pool holds
+    kvg_size strip_pool_locations;
+    // strip_inputs and strip_monoids, one binding
+    koi_dptr(kvg_u8) strip_monoid_pool;
+    // segsort's keys and values, and their swaps: a binding each pair
+    koi_dptr(kvg_u8) segsort_pool;
+    koi_dptr(kvg_u8) segsort_swap_pool;
 
     koi_dptr(kvg__bump) bump;
+    // the next frame policy's copy of a frame's counts, read back from: no
+    // later frame writes it while it's read (koi_memcpy_async reads its
+    // source as it completes, not as it's queued)
+    koi_dptr(kvg__bump) bump_staged;
     koi_dptr(kvg__segment) segments;
     // each path's coverage entries and transform
     koi_dptr(kvg__path_entry) path_entries;
@@ -3133,6 +3469,7 @@ typedef struct kvg__frame_buffers
     koi_dptr(kvg_u32) strip_counts;
     koi_dptr(kvg_u32) strip_offsets;
     koi_dptr(kvg_u32) strip_offsets_reduced;
+    koi_dptr(kvg_u32) strip_spans_n;
     koi_dptr(kvg__strip) strips;
     // the scheduler's spans: each one's first draw, first strip, and
     // indirect draw (four u32)
@@ -3159,6 +3496,8 @@ typedef struct kvg__frame_buffers
     // the coarse passes' table (see GPU: COARSE), its passes and draws
     koi_dptr(kvg_u32) coarse_passes;
     kvg_u32 coarse_passes_n;
+    // the fine passes they run in (a merged pass's: one fine draw)
+    kvg_u32 fine_passes_n;
     kvg_u32 coarse_n;
     // coarse's grid covers the largest target the frame draws into
     kvg_u32 grid_width;
@@ -3173,7 +3512,7 @@ typedef struct kvg__frame_buffers
     koi_dptr(kvg_u32) hit_draws;
     koi_dptr(kvg_u32) hit_chain;
     koi_dptr(koi_f32_4) hit_probes;
-    koi_dptr(kvg_u32) hit_out;
+    koi_dptr(kvg_u32) hit_out[KVG__HIT_SLOTS];
     const kvg__filter_layer * filter_layers;
     kvg_bool pls;
     // the frame's luma weights
@@ -3223,6 +3562,11 @@ typedef struct kvg__device
     koi_texture2d filter_scratch;
     // a drop shadow's copy of the layer
     koi_texture2d filter_scratch2;
+    // what effects read the layer through (smooth, clamped), and the frame's
+    // effects' parameters (their params slot)
+    koi_sampler effect_sampler;
+    koi_dptr(float) effect_params;
+    kvg_u32 effect_params_n;
     kvg_u32 filters_slices;
     // what fine draws, rgba16float, the size of the largest target drawn into
     koi_texture2d coarse_scratch;
@@ -3341,6 +3685,8 @@ typedef struct kvg__cpu_batch
     kvg_u32 * coverage_words;
     kvg_u32 * draw_tags;
     kvg_transform * transforms;
+    // its transforms' projections (NULL in a frame without any)
+    kvg__projection * projections;
     kvg__style * styles;
     koi_u32_4 * data;
     // each draw's trim (the clips open at it)
@@ -3417,6 +3763,8 @@ typedef struct kvg__cpu_frame
     kvg_u32 * span_draws;
     const kvg_cpu_texture ** span_textures;
     kvg_u32 spans_n;
+    // hybrid: the spans' device textures (KVG_NULL: the atlas)
+    koi_texture ** span_device;
     // each draw's strips: draw_strips[d] to [d + 1]
     kvg_u32 * draw_strips;
     // a layer's begin and end draws' wide tiles coarse visits them in, and
@@ -3489,6 +3837,39 @@ struct kvg__cpu
     kvg_cpu_texture colors_texture;
 };
 
+// A texture on the hybrid backend: the CPU's pixels, for what it draws on
+// the CPU (atlases, filtered layers), and the device's, for its draws.
+typedef struct kvg__hybrid_texture
+{
+    const kvg_cpu_texture * cpu;
+    koi_texture * texture;
+} kvg__hybrid_texture;
+
+#define KVG__HYBRID_TEXTURES 64u
+
+// The hybrid backend's device side: its slots' two textures (rows of
+// KVG__HYBRID_SLOT_COLUMNS slots, each a wide tile), its mask levels'
+// texture (r32f, the same layout), and its instances.
+typedef struct kvg__hybrid
+{
+    kvg__hybrid_texture textures[KVG__HYBRID_TEXTURES];
+    kvg_u32 textures_n;
+    koi_texture * slots[2];
+    kvg_u32 slot_rows;
+    koi_texture * levels;
+    kvg_u32 level_rows;
+    koi_texture * fast_clips;
+    // the filters' scratch (the target's size, drawn into), a drop
+    // shadow's second, and the filtered layers' target (drawn into, then
+    // copied into their slices)
+    koi_texture * filter_scratch;
+    koi_texture * filter_scratch2;
+    koi_texture * filter_target;
+    koi_dptr(kvg__hybrid_instance) instances;
+    kvg_size instances_capacity;
+    kvg_size instances_used;
+} kvg__hybrid;
+
 typedef enum kvg__api_state_enum
 {
     // bits 0-1 - api state
@@ -3519,6 +3900,7 @@ struct kvg_api
     kvg_backend backend;
     kvg__device device;
     kvg__cpu cpu;
+    kvg__hybrid hybrid;
     mems_bump path_arena;
     mems_allocator path_allocator;
     kvg__path_builder path_builder;
@@ -3534,25 +3916,42 @@ struct kvg_api
     kvg_target_kind target_kind;
     // the main encoder while a scene records (kvg_begin_scene swaps them)
     kvg_encoder scene_saved;
+    // the last wind instance's map, for the next (a run of text's glyphs
+    // share it): what it's of, the wind's linear part's inverse, the
+    // projection, and target pixels to the glyph space
+    struct
+    {
+        kvg_bool valid;
+        kvg_transform transform;
+        kvg_transform linear;
+        const kvg_projection * projection;
+        kvg_u32 target;
+        kvg_transform inverse;
+        kvg__projection p;
+        float to_glyphs[9];
+    } wind_map;
     // the frame's filtered layers, and the open ones (innermost last)
     kvg__filter_layer filter_layers[KVG__MAX_FILTER_LAYERS];
-    // hit testing: the probes, the threshold, and each probe's hits from the
-    // frame hit tested last (hit_frame; frames count from 1)
+    // its effects' parameters (each use's from a multiple of 4), and whether
+    // the device has them
+    float effect_params[KVG_FRAME_EFFECT_PARAMS];
+    kvg_u32 effect_params_n;
+    kvg_bool effect_params_sent;
+    // hit testing: the probes and the threshold
     kvg_hit_probe hit_probes[KVG_MAX_HIT_PROBES];
     kvg_u32 hit_probes_n;
     float hit_threshold;
     // the luma weights (x, y, z; w unused)
     koi_f32_4 luma;
     kvg_u64 frames;
-    kvg_u64 hit_frame;
-    kvg_u32 hit_results_n;
-    kvg__hit_result hit_results[KVG_MAX_HIT_PROBES];
-    // the GPU's in flight: the frame, its probes' ids, its read back
-    koi_event * hit_event;
-    kvg_u64 hit_pending_frame;
-    kvg_u32 hit_pending_probes[KVG_MAX_HIT_PROBES];
-    kvg_u32 hit_pending_n;
-    kvg__hit_staging hit_staging;
+    // the GPU's hit tests in flight (a ring, oldest first); the frames hit
+    // tested, unread (a ring, oldest first), the dropped, and the one read
+    kvg__hit_slot hit_slots[KVG__HIT_SLOTS];
+    kvg_u32 hit_slots_first, hit_slots_n;
+    kvg__hit_frame hit_queue[KVG_HIT_QUEUE];
+    kvg_u32 hit_queue_first, hit_queue_n;
+    kvg_size hit_dropped;
+    kvg__hit_frame hit_read;
     kvg_u32 filter_layers_n;
     // the words of the frame's backdrops' captures
     kvg_u32 capture_words;
@@ -3677,6 +4076,26 @@ static kvg__api_state kvg__api_get_state()
 static kvg__api_state kvg__api_get_draw_state()
 {
     return kvg_get_api()->state & kvg__api_state_draw_mask;
+}
+
+// the CPU's front end runs the frame (the CPU backend, and hybrid's)
+static kvg_bool kvg__cpu_front(const kvg_api * const api)
+{
+    return api->backend == kvg_backend_cpu || api->backend == kvg_backend_hybrid;
+}
+
+// the pair for a texture's CPU pixels and device texture (either may be
+// KVG_NULL), kept for the api's life: KVG_NULL when there are too many
+static const kvg__hybrid_texture * kvg__hybrid_texture_of(kvg_api * const api, const kvg_cpu_texture * const cpu, koi_texture * const texture)
+{
+    kvg__hybrid * const h = &api->hybrid;
+    for (kvg_u32 i = 0; i < h->textures_n; i++)
+    {
+        if (h->textures[i].cpu == cpu && h->textures[i].texture == texture) return &h->textures[i];
+    }
+    if (h->textures_n == KVG__HYBRID_TEXTURES) return KVG_NULL;
+    h->textures[h->textures_n] = (kvg__hybrid_texture){ cpu, texture };
+    return &h->textures[h->textures_n++];
 }
 
 static kvg__scope * kvg__api_get_current_scope()
@@ -3868,6 +4287,8 @@ static kvg_result kvg__device_upload_winds(kvg__device * device, windz_bundle * 
 static kvg_result kvg__device_filters_reserve(kvg__device * device, kvg_u32 texture);
 // a blur reaches 3 stddevs, at most this many pixels
 #define KVG__BLUR_MAX_RADIUS 256
+// an effect's reach, at most
+#define KVG__EFFECT_MAX_REACH 2048
 static kvg_result kvg__api_render(kvg_api * api);
 static void kvg__cpu_clear(kvg__cpu * cpu, kvg_color color, kvg__viewport viewport);
 static void kvg__api_swap_encoder(kvg_api * api, kvg_target_kind kind);
@@ -3878,9 +4299,14 @@ static void kvg__cpu_maybe_submit(kvg_api * api);
 static void kvg__cpu_begin(kvg_api * api);
 static void kvg__cpu_resolve_clear(kvg__cpu * cpu);
 static kvg_result kvg__cpu_render(kvg_api * api);
+static kvg_result kvg__hybrid_render(kvg_api * api);
+static kvg_result kvg__hybrid_run(kvg_api * api, struct kvg__cpu_frame * f);
+static kvg_result kvg__hybrid_filters_begin(kvg_api * api);
+static kvg_result kvg__hybrid_filter(kvg_api * api, const struct kvg__filter_layer * f);
 static void kvg__cpu_hits(kvg_api * api);
 static void kvg__mask_cache_maintain(kvg_api * api, kvg_size keep_epochs);
 static void kvg__color_cache_maintain(kvg_api * api, kvg_size keep_epochs);
+static kvg_result kvg__mask_atlas_allocate(kvg_api * api, kvg_u32 width, kvg_u32 height, kvg_u32 * id);
 static void kvg__color_scenes_maintain(kvg_api * api, kvg_size keep_epochs);
 static kvg_result kvg__device_colors_reserve(kvg__device * device, const kvg_options * options);
 
@@ -3894,16 +4320,19 @@ KVG_EXPORT kvg_result kvg_api_init(
 {
     kvg_options options2 = *options;
     kvg_options_init(&options2);
-    KVG_ENSURE(options2.backend <= kvg_backend_cpu);
+    KVG_ENSURE(options2.backend <= kvg_backend_hybrid);
     // target layers' bit KVG__COLOR_ATLAS_LAYER is the color atlas
     KVG_ENSURE(options2.atlas_layers < KVG__COLOR_ATLAS_LAYER);
     if (options2.backend == kvg_backend_default)
     {
-        options2.backend = koi_context_get_backend(KVG_NULL) == KOI_BACKEND_NONE ? kvg_backend_cpu : kvg_backend_koi;
+        const koi_backend koi = koi_context_get_backend(KVG_NULL);
+        options2.backend = koi == KOI_BACKEND_NONE ? kvg_backend_cpu : koi == KOI_BACKEND_GLES30 ? kvg_backend_hybrid : kvg_backend_koi;
     }
 
+    // (hybrid: the CPU backend's memory, and the device too)
+    const kvg_bool cpu_front = options2.backend == kvg_backend_cpu || options2.backend == kvg_backend_hybrid;
     kvg_memory memory = (kvg_memory){0};
-    if (options2.backend == kvg_backend_cpu)
+    if (cpu_front)
     {
         memory.cpu_target_bytes = (kvg_size)options2.max_dimensions.x * options2.max_dimensions.y * 4u * sizeof(float);
         memory.cpu_frame_bytes = options2.cpu_frame_capacity;
@@ -4217,7 +4646,7 @@ KVG_EXPORT kvg_result kvg_api_init(
     (*api)->glyph_outline_capacity = memory.glyph_outline_bytes;
     buffer_offset += memory.glyph_outline_bytes;
     buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, 16);
-    if (options2.backend == kvg_backend_cpu)
+    if (cpu_front)
     {
         (*api)->cpu = (kvg__cpu){
             .target = (float *)((mems_ptr)buffer + buffer_offset),
@@ -4231,14 +4660,14 @@ KVG_EXPORT kvg_result kvg_api_init(
     }
     buffer_offset += memory.cpu_target_bytes;
     buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, 16);
-    if (options2.backend == kvg_backend_cpu)
+    if (cpu_front)
     {
         (*api)->cpu.arena = (kvg_u8 *)((mems_ptr)buffer + buffer_offset);
         (*api)->cpu.arena_capacity = memory.cpu_frame_bytes;
     }
     buffer_offset += memory.cpu_frame_bytes;
     buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, 16);
-    if (options2.backend == kvg_backend_cpu)
+    if (cpu_front)
     {
         float * const atlas = (float *)((mems_ptr)buffer + buffer_offset);
         KVG_MEMSET(atlas, 0, memory.cpu_atlas_bytes);
@@ -4249,7 +4678,7 @@ KVG_EXPORT kvg_result kvg_api_init(
     }
     buffer_offset += memory.cpu_atlas_bytes;
     buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, 16);
-    if (options2.backend == kvg_backend_cpu)
+    if (cpu_front)
     {
         float * const masks = (float *)((mems_ptr)buffer + buffer_offset);
         KVG_MEMSET(masks, 0, memory.cpu_masks_bytes);
@@ -4259,7 +4688,7 @@ KVG_EXPORT kvg_result kvg_api_init(
     }
     buffer_offset += memory.cpu_masks_bytes;
     buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, 16);
-    if (options2.backend == kvg_backend_cpu)
+    if (cpu_front)
     {
         float * const colors = (float *)((mems_ptr)buffer + buffer_offset);
         KVG_MEMSET(colors, 0, memory.cpu_colors_bytes);
@@ -4318,6 +4747,33 @@ KVG_EXPORT kvg_result kvg_api_init_alloc(
 KVG_EXPORT void kvg_api_release_device(kvg_api * const api)
 {
     if (api->backend == kvg_backend_cpu) return;
+    // (hit tests in flight read their buffers: waited for first)
+    for (kvg_u32 i = 0; i < api->hit_slots_n; i++)
+    {
+        kvg__hit_slot * const slot = &api->hit_slots[(api->hit_slots_first + i) % KVG__HIT_SLOTS];
+        if (slot->event != KVG_NULL) koi_event_destroy(slot->event);
+        slot->event = KVG_NULL;
+    }
+    api->hit_slots_n = 0;
+    if (api->backend == kvg_backend_hybrid)
+    {
+        kvg__hybrid * const h = &api->hybrid;
+        for (kvg_u32 t = 0; t < 2u; t++)
+        {
+            if (h->slots[t] != KVG_NULL) koi_texture_destroy(h->slots[t]);
+            h->slots[t] = KVG_NULL;
+        }
+        if (h->levels != KVG_NULL) koi_texture_destroy(h->levels);
+        h->levels = KVG_NULL;
+        koi_texture ** const owned[3] = { &h->filter_scratch, &h->filter_scratch2, &h->filter_target };
+        for (kvg_u32 i = 0; i < 3u; i++)
+        {
+            if (*owned[i] != KVG_NULL) koi_texture_destroy(*owned[i]);
+            *owned[i] = KVG_NULL;
+        }
+        if (h->instances_capacity > 0u) koi_free(h->instances);
+        h->instances_capacity = 0u;
+    }
     kvg__device_release(&api->device);
 }
 
@@ -4972,11 +5428,8 @@ KVG_EXPORT kvg_result kvg_clear(const kvg_color color)
     KVG_GUARD(api);
     KVG_ENSURE_GUARD(api, kvg_error, (kvg__api_get_state() & 3u) == kvg__api_state_init);
 
-    if (api->backend == kvg_backend_cpu)
-    {
-        kvg__cpu_clear(&api->cpu, color, (kvg__viewport){ 0u, 0u, 0xffffffffu, 0xffffffffu });
-        return kvg_ok;
-    }
+    if (kvg__cpu_front(api)) kvg__cpu_clear(&api->cpu, color, (kvg__viewport){ 0u, 0u, 0xffffffffu, 0xffffffffu });
+    if (api->backend == kvg_backend_cpu) return kvg_ok;
     if (!api->device.active) return kvg_ok;
     const koi_clear_value value = { .color = { color.s.r, color.s.g, color.s.b, color.s.a } };
     KVG_TRY_GUARD(api, kvg__device_target_reserve(&api->device, &api->options));
@@ -4990,11 +5443,8 @@ KVG_EXPORT kvg_result kvg_clear_viewport(const kvg_color color)
     KVG_GUARD(api);
     KVG_ENSURE_GUARD(api, kvg_error, (kvg__api_get_state() & 3u) != kvg__api_state_init);
 
-    if (api->backend == kvg_backend_cpu)
-    {
-        kvg__cpu_clear(&api->cpu, color, api->viewport);
-        return kvg_ok;
-    }
+    if (kvg__cpu_front(api)) kvg__cpu_clear(&api->cpu, color, api->viewport);
+    if (api->backend == kvg_backend_cpu) return kvg_ok;
     if (!api->device.active) return kvg_ok;
     // cleared at the frame's end, under its draws: with its first pass to the
     // target, after the frame's uploads
@@ -5014,14 +5464,22 @@ KVG_EXPORT kvg_result kvg_begin_frame()
         &api->encoder,
         &api->frame_allocator
     );
-    for (kvg_u32 i = 0; i < 2u + KVG__MAX_FILTER_DEPTH; i++) kvg__encoder_init(&api->target_encoders[i], &api->frame_allocator);
+    api->encoder.scopes = &api->scopes;
+    for (kvg_u32 i = 0; i < 2u + KVG__MAX_FILTER_DEPTH; i++)
+    {
+        kvg__encoder_init(&api->target_encoders[i], &api->frame_allocator);
+        api->target_encoders[i].scopes = &api->scopes;
+    }
     api->target_kind = kvg_target_main;
     api->clear_pending = kvg_false;
+    api->wind_map.valid = kvg_false;
     api->filter_layers_n = 0;
+    api->effect_params_n = 0;
+    api->effect_params_sent = kvg_false;
     api->capture_words = 0;
     api->filter_slices[0] = api->filter_slices[1] = 0;
     api->filter_depth = 0;
-    if (api->backend == kvg_backend_cpu) kvg__cpu_begin(api);
+    if (kvg__cpu_front(api)) kvg__cpu_begin(api);
 
     // ramps unused for 60 frames are evicted, checked every 60 frames
     if (api->epoch % 60 == 0)
@@ -5081,10 +5539,10 @@ KVG_EXPORT kvg_result kvg_end_frame()
 
     kvg__api_set_state(kvg__api_state_init);
     api->frames++;
-    if (api->backend == kvg_backend_cpu)
+    if (kvg__cpu_front(api))
     {
         // a frame past the frame arena draws nothing; the api stays usable
-        const kvg_result r = kvg__cpu_render(api);
+        const kvg_result r = api->backend == kvg_backend_hybrid ? kvg__hybrid_render(api) : kvg__cpu_render(api);
         if (r == kvg_alloc) api->cpu.stats.overflowed_frames++;
         if (r == kvg_alloc) return kvg_alloc;
         KVG_TRY_GUARD(api, r);
@@ -5133,13 +5591,13 @@ KVG_EXPORT kvg_result kvg_get_frame_stats(kvg_frame_stats * const stats)
 {
     kvg_api * const api = kvg_get_api();
     KVG_GUARD(api);
-    if (api->backend == kvg_backend_cpu)
+    if (kvg__cpu_front(api)) *stats = api->cpu.stats;
+    else
     {
-        *stats = api->cpu.stats;
-        return kvg_ok;
+        *stats = api->device.stats;
+        stats->pending = api->device.bump_event != KVG_NULL;
     }
-    *stats = api->device.stats;
-    stats->pending = api->device.bump_event != KVG_NULL;
+    stats->dropped_hit_frames = api->hit_dropped;
     return kvg_ok;
 }
 
@@ -5304,6 +5762,15 @@ KVG_EXPORT kvg_result kvg_translate_uniform(const float s)
     return kvg_ok;
 }
 
+KVG_EXPORT kvg_result kvg_get_transform(kvg_transform * const transform)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ENSURE_GUARD(api, kvg_error, transform != KVG_NULL);
+    *transform = kvg__api_get_current_scope()->transform;
+    return kvg_ok;
+}
+
 KVG_EXPORT kvg_result kvg_rotate(const float rot)
 {
     kvg_api * const api = kvg_get_api();
@@ -5316,13 +5783,241 @@ KVG_EXPORT kvg_result kvg_rotate(const float rot)
     return kvg_ok;
 }
 
-// onto the target: the viewport's offset on the backing texture
+// what's drawn now is on a plane in perspective (not in a scene, which has
+// none of its own)
+static kvg_bool kvg__api_projected(const kvg_api * const api)
+{
+    return api->encoder.projections_used && !api->encoder.scene && api->scopes.len > 0u &&
+        kvg__api_get_current_scope()->projection != KVG_NULL;
+}
+
+// the viewport's offset onto the target (none on another target)
+static kvg_point kvg__api_target_offset(const kvg_api * const api, const kvg_encoder * const encoder)
+{
+    const kvg_u32 kind = (encoder->target & kvg__draw_tag_target_mask) >> kvg__draw_tag_target_shift;
+    if (encoder->scene || (kind != kvg_target_main && kind != KVG__TARGET_FILTER)) return (kvg_point){ 0.0f, 0.0f };
+    return (kvg_point){ (float)api->viewport.x, (float)api->viewport.y };
+}
+
+// onto the target: the viewport's offset on the backing texture (under a
+// projection, its transform is onto the plane: the offset is the
+// projection's, kvg__encoder_projection)
 static void kvg__api_to_target(const kvg_api * const api, kvg_transform * const transform)
 {
     if (api->encoder.scene) return;
     const kvg_u32 kind = (api->encoder.target & kvg__draw_tag_target_mask) >> kvg__draw_tag_target_shift;
     if (kind != kvg_target_main && kind != KVG__TARGET_FILTER) return;
+    if (api->encoder.projections_used && kvg__api_get_current_scope()->projection != KVG_NULL) return;
     kvg_transform_then_translate(transform, (float)api->viewport.x, (float)api->viewport.y);
+}
+
+// h's inverse, as its adjugate (a homography's scale doesn't matter)
+static void kvg__h_inverse(const float * const h, float * const out)
+{
+    out[0] = h[4] * h[8] - h[5] * h[7];
+    out[1] = h[2] * h[7] - h[1] * h[8];
+    out[2] = h[1] * h[5] - h[2] * h[4];
+    out[3] = h[5] * h[6] - h[3] * h[8];
+    out[4] = h[0] * h[8] - h[2] * h[6];
+    out[5] = h[2] * h[3] - h[0] * h[5];
+    out[6] = h[3] * h[7] - h[4] * h[6];
+    out[7] = h[1] * h[6] - h[0] * h[7];
+    out[8] = h[0] * h[4] - h[1] * h[3];
+}
+
+// what's drawn now is under a projection (on the encoder's target)
+static kvg_bool kvg__encoder_projecting(const kvg_encoder * const encoder)
+{
+    const kvg__scopes * const scopes = encoder->scopes;
+    return encoder->projections_used && scopes != KVG_NULL && !encoder->scene && scopes->len > 0u &&
+        scopes->items[scopes->len - 1u].projection != KVG_NULL;
+}
+
+// what's drawn now's projection on the encoder's target (none, w_min 0,
+// without one): the scope's, after the viewport's offset. w_min a millionth
+// of h's last row, past it lines kept in the target's reach on every side.
+static kvg__projection kvg__encoder_projection(const kvg_encoder * const encoder)
+{
+    kvg__projection p;
+    KVG_MEMSET(&p, 0, sizeof(p));
+    if (!encoder->projections_used) return p;
+    const kvg_api * const api = kvg_get_api();
+    if (api == KVG_NULL || encoder->scene || api->scopes.len == 0u) return p;
+    const kvg__scope * const scope = kvg__api_get_current_scope();
+    if (scope->projection == KVG_NULL) return p;
+    const float * const h = scope->projection->h;
+    const kvg_point offset = kvg__api_target_offset(api, encoder);
+    for (kvg_u32 i = 0; i < 3u; i++)
+    {
+        p.h[i] = h[i] + offset.x * h[6u + i];
+        p.h[3u + i] = h[3u + i] + offset.y * h[6u + i];
+        p.h[6u + i] = h[6u + i];
+    }
+    p.w_min = fmaxf(1e-6f * (fabsf(h[6]) + fabsf(h[7]) + fabsf(h[8])), 1e-30f);
+    const float w = (float)api->options.max_dimensions.x;
+    const float hh = (float)api->options.max_dimensions.y;
+    p.box[0] = -w;
+    p.box[1] = -hh;
+    p.box[2] = 2.0f * w;
+    p.box[3] = 2.0f * hh;
+    return p;
+}
+
+// a box on the plane onto the target: its corners' bounds when they're all
+// in front of w_min (a homography keeps the box's hull), else the target's
+// reach (the box itself without a projection)
+static kvg_bounds kvg__projected_bounds(const kvg__projection * const p, const kvg_bounds b)
+{
+    if (!(p->w_min > 0.0f) || !(b.min.x <= b.max.x) || !(b.min.y <= b.max.y)) return b;
+    const kvg_bounds reach = { { p->box[0], p->box[1] }, { p->box[2], p->box[3] } };
+    kvg_bounds out = { { INFINITY, INFINITY }, { -INFINITY, -INFINITY } };
+    for (kvg_u32 i = 0; i < 4u; i++)
+    {
+        const float x = (i & 1u) != 0u ? b.max.x : b.min.x;
+        const float y = (i & 2u) != 0u ? b.max.y : b.min.y;
+        const float w = p->h[6] * x + p->h[7] * y + p->h[8];
+        if (!(w > p->w_min)) return reach;
+        kvg_bounds_extend_point_in_place(&out, (kvg_point){
+            fminf(fmaxf((p->h[0] * x + p->h[1] * y + p->h[2]) / w, p->box[0]), p->box[2]),
+            fminf(fmaxf((p->h[3] * x + p->h[4] * y + p->h[5]) / w, p->box[1]), p->box[3]),
+        });
+    }
+    return out;
+}
+
+// the projection's affine part at a point c of the plane (its tangent map
+// there): what's small around c drawn with it. kvg_false behind w_min.
+static kvg_bool kvg__projection_affine_at(const kvg__projection * const p, const kvg_point c, kvg_transform * const out)
+{
+    const float w = p->h[6] * c.x + p->h[7] * c.y + p->h[8];
+    if (!(w > p->w_min)) return kvg_false;
+    const float x = (p->h[0] * c.x + p->h[1] * c.y + p->h[2]) / w;
+    const float y = (p->h[3] * c.x + p->h[4] * c.y + p->h[5]) / w;
+    const float a = (p->h[0] - x * p->h[6]) / w;
+    const float b = (p->h[1] - x * p->h[7]) / w;
+    const float d = (p->h[3] - y * p->h[6]) / w;
+    const float e = (p->h[4] - y * p->h[7]) / w;
+    *out = (kvg_transform){ .c = { a, d, b, e, x - a * c.x - b * c.y, y - d * c.x - e * c.y } };
+    return kvg_true;
+}
+
+// under a projection, to_target (onto the plane) then the projection's
+// affine part at local's center: kvg_false when that's behind the camera
+static kvg_bool kvg__api_projected_affine(const kvg_api * const api, kvg_transform * const to_target, const kvg_bounds local)
+{
+    if (!kvg__api_projected(api)) return kvg_true;
+    const kvg__projection p = kvg__encoder_projection(&api->encoder);
+    kvg_point c = { 0.5f * (local.min.x + local.max.x), 0.5f * (local.min.y + local.max.y) };
+    kvg_transform_apply_xy(to_target, &c.x, &c.y);
+    kvg_transform tangent;
+    if (!kvg__projection_affine_at(&p, c, &tangent)) return kvg_false;
+    kvg_transform_mul(&tangent, to_target);
+    *to_target = tangent;
+    return kvg_true;
+}
+
+// a box in what the scope's transform maps to onto the target
+static kvg_bounds kvg__api_bounds_onto_target(const kvg_api * const api, const kvg_encoder * const encoder, const kvg_bounds b)
+{
+    if (!kvg__api_projected(api)) return b;
+    const kvg__projection p = kvg__encoder_projection(encoder);
+    return kvg__projected_bounds(&p, b);
+}
+
+// a brush's: the inverse (target pixels to the plane), w_min 1 its mark
+static kvg__projection kvg__projection_inverse(const kvg__projection * const projection)
+{
+    kvg__projection p;
+    KVG_MEMSET(&p, 0, sizeof(p));
+    if (!(projection->w_min > 0.0f)) return p;
+    kvg__h_inverse(projection->h, p.h);
+    p.w_min = 1.0f;
+    return p;
+}
+
+KVG_EXPORT void kvg_projection_init(
+    kvg_projection * const projection,
+    const float matrix[16],
+    const float x, const float y,
+    const float width, const float height
+)
+{
+    // the matrix's rows 0, 1, 2 and 3 at columns 0, 1 and 3 (the plane's z is 0)
+    float r[4][3];
+    for (kvg_u32 row = 0; row < 4u; row++)
+    {
+        r[row][0] = matrix[row];
+        r[row][1] = matrix[4u + row];
+        r[row][2] = matrix[12u + row];
+    }
+    // then the viewport: x from -1..1 onto x..x + width, y from 1..-1 onto
+    // y..y + height
+    for (kvg_u32 c = 0; c < 3u; c++)
+    {
+        projection->h[c] = 0.5f * width * r[0][c] + (x + 0.5f * width) * r[3][c];
+        projection->h[3u + c] = -0.5f * height * r[1][c] + (y + 0.5f * height) * r[3][c];
+        projection->h[6u + c] = r[3][c];
+        projection->depth[c] = r[2][c];
+    }
+}
+
+KVG_EXPORT kvg_bool kvg_projection_apply(const kvg_projection * const projection, float * const x, float * const y)
+{
+    const float * const h = projection->h;
+    const float w = h[6] * *x + h[7] * *y + h[8];
+    if (!(w > 0.0f)) return kvg_false;
+    const float px = (h[0] * *x + h[1] * *y + h[2]) / w;
+    const float py = (h[3] * *x + h[4] * *y + h[5]) / w;
+    *x = px;
+    *y = py;
+    return kvg_true;
+}
+
+KVG_EXPORT kvg_bool kvg_projection_unproject(const kvg_projection * const projection, float * const x, float * const y)
+{
+    float inverse[9];
+    kvg__h_inverse(projection->h, inverse);
+    const float w = inverse[6] * *x + inverse[7] * *y + inverse[8];
+    if (w == 0.0f) return kvg_false;
+    const float px = (inverse[0] * *x + inverse[1] * *y + inverse[2]) / w;
+    const float py = (inverse[3] * *x + inverse[4] * *y + inverse[5]) / w;
+    // (the plane's point in front of the camera, not its mirror behind)
+    const float * const h = projection->h;
+    if (!(h[6] * px + h[7] * py + h[8] > 0.0f)) return kvg_false;
+    *x = px;
+    *y = py;
+    return kvg_true;
+}
+
+KVG_EXPORT kvg_result kvg_set_projection(const kvg_projection * const projection)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() != kvg__api_state_init);
+    KVG_ENSURE_GUARD(api, kvg_error, projection == KVG_NULL || !api->encoder.scene);
+    kvg__scope * const scope = kvg__api_get_current_scope();
+    kvg_projection * copy = KVG_NULL;
+    if (projection != KVG_NULL)
+    {
+        copy = mems_bump_alloc(&api->frame_arena, MEMS_ALIGNOF(kvg_projection), sizeof(kvg_projection));
+        KVG_ENSURE_GUARD(api, kvg_alloc, copy != KVG_NULL);
+        *copy = *projection;
+        // (every encoder, as draws may go to any of them)
+        api->encoder.projections_used = kvg_true;
+        api->scene_saved.projections_used = kvg_true;
+        for (kvg_u32 i = 0; i < 2u + KVG__MAX_FILTER_DEPTH; i++) api->target_encoders[i].projections_used = kvg_true;
+    }
+    scope->projection = copy;
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_bool kvg_get_projection(kvg_projection * const projection)
+{
+    kvg_api * const api = kvg_get_api();
+    if (api == KVG_NULL || api->scopes.len == 0u) return kvg_false;
+    const kvg__scope * const scope = kvg__api_get_current_scope();
+    if (scope->projection != KVG_NULL && projection != KVG_NULL) *projection = *scope->projection;
+    return scope->projection != KVG_NULL;
 }
 
 static kvg_result kvg__api_push_scope_kind(kvg_api * api, kvg_u32 kind);
@@ -5333,7 +6028,7 @@ KVG_EXPORT kvg_result kvg_begin_path()
     KVG_GUARD(api);
     KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
     // between draws: what's encoded so far can start on the CPU
-    if (api->backend == kvg_backend_cpu) kvg__cpu_maybe_submit(api);
+    if (kvg__cpu_front(api)) kvg__cpu_maybe_submit(api);
     KVG_TRY(kvg__api_push_scope_kind(api, kvg__scope_kind_path));
 
     mems_bump_reset(&api->path_arena);
@@ -5682,6 +6377,7 @@ static void kvg__encoder_extend_path_bounds(
         kvg_bounds_inflate_in_place(&local, (kvg_point){ pad, pad });
     }
     kvg_bounds_transform_in_place(&local, transform);
+    local = kvg__api_bounds_onto_target(kvg_get_api(), encoder, local);
     // a pixel each side for antialiasing
     kvg_bounds_inflate_in_place(&local, (kvg_point){ 1.0f, 1.0f });
     kvg_bounds_extend_point_in_place(&encoder->bounds, local.min);
@@ -6834,12 +7530,84 @@ static kvg_result kvg__encoder_push_stroke_style(
     return kvg_ok;
 }
 
+static kvg_bool kvg__projection_equal(const kvg__projection * const a, const kvg__projection * const b)
+{
+    return KVG_MEMCMP(a, b, sizeof(kvg__projection)) == 0;
+}
+
+// a list's projections up to n (none before its first)
+static kvg_result kvg__projections_fill(kvg__projections * const list, mems_allocator * const allocator, const kvg_size n)
+{
+    while (list->len < n)
+    {
+        kvg__projection * const none = kvg__projections_append_alloc(list, allocator);
+        if (none == KVG_NULL) return kvg_alloc;
+        KVG_MEMSET(none, 0, sizeof(*none));
+    }
+    return kvg_ok;
+}
+
+// the last projection pushed beside items_n items (none without any)
+static kvg__projection kvg__projections_last(const kvg__projections * const list, const kvg_size items_n)
+{
+    kvg__projection p;
+    KVG_MEMSET(&p, 0, sizeof(p));
+    if (items_n > 0u && list->len == items_n) p = *kvg__projections_get(list, items_n - 1u);
+    return p;
+}
+
+static kvg__projection kvg__encoder_projection(const kvg_encoder * encoder);
+static kvg__projection kvg__projection_inverse(const kvg__projection * projection);
+static kvg_bool kvg__encoder_projecting(const kvg_encoder * encoder);
+
+// a transform with the projection of what's drawn now, unless they're the
+// last ones; a frame's first projection fills in none before it
+KVG_NOINLINE kvg_result kvg__encoder_push_projected_transform(
+    kvg_encoder * const encoder,
+    const kvg_transform * const transform,
+    kvg_bool * const pushed
+)
+{
+    const kvg__projection projection = kvg__encoder_projection(encoder);
+    const kvg_transform * const last_transform = kvg__transforms_get_last(&encoder->transforms);
+    kvg__encoder_projections * const projected = kvg__encoder_projections_of(encoder);
+    if (projected == KVG_NULL) return kvg_alloc;
+    const kvg__projection last_projection = kvg__projections_last(&projected->transforms, encoder->transforms.len);
+    if (
+        last_transform != KVG_NULL &&
+        kvg_transform_equal(last_transform, transform) &&
+        kvg__projection_equal(&last_projection, &projection)
+    )
+    {
+        *pushed = kvg_false;
+        return kvg_ok;
+    }
+
+    if (projection.w_min > 0.0f || projected->transforms.len > 0u)
+    {
+        KVG_TRY(kvg__projections_fill(&projected->transforms, &encoder->allocator, encoder->transforms.len));
+        kvg__projection * const add = kvg__projections_append_alloc(&projected->transforms, &encoder->allocator);
+        if (add == KVG_NULL) return kvg_alloc;
+        *add = projection;
+    }
+    kvg_transform * const add_transform = kvg__transforms_append_alloc(&encoder->transforms, &encoder->allocator);
+    if (add_transform == KVG_NULL) return kvg_alloc;
+
+    *add_transform = *transform;
+    *pushed = kvg_true;
+
+    return kvg_ok;
+}
+
+// a transform pushed unless it's the last one (in a frame with projections,
+// with the projection of what's drawn now)
 static kvg_result kvg__encoder_push_transform(
     kvg_encoder * const encoder,
     const kvg_transform * const transform,
     kvg_bool * const pushed
 )
 {
+    if (encoder->projections_used) return kvg__encoder_push_projected_transform(encoder, transform, pushed);
     const kvg_transform * const last_transform = kvg__transforms_get_last(&encoder->transforms);
     if (
         last_transform != KVG_NULL &&
@@ -6890,6 +7658,46 @@ static kvg_result kvg__encoder_push_path(
     return kvg_ok;
 }
 
+// a brush transform with (beside it) the inverse of the projection of
+// what's drawn now (target pixels to the plane), unless they're the last ones
+KVG_NOINLINE kvg_result kvg__encoder_push_projected_brush_transform(
+    kvg_encoder * const encoder,
+    const kvg_transform * const transform,
+    kvg_bool * const pushed
+)
+{
+    const kvg__projection drawn = kvg__encoder_projection(encoder);
+    const kvg__projection projection = kvg__projection_inverse(&drawn);
+    const kvg_transform * const last_transform = kvg__transforms_get_last(&encoder->brush_transforms);
+    kvg__encoder_projections * const projected = kvg__encoder_projections_of(encoder);
+    if (projected == KVG_NULL) return kvg_alloc;
+    const kvg__projection last_projection = kvg__projections_last(&projected->brushes, encoder->brush_transforms.len);
+    if (
+        last_transform != KVG_NULL &&
+        kvg_transform_equal(last_transform, transform) &&
+        kvg__projection_equal(&last_projection, &projection)
+    )
+    {
+        *pushed = kvg_false;
+        return kvg_ok;
+    }
+
+    if (projection.w_min > 0.0f || projected->brushes.len > 0u)
+    {
+        KVG_TRY(kvg__projections_fill(&projected->brushes, &encoder->allocator, encoder->brush_transforms.len));
+        kvg__projection * const add = kvg__projections_append_alloc(&projected->brushes, &encoder->allocator);
+        if (add == KVG_NULL) return kvg_alloc;
+        *add = projection;
+    }
+    kvg_transform * const add_transform = kvg__transforms_append_alloc(&encoder->brush_transforms, &encoder->allocator);
+    if (add_transform == KVG_NULL) return kvg_alloc;
+
+    *add_transform = *transform;
+    *pushed = kvg_true;
+
+    return kvg_ok;
+}
+
 static kvg_result kvg__encoder_push_brush_transform(
     kvg_encoder * const encoder,
     const kvg_transform * transform,
@@ -6898,6 +7706,7 @@ static kvg_result kvg__encoder_push_brush_transform(
 {
     if (transform == KVG_NULL) transform = &(kvg_transform)KVG_IDENTITY;
 
+    if (encoder->projections_used) return kvg__encoder_push_projected_brush_transform(encoder, transform, pushed);
     const kvg_transform * const last_transform = kvg__transforms_get_last(&encoder->brush_transforms);
     if (
         last_transform != KVG_NULL &&
@@ -7154,13 +7963,18 @@ static kvg_result kvg__scheduler_append(
     return kvg_ok;
 }
 
+static kvg_result kvg__scheduler_merge(const kvg_encoder * encoder, const mems_allocator * allocator, kvg__pass ** order, hwds_size * n);
+static kvg_result kvg__scheduler_order(kvg__passes * segments, const mems_allocator * allocator, kvg__pass * order, hwds_size n);
+
 // The frame's passes: coarse ranges (adjacent ones joined while they share
 // a target and a texture), and between them fast runs split where spans or
 // targets change; then each pass's last draw and coarse index (in draw
-// order), and the passes put in execution order (kvg__target_rank).
+// order), and the passes put in execution order (kvg__target_rank, then
+// merged passes: kvg__scheduler_merge).
 // kvg_error: a coarse range would bind two external textures.
 // force_coarse (tests): every run is a coarse pass.
 static kvg_result kvg__scheduler_build(
+    const kvg_encoder * const encoder,
     kvg__scheduler * const scheduler,
     const mems_allocator * const allocator,
     const kvg_u32 draws_n,
@@ -7263,19 +8077,60 @@ static kvg_result kvg__scheduler_build(
         order[i].k = order[i].coarse ? k++ : 0u;
     }
 
-    // execution order (stable)
+    // execution order: by target, then merged pass, then draw order
+    kvg__pass * order_out = order;
+    hwds_size n_out = n;
+    KVG_TRY(kvg__scheduler_merge(encoder, allocator, &order_out, &n_out));
+    KVG_TRY(kvg__scheduler_order(segments, allocator, order_out, n_out));
+    return kvg_ok;
+}
+
+// the passes in execution order: by target, then merged pass, then draw order
+static kvg_result kvg__scheduler_order(kvg__passes * const segments, const mems_allocator * const allocator, kvg__pass * const order, const hwds_size n)
+{
     for (hwds_size i = 1; i < n; i++)
     {
         const kvg__pass pass = order[i];
         hwds_size j = i;
-        while (j > 0 && kvg__target_rank(order[j - 1u].target) > kvg__target_rank(pass.target))
+        while (j > 0 && (
+            kvg__target_rank(order[j - 1u].target) > kvg__target_rank(pass.target) ||
+            (kvg__target_rank(order[j - 1u].target) == kvg__target_rank(pass.target) && order[j - 1u].group > pass.group)
+        ))
         {
             order[j] = order[j - 1u];
             j--;
         }
         order[j] = pass;
     }
-    for (hwds_size i = 0; i < n; i++) *kvg__passes_get(segments, i) = order[i];
+    // coarse indices in run order (a fine pass's coarse draws together), and
+    // fine passes: a merged pass's coarse ranges, split where the texture or
+    // target changes, or a capture ends one
+    kvg_u32 k = 0u;
+    kvg_u32 fine = 0u;
+    const kvg__pass * last = KVG_NULL;
+    for (hwds_size i = 0; i < n; i++)
+    {
+        kvg__pass * const pass = &order[i];
+        pass->fine_first = kvg_false;
+        if (!pass->coarse) continue;
+        pass->k = k++;
+        const kvg_bool joins = last != KVG_NULL && last->group == pass->group && last->texture == pass->texture &&
+            last->target == pass->target && last->backdrop == 0u && pass->backdrop == 0u && !pass->continues;
+        if (!joins)
+        {
+            if (last != KVG_NULL) fine++;
+            pass->fine_first = kvg_true;
+        }
+        pass->fine = fine;
+        last = pass;
+    }
+    kvg__passes_reset(segments);
+    for (hwds_size i = 0; i < n; i++)
+    {
+        kvg__pass * const pass = kvg__passes_append_alloc(segments, allocator);
+        if (pass == KVG_NULL) return kvg_alloc;
+        *pass = order[i];
+    }
     return kvg_ok;
 }
 
@@ -7406,6 +8261,243 @@ static kvg_result kvg__encoder_push_draw(
 }
 
 #define KVG__TRIM_NONE ((kvg__bbox){ -0x40000000, -0x40000000, 0x40000000, 0x40000000 })
+
+__host__ __device__ static kvg_bool kvg__coverage_is_analytic(const unsigned kind);
+__host__ __device__ static kvg_u32 kvg__coverage_tag_data_size(const kvg__coverage_tag tag);
+__host__ __device__ static kvg_bool kvg__compose_destructive(const unsigned compose);
+
+// segments merged at most, and what they're split into (beyond, the passes
+// keep draw order: a placement is a test against each placed before it)
+#define KVG__MERGE_SEGMENTS_MAX 1024u
+#define KVG__MERGE_PIECES_MAX 4096u
+
+// a draw's box on its target: its trim (the clips open at it), within its
+// coverage record's bounds when it's analytic (data: its record's offset). A
+// placeholder draws nothing; a layer's begin or end only its contents
+// (theirs count) unless it's a clip, filtered, a backdrop's, or its compose
+// reaches past them.
+static kvg__bbox kvg__merge_draw_box(const kvg_encoder * const encoder, const kvg_u32 draw, const kvg__coverage_tag tag, const kvg_size data, const kvg__bbox trim)
+{
+    const kvg__draw_tag d = *kvg__draw_tags_get(&encoder->draw_tags, draw);
+    const kvg_u32 kind = d & kvg__draw_tag_kind_mask;
+    // (a placeholder draws nothing)
+    if (kind == kvg__draw_tag_none) return (kvg__bbox){ 0, 0, 0, 0 };
+    if ((kind == kvg__draw_tag_begin_layer || kind == kvg__draw_tag_end_layer) &&
+        (d & (kvg__draw_tag_clip | kvg__draw_tag_filter | kvg__draw_tag_backdrop)) == 0u &&
+        !kvg__compose_destructive((d & kvg__draw_tag_compose_mask) >> kvg__draw_tag_compose_shift))
+    {
+        return (kvg__bbox){ 0, 0, 0, 0 };
+    }
+    kvg__bbox b = trim;
+    if ((tag & kvg__coverage_tag_previous) == 0u && kvg__coverage_is_analytic(tag & kvg__coverage_tag_kind_mask) && data < encoder->coverage_data.len)
+    {
+        const koi_u32_4 w = *kvg__brush_data_get(&encoder->coverage_data, data);
+        b.x0 = KVG_MAX(b.x0, (kvg_i32)fmaxf(floorf(koi_u32_as_f32(w.x)), -1073741824.0f));
+        b.y0 = KVG_MAX(b.y0, (kvg_i32)fmaxf(floorf(koi_u32_as_f32(w.y)), -1073741824.0f));
+        b.x1 = KVG_MIN(b.x1, (kvg_i32)fminf(ceilf(koi_u32_as_f32(w.z)), 1073741824.0f));
+        b.y1 = KVG_MIN(b.y1, (kvg_i32)fminf(ceilf(koi_u32_as_f32(w.w)), 1073741824.0f));
+    }
+    return b;
+}
+
+static kvg_bool kvg__bbox_empty(const kvg__bbox b)
+{
+    return b.x0 >= b.x1 || b.y0 >= b.y1;
+}
+
+static kvg_bool kvg__bbox_overlap(const kvg__bbox a, const kvg__bbox b)
+{
+    return !kvg__bbox_empty(a) && !kvg__bbox_empty(b) && a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
+}
+
+static kvg__bbox kvg__bbox_union(const kvg__bbox a, const kvg__bbox b)
+{
+    if (kvg__bbox_empty(a)) return b;
+    if (kvg__bbox_empty(b)) return a;
+    return (kvg__bbox){ KVG_MIN(a.x0, b.x0), KVG_MIN(a.y0, b.y0), KVG_MAX(a.x1, b.x1), KVG_MAX(a.y1, b.y1) };
+}
+
+// What a piece reaches: its box on the target, and while all it draws is
+// on one plane (key: its projection), its box there too (planar)
+typedef struct kvg__merge_shape
+{
+    kvg__bbox box;
+    kvg_bounds plane;
+    const void * key;
+    kvg_bool planar;
+} kvg__merge_shape;
+
+static kvg__merge_shape kvg__merge_shape_empty(void)
+{
+    return (kvg__merge_shape){ .box = { 0, 0, 0, 0 }, .plane = { { INFINITY, INFINITY }, { -INFINITY, -INFINITY } }, .key = KVG_NULL, .planar = kvg_true };
+}
+
+// a draw's added: its box on the target, and on its plane when it has one
+static void kvg__merge_shape_add(kvg__merge_shape * const shape, const kvg__bbox b, const kvg__plane_box * const plane)
+{
+    shape->box = kvg__bbox_union(shape->box, b);
+    if (plane == KVG_NULL)
+    {
+        if (!kvg__bbox_empty(b)) shape->planar = kvg_false;
+        return;
+    }
+    if (shape->key != KVG_NULL && shape->key != plane->key) shape->planar = kvg_false;
+    shape->key = plane->key;
+    kvg_bounds_extend_in_place(&shape->plane, &plane->box);
+}
+
+// whether two shapes overlap: on their plane when they're both on one, else
+// on the target
+static kvg_bool kvg__merge_overlap(const kvg__merge_shape * const a, const kvg__merge_shape * const b)
+{
+    if (a->planar && b->planar && a->key != KVG_NULL && a->key == b->key)
+    {
+        return a->plane.min.x < b->plane.max.x && b->plane.min.x < a->plane.max.x &&
+            a->plane.min.y < b->plane.max.y && b->plane.min.y < a->plane.max.y;
+    }
+    return kvg__bbox_overlap(a->box, b->box);
+}
+
+// the merged pass a shape can run in: the earliest of its kind on its target
+// at or after the last that overlaps it (pinned: after every one), else a
+// new one
+static kvg_u32 kvg__merge_place(
+    const kvg__pass * const placed, const kvg__merge_shape * const shapes, const hwds_size placed_n, kvg_u32 * const groups_n,
+    const kvg__merge_shape * const shape, const kvg_u32 target, const kvg_bool coarse, const kvg_bool pinned
+)
+{
+    kvg_i32 after = -1;
+    for (hwds_size j = 0; j < placed_n; j++)
+    {
+        if (placed[j].target != target || (kvg_i32)placed[j].group <= after) continue;
+        if (pinned || kvg__merge_overlap(shape, &shapes[j])) after = (kvg_i32)placed[j].group;
+    }
+    kvg_u32 group = *groups_n;
+    for (hwds_size j = 0; j < placed_n; j++)
+    {
+        if (placed[j].target == target && placed[j].coarse == coarse && (kvg_i32)placed[j].group >= after && placed[j].group < group) group = placed[j].group;
+    }
+    if (group == *groups_n) (*groups_n)++;
+    return group;
+}
+
+// Segments (draw order, kvg__scheduler_build's) merged into passes. Draw
+// order matters only where draws overlap, so a coarse range joins the
+// earliest merged pass of its kind on its target that nothing in a later one
+// overlaps, or starts one; a fast run's draws each do, the run split where
+// they part (a frame of clipped panels a few passes, not two a panel).
+// Shapes: kvg__merge_draw_box's, and on a plane its box there (tilted shapes'
+// boxes on the target overlap where they don't); a coarse range's its
+// draws' outside its clips (a clip bounds what's in it); a path outside any
+// clip reaches everywhere. A texture split's coarse ranges (continues:
+// layers open across them), and a capture's, stay put. *order and *n: the
+// pieces, each with its group.
+static kvg_result kvg__scheduler_merge(
+    const kvg_encoder * const encoder,
+    const mems_allocator * const allocator,
+    kvg__pass ** const order,
+    hwds_size * const n
+)
+{
+    kvg__pass * const in = *order;
+    const hwds_size in_n = *n;
+    for (hwds_size i = 0; i < in_n; i++) in[i].group = (kvg_u32)i;
+    if (in_n < 2u || in_n > KVG__MERGE_SEGMENTS_MAX) return kvg_ok;
+    kvg__pass * const out = (kvg__pass *)mems_allocator_alloc(allocator, KVG_ALIGNOF(kvg__pass), KVG__MERGE_PIECES_MAX * sizeof(kvg__pass));
+    kvg__merge_shape * const shapes = (kvg__merge_shape *)mems_allocator_alloc(allocator, KVG_ALIGNOF(kvg__merge_shape), KVG__MERGE_PIECES_MAX * sizeof(kvg__merge_shape));
+    if (out == KVG_NULL || shapes == KVG_NULL) return kvg_alloc;
+    const kvg__plane_boxes * const planes = encoder->projected != KVG_NULL ? &encoder->projected->planes : KVG_NULL;
+    hwds_size plane_i = 0;
+
+    kvg__bbox trim = KVG__TRIM_NONE;
+    hwds_size trims = 0;
+    kvg_size data = 0;
+    kvg_u32 d = 0;
+    hwds_size out_n = 0;
+    kvg_u32 groups_n = 0u;
+    for (hwds_size i = 0; i < in_n; i++)
+    {
+        const kvg__pass segment = in[i];
+        const kvg_bool pinned = segment.continues || segment.backdrop != 0u || (i + 1u < in_n && in[i + 1u].continues);
+        kvg__merge_shape shape = kvg__merge_shape_empty();
+        kvg_bool open = kvg_false;
+        // (the draws not in a piece yet, from here; a coarse range's layers
+        // open in it, a bit each that's a clip)
+        kvg_u32 piece_first = segment.first;
+        kvg_u32 depth = 0u;
+        kvg_u64 clips = 0u;
+        for (; d < segment.last; d++)
+        {
+            while (trims < encoder->trims.len && kvg__trim_runs_get(&encoder->trims, trims)->draw <= d) trim = kvg__trim_runs_get(&encoder->trims, trims++)->box;
+            const kvg__coverage_tag tag = *kvg__coverage_tags_get(&encoder->coverage_tags, d);
+            const kvg__bbox b = kvg__merge_draw_box(encoder, d, tag, data, trim);
+            if ((tag & kvg__coverage_tag_previous) == 0u) data += kvg__coverage_tag_data_size(tag);
+            while (planes != KVG_NULL && plane_i < planes->len && kvg__plane_boxes_get(planes, plane_i)->draw < d) plane_i++;
+            const kvg__plane_box * const plane = planes != KVG_NULL && plane_i < planes->len && kvg__plane_boxes_get(planes, plane_i)->draw == d ?
+                kvg__plane_boxes_get(planes, plane_i) : KVG_NULL;
+            if (segment.coarse || pinned)
+            {
+                const kvg__draw_tag dt = *kvg__draw_tags_get(&encoder->draw_tags, d);
+                const kvg_u32 kind = dt & kvg__draw_tag_kind_mask;
+                const kvg_bool is_clip = (dt & kvg__draw_tag_clip) != 0u;
+                const kvg_bool in_clip = (clips & (depth >= 64u ? ~(kvg_u64)0u : (((kvg_u64)1u << depth) - 1u))) != 0u;
+                if (kind == kvg__draw_tag_begin_layer)
+                {
+                    if (!in_clip) kvg__merge_shape_add(&shape, b, plane);
+                    if (is_clip && depth < 64u) clips |= (kvg_u64)1u << depth;
+                    depth++;
+                }
+                else if (kind == kvg__draw_tag_end_layer)
+                {
+                    if (depth > 0u) depth--;
+                    if (depth < 64u) clips &= ~((kvg_u64)1u << depth);
+                    // (a clip's end: in its begin's bounds)
+                    const kvg_bool still = (clips & (depth >= 64u ? ~(kvg_u64)0u : (((kvg_u64)1u << depth) - 1u))) != 0u;
+                    if (!is_clip && !still) kvg__merge_shape_add(&shape, b, plane);
+                }
+                else if (!in_clip) kvg__merge_shape_add(&shape, b, plane);
+                continue;
+            }
+            // a fast draw: in the open piece's pass, or a new piece (one
+            // drawing nothing goes with the draws around it)
+            if (kvg__bbox_empty(b)) continue;
+            if (out_n == KVG__MERGE_PIECES_MAX) return kvg_ok;
+            kvg__merge_shape one = kvg__merge_shape_empty();
+            kvg__merge_shape_add(&one, b, plane);
+            const kvg_u32 group = kvg__merge_place(out, shapes, out_n, &groups_n, &one, segment.target, kvg_false, kvg_false);
+            if (open && group == out[out_n - 1u].group)
+            {
+                kvg__merge_shape_add(&shapes[out_n - 1u], b, plane);
+                continue;
+            }
+            if (open)
+            {
+                out[out_n - 1u].last = d;
+                piece_first = d;
+            }
+            out[out_n] = segment;
+            out[out_n].first = piece_first;
+            out[out_n].group = group;
+            shapes[out_n] = one;
+            out_n++;
+            open = kvg_true;
+        }
+        if (open)
+        {
+            out[out_n - 1u].last = segment.last;
+            continue;
+        }
+        if (out_n == KVG__MERGE_PIECES_MAX) return kvg_ok;
+        if (pinned) shape = (kvg__merge_shape){ .box = KVG__TRIM_NONE, .plane = shape.plane, .key = KVG_NULL, .planar = kvg_false };
+        out[out_n] = segment;
+        out[out_n].group = kvg__merge_place(out, shapes, out_n, &groups_n, &shape, segment.target, segment.coarse, pinned);
+        shapes[out_n] = shape;
+        out_n++;
+    }
+    *order = out;
+    *n = out_n;
+    return kvg_ok;
+}
 
 // the trim draws in the innermost open layer have (none: KVG__TRIM_NONE)
 static kvg__bbox kvg__encoder_trim(const kvg_encoder * const encoder)
@@ -8558,12 +9650,12 @@ KVG_EXPORT kvg_result kvg_upload_image(
 
     kvg__atlas_allocation * const allocation = kvg__atlas_get_allocation(&api->atlas, image_id);
     KVG_ENSURE_GUARD(api, kvg_error, allocation != KVG_NULL);
-    if (api->backend == kvg_backend_cpu)
+    if (kvg__cpu_front(api))
     {
         allocation->is_opaque = kvg__cpu_upload_image(&api->cpu, (kvg_u32)allocation->layer,
             (kvg_u32)allocation->rect.x, (kvg_u32)allocation->rect.y,
             (kvg_u32)allocation->rect.width, (kvg_u32)allocation->rect.height, format, pixels);
-        return kvg_ok;
+        if (api->backend == kvg_backend_cpu) return kvg_ok;
     }
     if (!api->device.active) return kvg_ok;
 
@@ -8617,7 +9709,7 @@ KVG_EXPORT kvg_result kvg_create_mask(
     kvg_api * const api = kvg_get_api();
     KVG_GUARD(api);
 
-    KVG_TRY_GUARD(api, kvg__atlas_allocate(&api->masks, width, height, out_id));
+    KVG_TRY_GUARD(api, kvg__mask_atlas_allocate(api, width, height, out_id));
 
     return kvg_ok;
 }
@@ -8630,7 +9722,7 @@ KVG_EXPORT kvg_result kvg_upload_mask(const kvg_u32 mask_id, const kvg_u8 * cons
 
     const kvg__atlas_allocation * const allocation = kvg__atlas_get_allocation(&api->masks, mask_id);
     KVG_ENSURE_GUARD(api, kvg_error, allocation != KVG_NULL);
-    if (api->backend == kvg_backend_cpu)
+    if (kvg__cpu_front(api))
     {
         float * const masks = (float *)api->cpu.textures.masks;
         for (kvg_u32 y = 0; y < (kvg_u32)allocation->rect.height; y++)
@@ -8641,7 +9733,7 @@ KVG_EXPORT kvg_result kvg_upload_mask(const kvg_u32 mask_id, const kvg_u8 * cons
                     (float)coverage[(kvg_size)y * allocation->rect.width + x] / 255.0f;
             }
         }
-        return kvg_ok;
+        if (api->backend == kvg_backend_cpu) return kvg_ok;
     }
     if (!api->device.active) return kvg_ok;
 
@@ -9124,6 +10216,7 @@ KVG_EXPORT kvg_result kvg_create_texture_brush(
     KVG_GUARD(api);
     KVG_ASSERT(kvg__api_get_state() != kvg__api_state_init);
 
+    // (hybrid: the device's texture, and the CPU's pixels if it has them)
     const kvg_bool cpu = api->backend == kvg_backend_cpu;
     KVG_ENSURE_GUARD(api, kvg_error, cpu ? texture->cpu != KVG_NULL && texture->cpu->pixels != KVG_NULL : texture->texture != KVG_NULL);
     KVG_ENSURE_GUARD(api, kvg_error, texture->layer <= 0xffu);
@@ -9184,8 +10277,15 @@ KVG_EXPORT kvg_result kvg_create_texture_brush(
         &index, &record
     ));
     record->is_opaque = texture->is_opaque;
-    // the span's texture: on the CPU backend, its kvg_cpu_texture
+    // the span's texture: on the CPU backend, its kvg_cpu_texture; hybrid,
+    // both (a kvg__hybrid_texture)
     record->texture = cpu ? (koi_texture *)(const void *)texture->cpu : texture->texture;
+    if (api->backend == kvg_backend_hybrid)
+    {
+        const kvg__hybrid_texture * const both = kvg__hybrid_texture_of(api, texture->cpu, texture->texture);
+        KVG_ENSURE_GUARD(api, kvg_alloc, both != KVG_NULL);
+        record->texture = (koi_texture *)(const void *)both;
+    }
 
     *brush = (kvg_brush){
         .kind = kvg_brush_kind_index,
@@ -9307,6 +10407,31 @@ __host__ __device__ static kvg__path_monoid kvg__path_monoid_from_word(
 #define KOI_ALGO_WORKGROUP_SIZE KVG__PATH_TAG_SCAN_WG
 #include "koi_algo.h"
 
+// kvg__path_tag_prefix_tag_monoid and _inclusive with the word monoids in
+// the scene's arena (flatten's; see kvg__flatten)
+__host__ __device__ static kvg__path_monoid kvg__path_tag_monoid_before(
+    const unsigned * const tag_words,
+    __arena__ const kvg__path_monoid * const word_monoids,
+    const unsigned tag_i
+)
+{
+    const unsigned word_i = tag_i >> 2u;
+    const unsigned below = (1u << ((tag_i & 3u) * 8u)) - 1u;
+    return kvg__path_monoid_combine(word_monoids[word_i], kvg__path_monoid_from_word(tag_words[word_i] & below, word_i));
+}
+
+__host__ __device__ static kvg__path_monoid kvg__path_tag_monoid_through(
+    const unsigned * const tag_words,
+    __arena__ const kvg__path_monoid * const word_monoids,
+    const unsigned tag_i
+)
+{
+    const unsigned word_i = tag_i >> 2u;
+    // 0xff, 0xffff, 0xffffff, 0xffffffff without shifting by 32
+    const unsigned through = 0xffffffffu >> ((3u - (tag_i & 3u)) * 8u);
+    return kvg__path_monoid_combine(word_monoids[word_i], kvg__path_monoid_from_word(tag_words[word_i] & through, word_i));
+}
+
 static kvg_u32 kvg__path_tag_scan_groups_n(const kvg_size tags_n)
 {
     return kvg__path_tag_prefix_groups_n(kvg__path_tag_prefix_tag_words_n((unsigned)tags_n));
@@ -9354,11 +10479,12 @@ static kvg_result kvg__path_tag_scan_launch(
 #define KVG__COVERAGE_DATA_SIZES ( \
     (0u << (4u * kvg__coverage_tag_none)) | \
     (0u << (4u * kvg__coverage_tag_path)) | \
-    (9u << (4u * kvg__coverage_tag_blur)) | \
+    (11u << (4u * kvg__coverage_tag_blur)) | \
     (4u << (4u * kvg__coverage_tag_mask)) | \
     (6u << (4u * kvg__coverage_tag_wind)) | \
     (4u << (4u * kvg__coverage_tag_rectangle)) | \
-    (2u << (4u * kvg__coverage_tag_masks)))
+    (2u << (4u * kvg__coverage_tag_masks)) | \
+    (2u << (4u * kvg__coverage_tag_winds)))
 
 __host__ __device__ static kvg_u32 kvg__coverage_tag_data_size(const kvg__coverage_tag tag)
 {
@@ -9856,6 +10982,10 @@ typedef enum kvg__espc_robust_enum
     kvg__espc_robust_low_dist = 2,
 } kvg__espc_robust_enum;
 
+// A coverage entry's lines as they're written: their bounds, and under a
+// projection (w_min > 0, kvg__projection) its h, w_min and box, the lines
+// written in the plane's space and each mapped onto the target as it's
+// written (kvg__line_write)
 typedef struct kvg__line_sink
 {
     unsigned capacity;
@@ -9864,6 +10994,9 @@ typedef struct kvg__line_sink
     float y0;
     float x1;
     float y1;
+    float w_min;
+    float h[9];
+    float box[4];
 } kvg__line_sink;
 
 __host__ __device__ static kvg_transform kvg__transform_identity(void)
@@ -10142,7 +11275,7 @@ __host__ __device__ static kvg__point_deriv kvg__eval_cubic_and_deriv(const kvg_
     return (kvg__point_deriv){ p, q };
 }
 
-__host__ __device__ static unsigned kvg__lines_alloc(
+__host__ __device__ static unsigned kvg__lines_reserve(
     _Atomic unsigned * const bump,
     kvg__line_sink * const sink,
     const unsigned n
@@ -10156,7 +11289,18 @@ __host__ __device__ static unsigned kvg__lines_alloc(
     return line_i;
 }
 
-__host__ __device__ static void kvg__line_write(
+// n lines' room (under a projection none: each line its own, as it's
+// mapped)
+__host__ __device__ static unsigned kvg__lines_alloc(
+    _Atomic unsigned * const bump,
+    kvg__line_sink * const sink,
+    const unsigned n
+)
+{
+    return sink->w_min > 0.0f ? 0u : kvg__lines_reserve(bump, sink, n);
+}
+
+__host__ __device__ static void kvg__line_put(
     kvg__line * const lines,
     kvg__line_sink * const sink,
     const unsigned line_i,
@@ -10187,7 +11331,221 @@ __host__ __device__ static kvg__line_sink kvg__line_sink_make(const unsigned cap
     sink.y0 = KVG__BBOX_LIMIT;
     sink.x1 = -KVG__BBOX_LIMIT;
     sink.y1 = -KVG__BBOX_LIMIT;
+    sink.w_min = 0.0f;
+    for (unsigned i = 0u; i < 9u; i++) sink.h[i] = 0.0f;
+    for (unsigned i = 0u; i < 4u; i++) sink.box[i] = 0.0f;
     return sink;
+}
+
+// the sink's lines under a projection (none when its w_min is 0)
+__host__ __device__ static void kvg__line_sink_project(kvg__line_sink * const sink, const kvg__projection p)
+{
+    sink->w_min = p.w_min;
+    for (unsigned i = 0u; i < 9u; i++) sink->h[i] = p.h[i];
+    for (unsigned i = 0u; i < 4u; i++) sink->box[i] = p.box[i];
+}
+
+__host__ __device__ static float kvg__projected_w(const kvg__line_sink * const s, const koi_f32_2 q)
+{
+    return s->h[6] * q.x + s->h[7] * q.y + s->h[8];
+}
+
+// q past w_min moved onto it, along the plane's normal to it: a retraction,
+// so a closed path stays closed and winds the same around what's in front
+__host__ __device__ static koi_f32_2 kvg__projected_near(const kvg__line_sink * const s, const koi_f32_2 q)
+{
+    const float d = kvg__projected_w(s, q) - s->w_min;
+    const float nn = s->h[6] * s->h[6] + s->h[7] * s->h[7];
+    if (!(d < 0.0f) || !(nn > 0.0f)) return q;
+    return koi_f32_2_make(q.x - d * s->h[6] / nn, q.y - d * s->h[7] / nn);
+}
+
+// one of the box's sides at h·q (x, y, w): at least 0 on its inside
+__host__ __device__ static float kvg__projected_side(const kvg__line_sink * const s, const koi_f32_4 p, const unsigned side)
+{
+    if (side == 0u) return p.x - s->box[0] * p.z;
+    if (side == 1u) return s->box[2] * p.z - p.x;
+    if (side == 2u) return p.y - s->box[1] * p.z;
+    return s->box[3] * p.z - p.y;
+}
+
+__host__ __device__ static koi_f32_4 kvg__projected_xyw(const kvg__line_sink * const s, const koi_f32_2 q)
+{
+    return koi_f32_4_make(
+        s->h[0] * q.x + s->h[1] * q.y + s->h[2],
+        s->h[3] * q.x + s->h[4] * q.y + s->h[5],
+        fmaxf(kvg__projected_w(s, q), s->w_min),
+        0.0f
+    );
+}
+
+// a point in front of w_min onto the target, kept in the box
+__host__ __device__ static koi_f32_2 kvg__projected_point(const kvg__line_sink * const s, const koi_f32_2 q)
+{
+    const koi_f32_4 p = kvg__projected_xyw(s, q);
+    return koi_f32_2_make(
+        fminf(fmaxf(p.x / p.z, s->box[0]), s->box[2]),
+        fminf(fmaxf(p.y / p.z, s->box[1]), s->box[3])
+    );
+}
+
+// A point of the plane and where it lands on the target (under a
+// projection; else the point itself). A point the lines of a shape share
+// is mapped once, where it's made, and its landing handed to each of them:
+// mapped again elsewhere, a device's arithmetic can land it an ulp away,
+// and the shape leaks there (a streak along a tile row). In 2D, the same
+// goes for transformed points.
+typedef struct kvg__mapped
+{
+    koi_f32_2 p;
+    koi_f32_2 m;
+} kvg__mapped;
+
+__host__ __device__ static kvg__mapped kvg__map(const kvg__line_sink * const s, const koi_f32_2 p)
+{
+    kvg__mapped out;
+    out.p = p;
+    out.m = s->w_min > 0.0f ? kvg__projected_point(s, kvg__projected_near(s, p)) : p;
+    return out;
+}
+
+// a point and its landing, mapped where it was made (stored)
+__host__ __device__ static kvg__mapped kvg__mapped_make(const koi_f32_2 p, const koi_f32_2 m)
+{
+    kvg__mapped out;
+    out.p = p;
+    out.m = m;
+    return out;
+}
+
+__host__ __device__ static void kvg__projected_put(
+    kvg__line * const lines,
+    _Atomic unsigned * const bump,
+    kvg__line_sink * const sink,
+    const koi_f32_2 p0,
+    const koi_f32_2 p1
+)
+{
+    if (kvg__f2_equal(p0, p1)) return;
+    kvg__line_put(lines, sink, kvg__lines_reserve(bump, sink, 1u), p0, p1);
+}
+
+// a segment in front of w_min onto the target (its ends da and db): split
+// where it crosses the box's sides, each piece's ends kept in the box. A
+// piece is past the same sides throughout, so it stays a line.
+__host__ __device__ static void kvg__projected_segment(
+    kvg__line * const lines,
+    _Atomic unsigned * const bump,
+    kvg__line_sink * const sink,
+    const koi_f32_2 a,
+    const koi_f32_2 b,
+    const koi_f32_2 da,
+    const koi_f32_2 db
+)
+{
+    const koi_f32_4 pa = kvg__projected_xyw(sink, a);
+    const koi_f32_4 pb = kvg__projected_xyw(sink, b);
+    float t[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    unsigned n = 0u;
+    for (unsigned side = 0u; side < 4u; side++)
+    {
+        const float fa = kvg__projected_side(sink, pa, side);
+        const float fb = kvg__projected_side(sink, pb, side);
+        if ((fa < 0.0f) == (fb < 0.0f)) continue;
+        const float u = fa / (fa - fb);
+        if (!(u > 0.0f && u < 1.0f)) continue;
+        unsigned at = n;
+        while (at > 0u && t[at - 1u] > u)
+        {
+            t[at] = t[at - 1u];
+            at--;
+        }
+        t[at] = u;
+        n++;
+    }
+    koi_f32_2 p0 = da;
+    for (unsigned i = 0u; i < n; i++)
+    {
+        const koi_f32_2 p1 = kvg__projected_point(sink, koi_f32_2_add(a, koi_f32_2_scale(koi_f32_2_sub(b, a), t[i])));
+        kvg__projected_put(lines, bump, sink, p0, p1);
+        p0 = p1;
+    }
+    kvg__projected_put(lines, bump, sink, p0, db);
+}
+
+// a line of the plane onto the target: what's past w_min moved onto it,
+// then kept in the box. Its ends land where they were mapped (kvg__map),
+// so neighbors meet exactly; a point it makes (where it crosses w_min) is
+// mapped once for both its pieces.
+__host__ __device__ static void kvg__projected_line(
+    kvg__line * const lines,
+    _Atomic unsigned * const bump,
+    kvg__line_sink * const sink,
+    const kvg__mapped ma,
+    const kvg__mapped mb
+)
+{
+    const koi_f32_2 a = ma.p;
+    const koi_f32_2 b = mb.p;
+    const float wa = kvg__projected_w(sink, a) - sink->w_min;
+    const float wb = kvg__projected_w(sink, b) - sink->w_min;
+    const koi_f32_2 na = kvg__projected_near(sink, a);
+    const koi_f32_2 nb = kvg__projected_near(sink, b);
+    const koi_f32_2 da = ma.m;
+    const koi_f32_2 db = mb.m;
+    if ((wa < 0.0f) != (wb < 0.0f))
+    {
+        const float u = wa / (wa - wb);
+        const koi_f32_2 c = kvg__projected_near(sink, koi_f32_2_add(a, koi_f32_2_scale(koi_f32_2_sub(b, a), u)));
+        const koi_f32_2 dc = kvg__projected_point(sink, c);
+        kvg__projected_segment(lines, bump, sink, na, c, da, dc);
+        kvg__projected_segment(lines, bump, sink, c, nb, dc, db);
+        return;
+    }
+    kvg__projected_segment(lines, bump, sink, na, nb, da, db);
+}
+
+// a line (at line_i, from kvg__lines_alloc), or under a projection one of
+// the plane mapped onto the target
+__host__ __device__ static void kvg__line_write(
+    kvg__line * const lines,
+    _Atomic unsigned * const bump,
+    kvg__line_sink * const sink,
+    const unsigned line_i,
+    const kvg__mapped p0,
+    const kvg__mapped p1
+)
+{
+    if (sink->w_min > 0.0f) kvg__projected_line(lines, bump, sink, p0, p1);
+    else kvg__line_put(lines, sink, line_i, p0.p, p1.p);
+}
+
+// under a projection, the most target pixels a unit of the plane spans at
+// q (its map's largest singular value there), at most 65536; 1 without one
+__host__ __device__ static float kvg__projected_scale_at(const kvg__line_sink * const s, const koi_f32_2 q)
+{
+    if (!(s->w_min > 0.0f)) return 1.0f;
+    const koi_f32_4 p = kvg__projected_xyw(s, q);
+    const float x = p.x / p.z;
+    const float y = p.y / p.z;
+    const float a = (s->h[0] - x * s->h[6]) / p.z;
+    const float b = (s->h[1] - x * s->h[7]) / p.z;
+    const float d = (s->h[3] - y * s->h[6]) / p.z;
+    const float e = (s->h[4] - y * s->h[7]) / p.z;
+    return fminf(0.5f * (
+        koi_f32_2_length(koi_f32_2_make(a + e, d - b)) +
+        koi_f32_2_length(koi_f32_2_make(a - e, d + b))
+    ), 65536.0f);
+}
+
+// the most at c's points (w is least over its hull at one of them)
+__host__ __device__ static float kvg__projected_scale(const kvg__line_sink * const s, const kvg__cubic c)
+{
+    if (!(s->w_min > 0.0f)) return 1.0f;
+    return fmaxf(
+        fmaxf(kvg__projected_scale_at(s, c.p0), kvg__projected_scale_at(s, c.p1)),
+        fmaxf(kvg__projected_scale_at(s, c.p2), kvg__projected_scale_at(s, c.p3))
+    );
 }
 
 __host__ __device__ static int kvg__bbox_coordinate(const float v)
@@ -10259,8 +11617,8 @@ __host__ __device__ static void kvg__flatten_euler(
     const kvg__cubic cubic,
     const kvg_transform local_to_device,
     const float offset,
-    const koi_f32_2 device_start,
-    const koi_f32_2 device_end
+    const kvg__mapped device_start,
+    const kvg__mapped device_end
 )
 {
     kvg__cubic c;
@@ -10272,7 +11630,7 @@ __host__ __device__ static void kvg__flatten_euler(
         c.p1 = kvg__transform_apply(local_to_device, cubic.p1);
         c.p2 = kvg__transform_apply(local_to_device, cubic.p2);
         c.p3 = kvg__transform_apply(local_to_device, cubic.p3);
-        scale = 1.0f;
+        scale = kvg__projected_scale(sink, c);
         transform_lines = kvg_false;
     }
     else
@@ -10283,6 +11641,15 @@ __host__ __device__ static void kvg__flatten_euler(
             koi_f32_2_length(koi_f32_2_make(m.c[0] + m.c[3], m.c[1] - m.c[2])) +
             koi_f32_2_length(koi_f32_2_make(m.c[0] - m.c[3], m.c[1] + m.c[2]))
         );
+        if (sink->w_min > 0.0f)
+        {
+            kvg__cubic d;
+            d.p0 = kvg__transform_apply(m, cubic.p0);
+            d.p1 = kvg__transform_apply(m, cubic.p1);
+            d.p2 = kvg__transform_apply(m, cubic.p2);
+            d.p3 = kvg__transform_apply(m, cubic.p3);
+            scale *= kvg__projected_scale(sink, d);
+        }
         transform_lines = kvg_true;
     }
 
@@ -10298,7 +11665,7 @@ __host__ __device__ static void kvg__flatten_euler(
         last_q = kvg__eval_cubic_and_deriv(c, KVG__DERIV_EPS).deriv;
     }
     float last_t = 0.0f;
-    koi_f32_2 dp0 = device_start;
+    kvg__mapped dp0 = device_start;
 
     for (;;)
     {
@@ -10380,7 +11747,7 @@ __host__ __device__ static void kvg__flatten_euler(
             const unsigned line_i = kvg__lines_alloc(bump, sink, n_u);
             for (unsigned i = 0u; i < n_u; i++)
             {
-                koi_f32_2 dp1;
+                kvg__mapped dp1;
                 if (i + 1u == n_u && t1 == 1.0f)
                 {
                     dp1 = device_end;
@@ -10398,11 +11765,12 @@ __host__ __device__ static void kvg__flatten_euler(
                         s = (inv - b) / a;
                     }
                     const koi_f32_2 lp1 = kvg__es_seg_eval_with_offset(es, s, normalized_offset);
-                    dp1 = transform_lines ? kvg__transform_apply(local_to_device, lp1) : lp1;
+                    dp1 = kvg__map(sink, transform_lines ? kvg__transform_apply(local_to_device, lp1) : lp1);
                 }
 
                 kvg__line_write(
                     lines,
+                    bump,
                     sink,
                     line_i + i,
                     offset >= 0.0f ? dp0 : dp1,
@@ -10429,14 +11797,14 @@ __host__ __device__ static void kvg__flatten_euler(
     }
 }
 
-__host__ __device__ static koi_f32_2 kvg__point_load(const kvg_point * const points, const unsigned i)
+__host__ __device__ static koi_f32_2 kvg__point_load(__arena__ const kvg_point * const points, const unsigned i)
 {
     const kvg_point p = points[i];
     return koi_f32_2_make(p.x, p.y);
 }
 
 __host__ __device__ static kvg__cubic kvg__segment_cubic(
-    const kvg_point * const points,
+    __arena__ const kvg_point * const points,
     const unsigned offset,
     const unsigned seg
 )
@@ -10486,7 +11854,7 @@ __host__ __device__ static koi_f32_2 kvg__stroke_normal(const koi_f32_2 tangent,
 }
 
 __host__ __device__ static koi_f32_2 kvg__segment_start_tangent(
-    const kvg_point * const points,
+    __arena__ const kvg_point * const points,
     const unsigned offset,
     const unsigned seg
 )
@@ -10521,17 +11889,18 @@ __host__ __device__ static void kvg__flatten_arc(
     kvg__line_sink * const sink,
     const koi_f32_2 begin,
     const koi_f32_2 center,
-    const koi_f32_2 device_begin,
-    const koi_f32_2 device_end,
+    const kvg__mapped device_begin,
+    const kvg__mapped device_end,
     const float angle,
     const kvg_transform transform
 )
 {
     const float min_theta = 0.0001f;
     const float tol = KVG__FLATTEN_TOLERANCE;
-    koi_f32_2 p0 = device_begin;
+    kvg__mapped p0 = device_begin;
     koi_f32_2 r = koi_f32_2_sub(begin, center);
-    const float radius = fmaxf(tol, koi_f32_2_length(koi_f32_2_sub(p0, kvg__transform_apply(transform, center))));
+    const koi_f32_2 device_center = kvg__transform_apply(transform, center);
+    const float radius = fmaxf(tol, koi_f32_2_length(koi_f32_2_sub(p0.p, device_center)) * kvg__projected_scale_at(sink, device_center));
     const float theta = fmaxf(min_theta, 2.0f * acosf(1.0f - tol / radius));
 
     // at least one line, so the chord is always drawn
@@ -10544,11 +11913,11 @@ __host__ __device__ static void kvg__flatten_arc(
     for (unsigned i = 0u; i + 1u < n; i++)
     {
         r = koi_f32_2_make(c * r.x + s * r.y, -s * r.x + c * r.y);
-        const koi_f32_2 p1 = kvg__transform_apply(transform, koi_f32_2_add(center, r));
-        kvg__line_write(lines, sink, line_i + i, p0, p1);
+        const kvg__mapped p1 = kvg__map(sink, kvg__transform_apply(transform, koi_f32_2_add(center, r)));
+        kvg__line_write(lines, bump, sink, line_i + i, p0, p1);
         p0 = p1;
     }
-    kvg__line_write(lines, sink, line_i + n - 1u, p0, device_end);
+    kvg__line_write(lines, bump, sink, line_i + n - 1u, p0, device_end);
 }
 
 __host__ __device__ static void kvg__draw_cap(
@@ -10559,8 +11928,8 @@ __host__ __device__ static void kvg__draw_cap(
     const koi_f32_2 point,
     const koi_f32_2 cap0,
     const koi_f32_2 cap1,
-    const koi_f32_2 device_cap0,
-    const koi_f32_2 device_cap1,
+    const kvg__mapped device_cap0,
+    const kvg__mapped device_cap1,
     const koi_f32_2 offset_tangent,
     const kvg_transform transform
 )
@@ -10573,16 +11942,16 @@ __host__ __device__ static void kvg__draw_cap(
 
     if (cap == kvg__style_cap_square)
     {
-        const koi_f32_2 p0 = kvg__transform_apply(transform, koi_f32_2_add(cap0, offset_tangent));
-        const koi_f32_2 p1 = kvg__transform_apply(transform, koi_f32_2_add(cap1, offset_tangent));
+        const kvg__mapped p0 = kvg__map(sink, kvg__transform_apply(transform, koi_f32_2_add(cap0, offset_tangent)));
+        const kvg__mapped p1 = kvg__map(sink, kvg__transform_apply(transform, koi_f32_2_add(cap1, offset_tangent)));
         const unsigned line_i = kvg__lines_alloc(bump, sink, 3u);
-        kvg__line_write(lines, sink, line_i, device_cap0, p0);
-        kvg__line_write(lines, sink, line_i + 1u, p0, p1);
-        kvg__line_write(lines, sink, line_i + 2u, p1, device_cap1);
+        kvg__line_write(lines, bump, sink, line_i, device_cap0, p0);
+        kvg__line_write(lines, bump, sink, line_i + 1u, p0, p1);
+        kvg__line_write(lines, bump, sink, line_i + 2u, p1, device_cap1);
         return;
     }
 
-    kvg__line_write(lines, sink, kvg__lines_alloc(bump, sink, 1u), device_cap0, device_cap1);
+    kvg__line_write(lines, bump, sink, kvg__lines_alloc(bump, sink, 1u), device_cap0, device_cap1);
 }
 
 __host__ __device__ static float kvg__half_to_float(const unsigned h)
@@ -10594,8 +11963,8 @@ __host__ __device__ static float kvg__half_to_float(const unsigned h)
 
 typedef struct kvg__stroke_ends
 {
-    koi_f32_2 front;
-    koi_f32_2 back;
+    kvg__mapped front;
+    kvg__mapped back;
 } kvg__stroke_ends;
 
 __host__ __device__ static void kvg__draw_join(
@@ -10613,10 +11982,10 @@ __host__ __device__ static void kvg__draw_join(
     const kvg_transform transform
 )
 {
-    const koi_f32_2 front0 = prev.front;
-    const koi_f32_2 front1 = next.front;
-    const koi_f32_2 back0 = next.back;
-    const koi_f32_2 back1 = prev.back;
+    const kvg__mapped front0 = prev.front;
+    const kvg__mapped front1 = next.front;
+    const kvg__mapped back0 = next.back;
+    const kvg__mapped back1 = prev.back;
 
     const float cr = tan_prev.x * tan_next.y - tan_prev.y * tan_next.x;
     const float d = koi_f32_2_dot(tan_prev, tan_next);
@@ -10638,6 +12007,7 @@ __host__ __device__ static void kvg__draw_join(
         );
         kvg__line_write(
             lines,
+            bump,
             sink,
             kvg__lines_alloc(bump, sink, 1u),
             back ? front0 : back0,
@@ -10662,31 +12032,31 @@ __host__ __device__ static void kvg__draw_join(
 
             const koi_f32_2 v = koi_f32_2_sub(fp_this, fp_last);
             const float h = (tan_prev.x * v.y - tan_prev.y * v.x) / cr;
-            const koi_f32_2 miter = kvg__transform_apply(
+            const kvg__mapped miter = kvg__map(sink, kvg__transform_apply(
                 transform,
                 koi_f32_2_sub(fp_this, koi_f32_2_scale(tan_next, h))
-            );
+            ));
 
             const unsigned line_i = kvg__lines_alloc(bump, sink, 3u);
             if (is_backside)
             {
-                kvg__line_write(lines, sink, line_i, back0, miter);
-                kvg__line_write(lines, sink, line_i + 1u, miter, back1);
-                kvg__line_write(lines, sink, line_i + 2u, front0, front1);
+                kvg__line_write(lines, bump, sink, line_i, back0, miter);
+                kvg__line_write(lines, bump, sink, line_i + 1u, miter, back1);
+                kvg__line_write(lines, bump, sink, line_i + 2u, front0, front1);
             }
             else
             {
-                kvg__line_write(lines, sink, line_i, front0, miter);
-                kvg__line_write(lines, sink, line_i + 1u, miter, front1);
-                kvg__line_write(lines, sink, line_i + 2u, back0, back1);
+                kvg__line_write(lines, bump, sink, line_i, front0, miter);
+                kvg__line_write(lines, bump, sink, line_i + 1u, miter, front1);
+                kvg__line_write(lines, bump, sink, line_i + 2u, back0, back1);
             }
             return;
         }
     }
 
     const unsigned line_i = kvg__lines_alloc(bump, sink, 2u);
-    kvg__line_write(lines, sink, line_i, front0, front1);
-    kvg__line_write(lines, sink, line_i + 1u, back0, back1);
+    kvg__line_write(lines, bump, sink, line_i, front0, front1);
+    kvg__line_write(lines, bump, sink, line_i + 1u, back0, back1);
 }
 
 /************** GPU: FLATTEN ****************/
@@ -10731,7 +12101,7 @@ __host__ __device__ static kvg__segment_entries kvg__segment_entries_of(
     return e;
 }
 
-__host__ __device__ static kvg_transform kvg__entry_transform(const kvg__coverage_monoid inclusive, const kvg_transform * const transforms)
+__host__ __device__ static kvg_transform kvg__entry_transform(const kvg__coverage_monoid inclusive, __arena__ const kvg_transform * const transforms)
 {
     return inclusive.transform_index > 0u ?
         transforms[inclusive.transform_index - 1u] :
@@ -10784,7 +12154,7 @@ void kvg__flatten_path_entries(
 }
 
 __host__ __device__ static kvg__path_entry kvg__path_entry_of(
-    const kvg__path_entry * const path_entries,
+    __arena__ const kvg__path_entry * const path_entries,
     const unsigned paths_n,
     const unsigned path_i
 )
@@ -10798,26 +12168,45 @@ __host__ __device__ static kvg__path_entry kvg__path_entry_of(
     return none;
 }
 
-__host__ __device__ static kvg_transform kvg__path_transform(const kvg__path_entry entry, const kvg_transform * const transforms)
+__host__ __device__ static kvg_transform kvg__path_transform(const kvg__path_entry entry, __arena__ const kvg_transform * const transforms)
 {
     return entry.transform_index > 0u ? transforms[entry.transform_index - 1u] : kvg__transform_identity();
 }
 
+// a transform's projection (none, w_min 0, in a frame without any)
+__host__ __device__ static kvg__projection kvg__transform_projection(
+    __arena__ const kvg__projection * const projections,
+    const unsigned projections_n,
+    const unsigned transform_index
+)
+{
+    if (transform_index > 0u && transform_index <= projections_n) return projections[transform_index - 1u];
+    kvg__projection none;
+    for (unsigned i = 0u; i < 9u; i++) none.h[i] = 0.0f;
+    none.w_min = 0.0f;
+    for (unsigned i = 0u; i < 4u; i++) none.box[i] = 0.0f;
+    none._reserved[0] = 0.0f;
+    none._reserved[1] = 0.0f;
+    return none;
+}
+
 __host__ __device__ static void kvg__flatten_segments_at(
     const unsigned * const path_tag_words,
-    const kvg__path_monoid * const path_monoids,
-    const kvg_point * const points,
+    __arena__ const kvg__path_monoid * const path_monoids,
+    __arena__ const kvg_point * const points,
     const unsigned * const coverage_tag_words,
     const kvg__coverage_monoid * const coverage_monoids,
-    const kvg__path_entry * const path_entries,
-    const kvg_transform * const transforms,
-    const kvg__style * const styles,
-    kvg__segment * const segments,
-    koi_f32_2 * const fill_starts,
+    __arena__ const kvg__path_entry * const path_entries,
+    __arena__ const kvg_transform * const transforms,
+    __arena__ const kvg__style * const styles,
+    __arena__ kvg__segment * const segments,
+    __arena__ koi_f32_2 * const fill_starts,
+    __arena__ const kvg__projection * const projections,
     const unsigned path_tags_n,
     const unsigned coverage_tags_n,
     const unsigned paths_n,
     const unsigned stroke_base,
+    const unsigned projections_n,
     const unsigned tag_i
 )
 {
@@ -10826,21 +12215,36 @@ __host__ __device__ static void kvg__flatten_segments_at(
     const unsigned seg = kvg__tag_byte(path_tag_words, tag_i) & kvg__path_tag_segment_mask;
     if (seg == 0u) return;
 
-    const kvg__path_monoid m = kvg__path_tag_prefix_tag_monoid(path_tag_words, path_monoids, tag_i);
+    const kvg__path_monoid m = kvg__path_tag_monoid_before(path_tag_words, path_monoids, tag_i);
     const kvg__path_entry entries = kvg__path_entry_of(path_entries, paths_n, m.path_index - 1u);
     const koi_f32_2 p0 = kvg__point_load(points, m.segment_offset);
-    if (entries.fill != KVG__NOT_FOUND) fill_starts[tag_i] = kvg__transform_apply(kvg__path_transform(entries, transforms), p0);
-    // the stroke's ends (its joins read the next segment's)
-    if (entries.stroke == KVG__NOT_FOUND) return;
-
-    kvg__segment out;
-    out.fill_start = koi_f32_2_make(0.0f, 0.0f);
-    out.stroke_front = out.fill_start;
-    out.stroke_back = out.fill_start;
-    out.coverage_index = entries.fill != KVG__NOT_FOUND ? entries.fill : entries.stroke;
-    out._reserved = 0u;
-
+    // under a projection, the points' landings too, in the buffer's second
+    // half: mapped here once, for every line that starts or ends there
+    kvg__segment landed;
+    landed.fill_start = koi_f32_2_make(0.0f, 0.0f);
+    landed.stroke_front = landed.fill_start;
+    landed.stroke_back = landed.fill_start;
+    landed.coverage_index = 0u;
+    landed._reserved = 0u;
+    if (entries.fill != KVG__NOT_FOUND)
     {
+        const koi_f32_2 start = kvg__transform_apply(kvg__path_transform(entries, transforms), p0);
+        fill_starts[tag_i] = start;
+        if (projections_n > 0u)
+        {
+            kvg__line_sink sink = kvg__line_sink_make(0u, entries.fill);
+            kvg__line_sink_project(&sink, kvg__transform_projection(projections, projections_n, entries.transform_index));
+            landed.fill_start = kvg__map(&sink, start).m;
+        }
+    }
+    // the stroke's ends (its joins read the next segment's)
+    if (entries.stroke != KVG__NOT_FOUND)
+    {
+        kvg__segment out;
+        out.fill_start = koi_f32_2_make(0.0f, 0.0f);
+        out.coverage_index = entries.fill != KVG__NOT_FOUND ? entries.fill : entries.stroke;
+        out._reserved = 0u;
+
         const kvg__coverage_monoid cm = kvg__entry_monoid(coverage_tag_words, coverage_monoids, entries.stroke);
         const kvg_transform transform = kvg__entry_transform(cm, transforms);
         const float offset = 0.5f * styles[stroke_base + cm.stroke_style_index - 1u].line_width;
@@ -10850,30 +12254,107 @@ __host__ __device__ static void kvg__flatten_segments_at(
         );
         out.stroke_front = kvg__transform_apply(transform, koi_f32_2_add(p0, n));
         out.stroke_back = kvg__transform_apply(transform, koi_f32_2_sub(p0, n));
+        segments[tag_i] = out;
+        if (projections_n > 0u)
+        {
+            kvg__line_sink sink = kvg__line_sink_make(0u, entries.stroke);
+            kvg__line_sink_project(&sink, kvg__transform_projection(projections, projections_n, cm.transform_index));
+            landed.stroke_front = kvg__map(&sink, out.stroke_front).m;
+            landed.stroke_back = kvg__map(&sink, out.stroke_back).m;
+        }
     }
-
-    segments[tag_i] = out;
+    if (projections_n > 0u) segments[path_tags_n + tag_i] = landed;
 }
+
+// The scene's buffers (the frame's points, transforms and styles, and the
+// path monoids, path entries, segments and fill starts made from them) are
+// one arena, a binding (see kvg__device_upload_frame): each at its offset
+// in it, in 32-bit words. Flatten's kernels take them all: past WebGPU's
+// storage buffers a stage (8) as buffers of their own.
 
 __compute__ koi_workgroup_size(KVG__FLATTEN_WG, 1, 1)
 void kvg__flatten_segments(
     const unsigned * const path_tag_words,
-    const kvg__path_monoid * const path_monoids,
-    const kvg_point * const points,
     const unsigned * const coverage_tag_words,
     const kvg__coverage_monoid * const coverage_monoids,
-    const kvg__path_entry * const path_entries,
-    const kvg_transform * const transforms,
-    const kvg__style * const styles,
-    kvg__segment * const segments,
-    koi_f32_2 * const fill_starts,
+    void * const scene,
+    const unsigned path_monoids_at,
+    const unsigned points_at,
+    const unsigned transforms_at,
+    const unsigned styles_at,
+    const unsigned path_entries_at,
+    const unsigned segments_at,
+    const unsigned fill_starts_at,
     const unsigned path_tags_n,
     const unsigned coverage_tags_n,
     const unsigned paths_n,
     const unsigned stroke_base
 )
 {
-    kvg__flatten_segments_at(path_tag_words, path_monoids, points, coverage_tag_words, coverage_monoids, path_entries, transforms, styles, segments, fill_starts, path_tags_n, coverage_tags_n, paths_n, stroke_base, koi_global_id.x);
+    unsigned * const words = (unsigned *)scene;
+    kvg__flatten_segments_at(
+        path_tag_words, (const kvg__path_monoid *)(words + path_monoids_at), (const kvg_point *)(words + points_at),
+        coverage_tag_words, coverage_monoids, (const kvg__path_entry *)(words + path_entries_at),
+        (const kvg_transform *)(words + transforms_at), (const kvg__style *)(words + styles_at),
+        (kvg__segment *)(words + segments_at), (koi_f32_2 *)(words + fill_starts_at),
+        (const kvg__projection *)(words + fill_starts_at),
+        path_tags_n, coverage_tags_n, paths_n, stroke_base, 0u, koi_global_id.x
+    );
+}
+
+// a frame with projections: its segments' landings too (kvg__flatten_projected)
+__compute__ koi_workgroup_size(KVG__FLATTEN_WG, 1, 1)
+void kvg__flatten_segments_projected(
+    const unsigned * const path_tag_words,
+    const unsigned * const coverage_tag_words,
+    const kvg__coverage_monoid * const coverage_monoids,
+    void * const scene,
+    const unsigned path_monoids_at,
+    const unsigned points_at,
+    const unsigned transforms_at,
+    const unsigned styles_at,
+    const unsigned path_entries_at,
+    const unsigned segments_at,
+    const unsigned fill_starts_at,
+    const unsigned projections_at,
+    const unsigned path_tags_n,
+    const unsigned coverage_tags_n,
+    const unsigned paths_n,
+    const unsigned stroke_base,
+    const unsigned projections_n
+)
+{
+    unsigned * const words = (unsigned *)scene;
+    kvg__flatten_segments_at(
+        path_tag_words, (const kvg__path_monoid *)(words + path_monoids_at), (const kvg_point *)(words + points_at),
+        coverage_tag_words, coverage_monoids, (const kvg__path_entry *)(words + path_entries_at),
+        (const kvg_transform *)(words + transforms_at), (const kvg__style *)(words + styles_at),
+        (kvg__segment *)(words + segments_at), (koi_f32_2 *)(words + fill_starts_at),
+        (const kvg__projection *)(words + projections_at),
+        path_tags_n, coverage_tags_n, paths_n, stroke_base, projections_n, koi_global_id.x
+    );
+}
+
+// a segment's stroke ends at its start, and (under a projection) their
+// landings, mapped when they were made (kvg__flatten_segments_at)
+__host__ __device__ static kvg__stroke_ends kvg__segment_stroke_ends(
+    const kvg__line_sink * const sink,
+    __arena__ const kvg__segment * const segments,
+    __arena__ const kvg__segment * const mapped,
+    const unsigned tag_i
+)
+{
+    const kvg__segment segment = segments[tag_i];
+    kvg__stroke_ends ends;
+    ends.front = kvg__mapped_make(segment.stroke_front, segment.stroke_front);
+    ends.back = kvg__mapped_make(segment.stroke_back, segment.stroke_back);
+    if (sink->w_min > 0.0f)
+    {
+        const kvg__segment landed = mapped[tag_i];
+        ends.front.m = landed.stroke_front;
+        ends.back.m = landed.stroke_back;
+    }
+    return ends;
 }
 
 __host__ __device__ static void kvg__stroke_segment(
@@ -10881,8 +12362,9 @@ __host__ __device__ static void kvg__stroke_segment(
     _Atomic unsigned * const bump,
     kvg__line_sink * const sink,
     const unsigned * const path_tag_words,
-    const kvg_point * const points,
-    const kvg__segment * const segments,
+    __arena__ const kvg_point * const points,
+    __arena__ const kvg__segment * const segments,
+    __arena__ const kvg__segment * const mapped,
     const unsigned tag_i,
     const unsigned seg,
     const unsigned segment_offset,
@@ -10896,15 +12378,14 @@ __host__ __device__ static void kvg__stroke_segment(
     const kvg_u32 start_cap = (style.flags & kvg__style_start_cap_mask) >> 2u;
     const kvg_u32 end_cap = style.flags & kvg__style_end_cap_mask;
 
-    const kvg__segment this_segment = segments[tag_i];
-    const kvg__stroke_ends start = { this_segment.stroke_front, this_segment.stroke_back };
+    const kvg__stroke_ends start = kvg__segment_stroke_ends(sink, segments, mapped, tag_i);
 
+    // (mapped once here: its sides end there, its join or cap starts there)
     const koi_f32_2 tan_prev = kvg__tangent_or_x(kvg__cubic_end_tangent(cubic));
     const koi_f32_2 n_prev = kvg__stroke_normal(tan_prev, offset);
-    const kvg__stroke_ends end = {
-        kvg__transform_apply(transform, koi_f32_2_add(cubic.p3, n_prev)),
-        kvg__transform_apply(transform, koi_f32_2_sub(cubic.p3, n_prev)),
-    };
+    kvg__stroke_ends end;
+    end.front = kvg__map(sink, kvg__transform_apply(transform, koi_f32_2_add(cubic.p3, n_prev)));
+    end.back = kvg__map(sink, kvg__transform_apply(transform, koi_f32_2_sub(cubic.p3, n_prev)));
 
     if (subpath.is_start && !subpath.is_closed)
     {
@@ -10935,8 +12416,7 @@ __host__ __device__ static void kvg__stroke_segment(
         const unsigned next_offset = subpath.is_end ? subpath.start_offset : segment_offset + seg;
         const unsigned next_seg = kvg__tag_byte(path_tag_words, next_tag) & kvg__path_tag_segment_mask;
         const koi_f32_2 tan_next = kvg__tangent_or_x(kvg__segment_start_tangent(points, next_offset, next_seg));
-        const kvg__segment next_segment = segments[next_tag];
-        const kvg__stroke_ends next = { next_segment.stroke_front, next_segment.stroke_back };
+        const kvg__stroke_ends next = kvg__segment_stroke_ends(sink, segments, mapped, next_tag);
         kvg__draw_join(
             lines,
             bump,
@@ -10970,17 +12450,31 @@ __host__ __device__ static void kvg__stroke_segment(
     }
 }
 
+// a fill's segment start, and (under a projection) its landing, mapped when
+// it was made (kvg__flatten_segments_at)
+__host__ __device__ static kvg__mapped kvg__fill_start(
+    const kvg__line_sink * const sink,
+    __arena__ const koi_f32_2 * const fill_starts,
+    __arena__ const kvg__segment * const mapped,
+    const unsigned tag_i
+)
+{
+    const koi_f32_2 p = fill_starts[tag_i];
+    return kvg__mapped_make(p, sink->w_min > 0.0f ? mapped[tag_i].fill_start : p);
+}
+
 __host__ __device__ static void kvg__flatten_at(
     const unsigned * const path_tag_words,
-    const kvg__path_monoid * const path_monoids,
-    const kvg_point * const points,
+    __arena__ const kvg__path_monoid * const path_monoids,
+    __arena__ const kvg_point * const points,
     const unsigned * const coverage_tag_words,
     const kvg__coverage_monoid * const coverage_monoids,
-    const kvg_transform * const transforms,
-    const kvg__style * const styles,
-    const kvg__segment * const segments,
-    const kvg__path_entry * const path_entries,
-    const koi_f32_2 * const fill_starts,
+    __arena__ const kvg_transform * const transforms,
+    __arena__ const kvg__style * const styles,
+    __arena__ const kvg__segment * const segments,
+    __arena__ const kvg__path_entry * const path_entries,
+    __arena__ const koi_f32_2 * const fill_starts,
+    __arena__ const kvg__projection * const projections,
     kvg__line * const lines,
     _Atomic unsigned * const bump,
     _Atomic int * const bboxes,
@@ -10988,6 +12482,7 @@ __host__ __device__ static void kvg__flatten_at(
     const unsigned coverage_tags_n,
     const unsigned paths_n,
     const unsigned stroke_base,
+    const unsigned projections_n,
     const unsigned lines_capacity,
     const unsigned tag_i
 )
@@ -10998,7 +12493,7 @@ __host__ __device__ static void kvg__flatten_at(
     const unsigned seg = tag & kvg__path_tag_segment_mask;
     if (seg == 0u) return;
 
-    const kvg__path_monoid m = kvg__path_tag_prefix_tag_monoid(path_tag_words, path_monoids, tag_i);
+    const kvg__path_monoid m = kvg__path_tag_monoid_before(path_tag_words, path_monoids, tag_i);
     const kvg__path_entry entries = kvg__path_entry_of(path_entries, paths_n, m.path_index - 1u);
     if (entries.fill == KVG__NOT_FOUND && entries.stroke == KVG__NOT_FOUND) return;
 
@@ -11012,8 +12507,8 @@ __host__ __device__ static void kvg__flatten_at(
     subpath.is_closed = kvg_false;
     if (!subpath.is_start && (subpath.is_end || entries.stroke != KVG__NOT_FOUND))
     {
-        subpath.start_tag = kvg__path_tag_prefix_tag_monoid_inclusive(path_tag_words, path_monoids, tag_i).subpath_start - 1u;
-        subpath.start_offset = kvg__path_tag_prefix_tag_monoid(path_tag_words, path_monoids, subpath.start_tag).segment_offset;
+        subpath.start_tag = kvg__path_tag_monoid_through(path_tag_words, path_monoids, tag_i).subpath_start - 1u;
+        subpath.start_offset = kvg__path_tag_monoid_before(path_tag_words, path_monoids, subpath.start_tag).segment_offset;
     }
     if (subpath.is_end || entries.stroke != KVG__NOT_FOUND)
     {
@@ -11026,17 +12521,18 @@ __host__ __device__ static void kvg__flatten_at(
     {
         const kvg_transform transform = kvg__path_transform(entries, transforms);
         kvg__line_sink sink = kvg__line_sink_make(lines_capacity, entries.fill);
+        kvg__line_sink_project(&sink, kvg__transform_projection(projections, projections_n, entries.transform_index));
 
         // its ends are the transformed starts (of this, the next segment or
-        // the subpath's first), so neighbors meet exactly
-        const koi_f32_2 start = fill_starts[tag_i];
-        const koi_f32_2 subpath_start = fill_starts[subpath.start_tag];
-        const koi_f32_2 end = !subpath.is_end ? fill_starts[tag_i + 1u] :
-            subpath.is_closed ? subpath_start : kvg__transform_apply(transform, cubic.p3);
+        // the subpath's first) and their landings, so neighbors meet exactly
+        const kvg__mapped start = kvg__fill_start(&sink, fill_starts, segments + path_tags_n, tag_i);
+        const kvg__mapped subpath_start = kvg__fill_start(&sink, fill_starts, segments + path_tags_n, subpath.start_tag);
+        const kvg__mapped end = !subpath.is_end ? kvg__fill_start(&sink, fill_starts, segments + path_tags_n, tag_i + 1u) :
+            subpath.is_closed ? subpath_start : kvg__map(&sink, kvg__transform_apply(transform, cubic.p3));
 
         if (seg == kvg__path_tag_line_to)
         {
-            kvg__line_write(lines, &sink, kvg__lines_alloc(bump, &sink, 1u), start, end);
+            kvg__line_write(lines, bump, &sink, kvg__lines_alloc(bump, &sink, 1u), start, end);
         }
         else
         {
@@ -11047,7 +12543,7 @@ __host__ __device__ static void kvg__flatten_at(
         {
             if (!kvg__f2_equal(cubic.p3, kvg__point_load(points, subpath.start_offset)))
             {
-                kvg__line_write(lines, &sink, kvg__lines_alloc(bump, &sink, 1u), end, subpath_start);
+                kvg__line_write(lines, bump, &sink, kvg__lines_alloc(bump, &sink, 1u), end, subpath_start);
             }
         }
         kvg__line_sink_merge(&sink, bboxes);
@@ -11057,6 +12553,7 @@ __host__ __device__ static void kvg__flatten_at(
     {
         const kvg__coverage_monoid cm = kvg__entry_monoid(coverage_tag_words, coverage_monoids, entries.stroke);
         kvg__line_sink sink = kvg__line_sink_make(lines_capacity, entries.stroke);
+        kvg__line_sink_project(&sink, kvg__transform_projection(projections, projections_n, cm.transform_index));
         kvg__stroke_segment(
             lines,
             bump,
@@ -11064,6 +12561,8 @@ __host__ __device__ static void kvg__flatten_at(
             path_tag_words,
             points,
             segments,
+            // (under a projection, their landings: the buffer's second half)
+            segments + path_tags_n,
             tag_i,
             seg,
             m.segment_offset,
@@ -11076,18 +12575,21 @@ __host__ __device__ static void kvg__flatten_at(
     }
 }
 
+// (a frame without projections: none, so what maps lines onto a plane is
+// compiled out)
 __compute__ koi_workgroup_size(KVG__FLATTEN_WG, 1, 1)
 void kvg__flatten(
     const unsigned * const path_tag_words,
-    const kvg__path_monoid * const path_monoids,
-    const kvg_point * const points,
     const unsigned * const coverage_tag_words,
     const kvg__coverage_monoid * const coverage_monoids,
-    const kvg_transform * const transforms,
-    const kvg__style * const styles,
-    const kvg__segment * const segments,
-    const kvg__path_entry * const path_entries,
-    const koi_f32_2 * const fill_starts,
+    void * const scene,
+    const unsigned path_monoids_at,
+    const unsigned points_at,
+    const unsigned transforms_at,
+    const unsigned styles_at,
+    const unsigned path_entries_at,
+    const unsigned segments_at,
+    const unsigned fill_starts_at,
     kvg__line * const lines,
     _Atomic unsigned * const bump,
     _Atomic int * const bboxes,
@@ -11098,7 +12600,52 @@ void kvg__flatten(
     const unsigned lines_capacity
 )
 {
-    kvg__flatten_at(path_tag_words, path_monoids, points, coverage_tag_words, coverage_monoids, transforms, styles, segments, path_entries, fill_starts, lines, bump, bboxes, path_tags_n, coverage_tags_n, paths_n, stroke_base, lines_capacity, koi_global_id.x);
+    const unsigned * const words = (const unsigned *)scene;
+    kvg__flatten_at(
+        path_tag_words, (const kvg__path_monoid *)(words + path_monoids_at), (const kvg_point *)(words + points_at),
+        coverage_tag_words, coverage_monoids, (const kvg_transform *)(words + transforms_at),
+        (const kvg__style *)(words + styles_at), (const kvg__segment *)(words + segments_at),
+        (const kvg__path_entry *)(words + path_entries_at), (const koi_f32_2 *)(words + fill_starts_at),
+        (const kvg__projection *)(words + fill_starts_at),
+        lines, bump, bboxes, path_tags_n, coverage_tags_n, paths_n, stroke_base, 0u, lines_capacity, koi_global_id.x
+    );
+}
+
+// a frame with projections: its transforms' (kvg__projection)
+__compute__ koi_workgroup_size(KVG__FLATTEN_WG, 1, 1)
+void kvg__flatten_projected(
+    const unsigned * const path_tag_words,
+    const unsigned * const coverage_tag_words,
+    const kvg__coverage_monoid * const coverage_monoids,
+    void * const scene,
+    const unsigned path_monoids_at,
+    const unsigned points_at,
+    const unsigned transforms_at,
+    const unsigned styles_at,
+    const unsigned path_entries_at,
+    const unsigned segments_at,
+    const unsigned fill_starts_at,
+    const unsigned projections_at,
+    kvg__line * const lines,
+    _Atomic unsigned * const bump,
+    _Atomic int * const bboxes,
+    const unsigned path_tags_n,
+    const unsigned coverage_tags_n,
+    const unsigned paths_n,
+    const unsigned stroke_base,
+    const unsigned projections_n,
+    const unsigned lines_capacity
+)
+{
+    const unsigned * const words = (const unsigned *)scene;
+    kvg__flatten_at(
+        path_tag_words, (const kvg__path_monoid *)(words + path_monoids_at), (const kvg_point *)(words + points_at),
+        coverage_tag_words, coverage_monoids, (const kvg_transform *)(words + transforms_at),
+        (const kvg__style *)(words + styles_at), (const kvg__segment *)(words + segments_at),
+        (const kvg__path_entry *)(words + path_entries_at), (const koi_f32_2 *)(words + fill_starts_at),
+        (const kvg__projection *)(words + projections_at),
+        lines, bump, bboxes, path_tags_n, coverage_tags_n, paths_n, stroke_base, projections_n, lines_capacity, koi_global_id.x
+    );
 }
 
 static kvg_u32 kvg__flatten_groups_n(const kvg_size path_tags_n)
@@ -11106,7 +12653,14 @@ static kvg_u32 kvg__flatten_groups_n(const kvg_size path_tags_n)
     return (kvg_u32)((path_tags_n + KVG__FLATTEN_WG - 1u) / KVG__FLATTEN_WG);
 }
 
+// a view's place in its pool, in 32-bit words (an arena's offsets)
+static kvg_u32 kvg__gpu_view_words(koi_dptr(const void) const pool, koi_dptr(const void) const view)
+{
+    return (kvg_u32)(((koi_dptr(const kvg_u8))view - (koi_dptr(const kvg_u8))pool) / 4u);
+}
+
 static kvg_result kvg__flatten_launch(
+    koi_dptr(void) scene,
     koi_dptr(kvg_u32) path_tag_words,
     koi_dptr(kvg__path_monoid) path_monoids,
     koi_dptr(kvg_point) points,
@@ -11117,6 +12671,7 @@ static kvg_result kvg__flatten_launch(
     koi_dptr(kvg__segment) segments,
     koi_dptr(kvg__path_entry) path_entries,
     koi_dptr(koi_f32_2) fill_starts,
+    koi_dptr(kvg__projection) projections,
     koi_dptr(kvg__line) lines,
     koi_dptr(kvg__bump) bump,
     koi_dptr(kvg__bbox) bboxes,
@@ -11124,6 +12679,7 @@ static kvg_result kvg__flatten_launch(
     const kvg_size coverage_tags_n,
     const kvg_size paths_n,
     const kvg_size stroke_base,
+    const kvg_size projections_n,
     const kvg_size lines_capacity
 )
 {
@@ -11162,39 +12718,81 @@ static kvg_result kvg__flatten_launch(
         ) != KOI_SUCCESS) return kvg_error;
     }
 
-    result = koi_launch(
-        kvg__flatten_segments,
-        koi_dim3_make(groups_n, 1, 1),
-        path_tag_words,
-        path_monoids,
-        points,
-        coverage_tag_words,
-        coverage_monoids,
-        path_entries,
-        transforms,
-        styles,
-        segments,
-        fill_starts,
-        (unsigned)path_tags_n,
-        (unsigned)coverage_tags_n,
-        (unsigned)paths_n,
-        (unsigned)stroke_base
-    );
+    // (the scene's buffers, by their places in it)
+    const unsigned path_monoids_at = kvg__gpu_view_words(scene, path_monoids);
+    const unsigned points_at = kvg__gpu_view_words(scene, points);
+    const unsigned transforms_at = kvg__gpu_view_words(scene, transforms);
+    const unsigned styles_at = kvg__gpu_view_words(scene, styles);
+    const unsigned path_entries_at = kvg__gpu_view_words(scene, path_entries);
+    const unsigned segments_at = kvg__gpu_view_words(scene, segments);
+    const unsigned fill_starts_at = kvg__gpu_view_words(scene, fill_starts);
+    const unsigned projections_at = kvg__gpu_view_words(scene, projections);
+    if (projections_n > 0u)
+    {
+        result = koi_launch(
+            kvg__flatten_segments_projected,
+            koi_dim3_make(groups_n, 1, 1),
+            path_tag_words,
+            coverage_tag_words,
+            coverage_monoids,
+            scene,
+            path_monoids_at, points_at, transforms_at, styles_at, path_entries_at, segments_at, fill_starts_at, projections_at,
+            (unsigned)path_tags_n,
+            (unsigned)coverage_tags_n,
+            (unsigned)paths_n,
+            (unsigned)stroke_base,
+            (unsigned)projections_n
+        );
+    }
+    else
+    {
+        result = koi_launch(
+            kvg__flatten_segments,
+            koi_dim3_make(groups_n, 1, 1),
+            path_tag_words,
+            coverage_tag_words,
+            coverage_monoids,
+            scene,
+            path_monoids_at, points_at, transforms_at, styles_at, path_entries_at, segments_at, fill_starts_at,
+            (unsigned)path_tags_n,
+            (unsigned)coverage_tags_n,
+            (unsigned)paths_n,
+            (unsigned)stroke_base
+        );
+    }
     if (result != KOI_SUCCESS) return kvg_error;
 
+    const unsigned capacity = (unsigned)(lines_capacity < 0xffffffffu ? lines_capacity : 0xffffffffu);
+    if (projections_n > 0u)
+    {
+        result = koi_launch(
+            kvg__flatten_projected,
+            koi_dim3_make(groups_n, 1, 1),
+            path_tag_words,
+            coverage_tag_words,
+            coverage_monoids,
+            scene,
+            path_monoids_at, points_at, transforms_at, styles_at, path_entries_at, segments_at, fill_starts_at, projections_at,
+            lines,
+            (koi_dptr(void))bump,
+            (koi_dptr(void))bboxes,
+            (unsigned)path_tags_n,
+            (unsigned)coverage_tags_n,
+            (unsigned)paths_n,
+            (unsigned)stroke_base,
+            (unsigned)projections_n,
+            capacity
+        );
+        return result == KOI_SUCCESS ? kvg_ok : kvg_error;
+    }
     result = koi_launch(
         kvg__flatten,
         koi_dim3_make(groups_n, 1, 1),
         path_tag_words,
-        path_monoids,
-        points,
         coverage_tag_words,
         coverage_monoids,
-        transforms,
-        styles,
-        segments,
-        path_entries,
-        fill_starts,
+        scene,
+        path_monoids_at, points_at, transforms_at, styles_at, path_entries_at, segments_at, fill_starts_at,
         lines,
         (koi_dptr(void))bump,
         (koi_dptr(void))bboxes,
@@ -11202,7 +12800,7 @@ static kvg_result kvg__flatten_launch(
         (unsigned)coverage_tags_n,
         (unsigned)paths_n,
         (unsigned)stroke_base,
-        (unsigned)(lines_capacity < 0xffffffffu ? lines_capacity : 0xffffffffu)
+        capacity
     );
     return result == KOI_SUCCESS ? kvg_ok : kvg_error;
 }
@@ -11295,7 +12893,7 @@ __host__ __device__ static void kvg__layer_clip_at(
 
 __compute__ koi_workgroup_size(KVG__CLIP_WG, 1, 1)
 void kvg__layer_clip(
-    const kvg__frame_info * const info,
+    __uniform__ const kvg__frame_info * const info,
     const unsigned * const draw_tags,
     const unsigned * const coverage_tag_words,
     const kvg__bbox * const bboxes,
@@ -11543,7 +13141,8 @@ __host__ __device__ static koi_f32_4 kvg__cubic_weights(const float t)
 __host__ __device__ static kvg_bool kvg__coverage_is_analytic(const unsigned kind)
 {
     return kind == kvg__coverage_tag_rectangle || kind == kvg__coverage_tag_blur ||
-        kind == kvg__coverage_tag_mask || kind == kvg__coverage_tag_wind || kind == kvg__coverage_tag_masks;
+        kind == kvg__coverage_tag_mask || kind == kvg__coverage_tag_wind || kind == kvg__coverage_tag_masks ||
+        kind == kvg__coverage_tag_winds;
 }
 
 __host__ __device__ static koi_f32_4 kvg__u32_4_as_f32_4(const koi_u32_4 v)
@@ -11592,7 +13191,7 @@ __host__ __device__ static void kvg__analytic_bboxes_at(
 
 __compute__ koi_workgroup_size(KVG__CLIP_WG, 1, 1)
 void kvg__analytic_bboxes(
-    const kvg__frame_info * const info,
+    __uniform__ const kvg__frame_info * const info,
     const unsigned * const draw_tags,
     const unsigned * const coverage_tag_words,
     const kvg__coverage_monoid * const coverage_monoids,
@@ -11611,24 +13210,31 @@ __host__ __device__ static float kvg__erf7(const float x)
     return z / sqrtf(1.0f + z * z);
 }
 
+// a blur shape's coverage: size (width, height), a (scale, 1 / stddev, w,
+// h) and its corners' (top left, top right, bottom right, bottom left)
+// exponents and r1s, the quadrant's corner's taken
 __host__ __device__ static float kvg__blur_coverage(
     const koi_f32_2 local,
-    const float width,
-    const float height,
+    const koi_f32_4 size,
     const koi_f32_4 a,
-    const koi_f32_4 b
+    const koi_f32_4 exponents,
+    const koi_f32_4 r1s
 )
 {
-    const float y = local.y - 0.5f * height;
-    const float y0 = b.w + fabsf(y) - 0.5f * b.z;
+    const float y = local.y - 0.5f * size.y;
+    const float x = local.x - 0.5f * size.x;
+    const kvg_bool right = x >= 0.0f;
+    const kvg_bool bottom = y >= 0.0f;
+    const float exponent = bottom ? (right ? exponents.z : exponents.w) : (right ? exponents.y : exponents.x);
+    const float r1 = bottom ? (right ? r1s.z : r1s.w) : (right ? r1s.y : r1s.x);
+    const float y0 = r1 + fabsf(y) - 0.5f * a.w;
     const float y1 = fmaxf(y0, 0.0f);
-    const float x = local.x - 0.5f * width;
-    const float x0 = b.w + fabsf(x) - 0.5f * b.y;
+    const float x0 = r1 + fabsf(x) - 0.5f * a.z;
     const float x1 = fmaxf(x0, 0.0f);
-    const float d_pos = powf(powf(x1, a.x) + powf(y1, a.x), a.y);
+    const float d_pos = powf(powf(x1, exponent) + powf(y1, exponent), 1.0f / exponent);
     const float d_neg = fminf(fmaxf(x0, y0), 0.0f);
-    const float d = d_pos + d_neg - b.w;
-    return a.z * (kvg__erf7(a.w * (b.x + d)) - kvg__erf7(a.w * d));
+    const float d = d_pos + d_neg - r1;
+    return a.x * (kvg__erf7(a.y * (fminf(size.x, size.y) + d)) - kvg__erf7(a.y * d));
 }
 
 __device__ static float kvg__mask_fetch(koi_texture2d masks, const int x, const int y)
@@ -12131,6 +13737,25 @@ __host__ __device__ static kvg__analytic_head kvg__analytic_head_of(const koi_u3
     return a;
 }
 
+// a rect in perspective (KVG__ANALYTIC_PROJECTIVE) at target point p: p on
+// its unit square, the pixel's footprint there from the map's derivative, and
+// that box's overlap with the square (exact facing the camera)
+__host__ __device__ static float kvg__projected_rect_coverage(const koi_f32_4 m, const koi_f32_2 numerator, const koi_u32_4 params, const koi_f32_2 p)
+{
+    const koi_f32_4 q = kvg__u32_4_as_f32_4(params);
+    const float w = q.x * p.x + q.y * p.y + q.z;
+    if (!(w > 0.0f)) return 0.0f;
+    const float ux = numerator.x / w;
+    const float uy = numerator.y / w;
+    const float sx = fmaxf((fabsf(m.x - ux * q.x) + fabsf(m.z - ux * q.y)) / w, 1e-9f);
+    const float sy = fmaxf((fabsf(m.y - uy * q.x) + fabsf(m.w - uy * q.y)) / w, 1e-9f);
+    // (the overlap as each side's part: half the footprint inside, exactly
+    // whole away from the edges, however small the footprint is beside u)
+    const float ax = fminf(fmaxf((fminf(0.5f * sx, ux) + fminf(0.5f * sx, 1.0f - ux)) / sx, 0.0f), 1.0f);
+    const float ay = fminf(fmaxf((fminf(0.5f * sy, uy) + fminf(0.5f * sy, 1.0f - uy)) / sy, 0.0f), 1.0f);
+    return ax * ay;
+}
+
 __host__ __device__ static float kvg__rect_coverage(const koi_u32_4 rect, const koi_f32_2 p)
 {
     const koi_f32_4 r = kvg__u32_4_as_f32_4(rect);
@@ -12139,21 +13764,21 @@ __host__ __device__ static float kvg__rect_coverage(const koi_u32_4 rect, const 
     return ax * ay;
 }
 
-// a blur record's params (3 words; a border's 6: the inner one after)
+// a blur record's params (4 words: width, height and the inner shape's
+// offset; then its params, exponents and r1s; a border's 8: the inner one's after)
 __host__ __device__ static float kvg__blur_record_coverage(
     const kvg__analytic_head a,
-    const koi_u32_4 w0, const koi_u32_4 w1, const koi_u32_4 w2,
-    const koi_u32_4 w3, const koi_u32_4 w4, const koi_u32_4 w5
+    const koi_u32_4 w0, const koi_u32_4 w1, const koi_u32_4 w2, const koi_u32_4 w3,
+    const koi_u32_4 w4, const koi_u32_4 w5, const koi_u32_4 w6, const koi_u32_4 w7
 )
 {
     const koi_f32_4 size = kvg__u32_4_as_f32_4(w0);
-    float c = kvg__blur_coverage(a.local, size.x, size.y, kvg__u32_4_as_f32_4(w1), kvg__u32_4_as_f32_4(w2));
+    float c = kvg__blur_coverage(a.local, size, kvg__u32_4_as_f32_4(w1), kvg__u32_4_as_f32_4(w2), kvg__u32_4_as_f32_4(w3));
     if ((a.flags & KVG__ANALYTIC_BORDER) != 0u)
     {
-        const koi_f32_4 inner = kvg__u32_4_as_f32_4(w3);
         const float ci = kvg__blur_coverage(
-            koi_f32_2_make(a.local.x - size.z, a.local.y - size.w), inner.x, inner.y,
-            kvg__u32_4_as_f32_4(w4), kvg__u32_4_as_f32_4(w5)
+            koi_f32_2_make(a.local.x - size.z, a.local.y - size.w), kvg__u32_4_as_f32_4(w4),
+            kvg__u32_4_as_f32_4(w5), kvg__u32_4_as_f32_4(w6), kvg__u32_4_as_f32_4(w7)
         );
         c = fminf(fmaxf(c - ci, 0.0f), 1.0f);
     }
@@ -12189,6 +13814,39 @@ __host__ __device__ static kvg__mask_instance kvg__mask_instance_at(const koi_f3
     return m;
 }
 
+// A wind run's instance at target point p: p in its glyph's space (its
+// run's header maps target pixels to the run's glyph space, projectively,
+// then less the instance's origin), the pixel's footprint there, and
+// whether p's in front of the camera
+typedef struct kvg__wind_instance
+{
+    koi_f32_2 local;
+    koi_f32_2 footprint;
+    unsigned flags;
+    kvg_bool in_front;
+} kvg__wind_instance;
+
+__host__ __device__ static kvg__wind_instance kvg__wind_instance_at(
+    const koi_u32_4 h0, const koi_u32_4 h1, const koi_u32_4 h2, const koi_u32_4 w3, const koi_f32_2 p
+)
+{
+    const koi_f32_4 m = kvg__u32_4_as_f32_4(h0);
+    const koi_f32_4 q = kvg__u32_4_as_f32_4(h2);
+    const float w = q.x * p.x + q.y * p.y + q.z;
+    kvg__wind_instance i;
+    i.in_front = w > 0.0f;
+    i.flags = h1.z;
+    const float iw = i.in_front ? 1.0f / w : 0.0f;
+    const float ux = (m.x * p.x + m.z * p.y + koi_u32_as_f32(h1.x)) * iw;
+    const float uy = (m.y * p.x + m.w * p.y + koi_u32_as_f32(h1.y)) * iw;
+    i.footprint = koi_f32_2_make(
+        fmaxf((fabsf(m.x - ux * q.x) + fabsf(m.z - ux * q.y)) * iw, 1e-9f),
+        fmaxf((fabsf(m.y - uy * q.x) + fabsf(m.w - uy * q.y)) * iw, 1e-9f)
+    );
+    i.local = koi_f32_2_make(ux - koi_u32_as_f32(w3.z), uy - koi_u32_as_f32(w3.w));
+    return i;
+}
+
 __device__ static float kvg__analytic_coverage(
     koi_utexture2d coverage,
     const unsigned offset,
@@ -12201,6 +13859,22 @@ __device__ static float kvg__analytic_coverage(
     if ((offset & KVG__STRIP_ALPHA_INSTANCE) != 0u)
     {
         const unsigned at = offset & KVG__STRIP_ALPHA_OFFSET;
+        if (((offset >> 29u) & 3u) == KVG__RUN_WINDS)
+        {
+            // (its header its shape word's w words back)
+            const koi_u32_4 shape = kvg__coverage_word(coverage, at + 1u);
+            const koi_u32_4 w3 = kvg__coverage_word(coverage, at + 3u);
+            const unsigned header = at - shape.w;
+            const kvg__wind_instance i = kvg__wind_instance_at(
+                kvg__coverage_word(coverage, header), kvg__coverage_word(coverage, header + 1u), kvg__coverage_word(coverage, header + 2u), w3, p
+            );
+            if (!i.in_front) return 0.0f;
+            return kvg__wind_coverage(
+                wind_curves, wind_rows, shape, kvg__u32_4_as_f32_4(kvg__coverage_word(coverage, at + 2u)),
+                koi_f32_4_make(koi_u32_as_f32(w3.x), koi_u32_as_f32(w3.y), 0.0f, 0.0f), i.local, i.footprint,
+                (i.flags & KVG__ANALYTIC_EVEN_ODD) != 0u
+            );
+        }
         const kvg__mask_instance m = kvg__mask_instance_at(
             kvg__u32_4_as_f32_4(kvg__coverage_word(coverage, at)), kvg__u32_4_as_f32_4(kvg__coverage_word(coverage, at + 1u)), p
         );
@@ -12211,7 +13885,9 @@ __device__ static float kvg__analytic_coverage(
     float c = 0.0f;
     if (a.kind == kvg__coverage_tag_rectangle)
     {
-        c = kvg__rect_coverage(kvg__coverage_word(coverage, params), p);
+        c = (a.flags & KVG__ANALYTIC_PROJECTIVE) != 0u ?
+            kvg__projected_rect_coverage(a.m, a.local, kvg__coverage_word(coverage, params), p) :
+            kvg__rect_coverage(kvg__coverage_word(coverage, params), p);
     }
     else if (a.kind == kvg__coverage_tag_blur)
     {
@@ -12219,10 +13895,9 @@ __device__ static float kvg__analytic_coverage(
         const koi_u32_4 zero = koi_u32_4_make(0u, 0u, 0u, 0u);
         c = kvg__blur_record_coverage(
             a,
-            kvg__coverage_word(coverage, params), kvg__coverage_word(coverage, params + 1u), kvg__coverage_word(coverage, params + 2u),
-            border ? kvg__coverage_word(coverage, params + 3u) : zero,
-            border ? kvg__coverage_word(coverage, params + 4u) : zero,
-            border ? kvg__coverage_word(coverage, params + 5u) : zero
+            kvg__coverage_word(coverage, params), kvg__coverage_word(coverage, params + 1u), kvg__coverage_word(coverage, params + 2u), kvg__coverage_word(coverage, params + 3u),
+            border ? kvg__coverage_word(coverage, params + 4u) : zero, border ? kvg__coverage_word(coverage, params + 5u) : zero,
+            border ? kvg__coverage_word(coverage, params + 6u) : zero, border ? kvg__coverage_word(coverage, params + 7u) : zero
         );
     }
     else if (a.kind == kvg__coverage_tag_mask)
@@ -12246,6 +13921,21 @@ static float kvg__cpu_analytic_coverage(const kvg__cpu_textures * const t, const
     if ((offset & KVG__STRIP_ALPHA_INSTANCE) != 0u)
     {
         const unsigned at = t->mask_instances_base + (offset & KVG__STRIP_ALPHA_OFFSET);
+        if (((offset >> 29u) & 3u) == KVG__RUN_WINDS)
+        {
+            const koi_u32_4 shape = kvg__cpu_coverage_word(t, at + 1u);
+            const koi_u32_4 w3 = kvg__cpu_coverage_word(t, at + 3u);
+            const unsigned header = at - shape.w;
+            const kvg__wind_instance i = kvg__wind_instance_at(
+                kvg__cpu_coverage_word(t, header), kvg__cpu_coverage_word(t, header + 1u), kvg__cpu_coverage_word(t, header + 2u), w3, p
+            );
+            if (!i.in_front) return 0.0f;
+            return kvg__cpu_wind_coverage(
+                t, shape, kvg__u32_4_as_f32_4(kvg__cpu_coverage_word(t, at + 2u)),
+                koi_f32_4_make(koi_u32_as_f32(w3.x), koi_u32_as_f32(w3.y), 0.0f, 0.0f), i.local, i.footprint,
+                (i.flags & KVG__ANALYTIC_EVEN_ODD) != 0u
+            );
+        }
         const kvg__mask_instance m = kvg__mask_instance_at(
             kvg__u32_4_as_f32_4(kvg__cpu_coverage_word(t, at)), kvg__u32_4_as_f32_4(kvg__cpu_coverage_word(t, at + 1u)), p
         );
@@ -12256,7 +13946,9 @@ static float kvg__cpu_analytic_coverage(const kvg__cpu_textures * const t, const
     float c = 0.0f;
     if (a.kind == kvg__coverage_tag_rectangle)
     {
-        c = kvg__rect_coverage(kvg__cpu_coverage_word(t, params), p);
+        c = (a.flags & KVG__ANALYTIC_PROJECTIVE) != 0u ?
+            kvg__projected_rect_coverage(a.m, a.local, kvg__cpu_coverage_word(t, params), p) :
+            kvg__rect_coverage(kvg__cpu_coverage_word(t, params), p);
     }
     else if (a.kind == kvg__coverage_tag_blur)
     {
@@ -12264,10 +13956,9 @@ static float kvg__cpu_analytic_coverage(const kvg__cpu_textures * const t, const
         const koi_u32_4 zero = koi_u32_4_make(0u, 0u, 0u, 0u);
         c = kvg__blur_record_coverage(
             a,
-            kvg__cpu_coverage_word(t, params), kvg__cpu_coverage_word(t, params + 1u), kvg__cpu_coverage_word(t, params + 2u),
-            border ? kvg__cpu_coverage_word(t, params + 3u) : zero,
-            border ? kvg__cpu_coverage_word(t, params + 4u) : zero,
-            border ? kvg__cpu_coverage_word(t, params + 5u) : zero
+            kvg__cpu_coverage_word(t, params), kvg__cpu_coverage_word(t, params + 1u), kvg__cpu_coverage_word(t, params + 2u), kvg__cpu_coverage_word(t, params + 3u),
+            border ? kvg__cpu_coverage_word(t, params + 4u) : zero, border ? kvg__cpu_coverage_word(t, params + 5u) : zero,
+            border ? kvg__cpu_coverage_word(t, params + 6u) : zero, border ? kvg__cpu_coverage_word(t, params + 7u) : zero
         );
     }
     else if (a.kind == kvg__coverage_tag_mask)
@@ -12433,6 +14124,104 @@ static kvg_result kvg__encoder_push_mask_instance(
     return kvg__encoder_mask_run_append(encoder, bounds, atlas);
 }
 
+// A wind's instance (target bounds; shape: rows, bands and curves; shape
+// bounds; band height, its inverse and the glyph's origin in its run's glyph
+// space) drawn: in the last wind run when it's still the last draw with the
+// same paint, map (to_glyphs: target pixels to the glyphs' space, before its
+// origin), fill and target, else in a new run, one draw, its header first
+// (to_glyphs normalized: w 1 at center, a target point it covers).
+static kvg_result kvg__encoder_push_wind_instance(
+    kvg_encoder * const encoder,
+    const kvg_bounds bounds,
+    const windz_shape * const shape,
+    const koi_f32_2 origin,
+    const float * const to_glyphs,
+    const kvg_bool even_odd,
+    const koi_f32_2 center,
+    const kvg_brush brush,
+    const kvg_transform * const brush_transform,
+    const kvg_mix mix,
+    const float opacity
+)
+{
+    KVG_ASSERT(encoder->coverage_tags.len == encoder->draw_tags.len);
+    if (encoder->scene) return kvg_error;
+    const float o = opacity < 1.0f ? opacity : 1.0f;
+    if (!(o > 0.0f)) return kvg_ok;
+    kvg__masks_run * const run = &encoder->masks_run;
+    const kvg_bool same = run->open && run->draw + 1u == encoder->draw_tags.len && run->record_count->y < KVG__MASKS_RUN_MAX &&
+        run->quality == KVG__RUN_WINDS && run->mix == mix && run->opacity == o && run->target == encoder->target &&
+        run->even_odd == even_odd && kvg__brush_same(run->brush, brush) &&
+        KVG_MEMCMP(&run->transform, brush_transform, sizeof(*brush_transform)) == 0 &&
+        KVG_MEMCMP(run->to_glyphs, to_glyphs, sizeof(run->to_glyphs)) == 0;
+    if (!same)
+    {
+        kvg__coverage_tag * const tag = kvg__coverage_tags_append_alloc(&encoder->coverage_tags, &encoder->allocator);
+        if (tag == KVG_NULL) return kvg_alloc;
+        *tag = kvg__coverage_tag_winds | kvg__coverage_tag_fill;
+        koi_u32_4 * const record = kvg__brush_data_append_alloc(&encoder->coverage_data, &encoder->allocator);
+        koi_u32_4 * const second = record != KVG_NULL ? kvg__brush_data_append_alloc(&encoder->coverage_data, &encoder->allocator) : KVG_NULL;
+        if (second == KVG_NULL) return kvg_alloc;
+        // the header: rows of to_glyphs over its w at center (1 there)
+        const float k = to_glyphs[6] * center.x + to_glyphs[7] * center.y + to_glyphs[8];
+        if (!(k != 0.0f)) return kvg_ok;
+        float n[9];
+        for (kvg_u32 i = 0; i < 9u; i++) n[i] = to_glyphs[i] / k;
+        const kvg_u32 header = (kvg_u32)encoder->mask_instances.len;
+        koi_u32_4 words[3] = {
+            kvg__f32_4_bits(n[0], n[3], n[1], n[4]),
+            kvg__f32_4_bits(n[2], n[5], 0.0f, 0.0f),
+            kvg__f32_4_bits(n[6], n[7], n[8], 0.0f),
+        };
+        words[1].z = even_odd ? KVG__ANALYTIC_EVEN_ODD : 0u;
+        for (kvg_u32 i = 0; i < 3u; i++)
+        {
+            koi_u32_4 * const at = kvg__brush_data_append_alloc(&encoder->mask_instances, &encoder->allocator);
+            if (at == KVG_NULL) return kvg_alloc;
+            *at = words[i];
+        }
+        *second = (koi_u32_4){ (kvg_u32)encoder->mask_instances.len, 0u, KVG__RUN_WINDS, 0u };
+        run->open = kvg_false;
+        KVG_TRY(kvg__encoder_push_draw(encoder, brush, brush_transform, mix, o));
+        run->open = kvg_true;
+        run->draw = (kvg_u32)(encoder->draw_tags.len - 1u);
+        run->record = record;
+        run->record_count = second;
+        run->brush = brush;
+        run->transform = *brush_transform;
+        run->mix = mix;
+        run->opacity = o;
+        run->quality = KVG__RUN_WINDS;
+        run->target = encoder->target;
+        run->bounds = bounds;
+        run->even_odd = even_odd;
+        run->header = header;
+        KVG_MEMCPY(run->to_glyphs, to_glyphs, sizeof(run->to_glyphs));
+    }
+    const kvg_u32 at = (kvg_u32)encoder->mask_instances.len;
+    const koi_u32_4 words[4] = {
+        kvg__f32_4_bits(bounds.min.x, bounds.min.y, bounds.max.x, bounds.max.y),
+        { shape->rows_index, shape->bands_len, shape->curves_index, at - run->header },
+        kvg__f32_4_bits(shape->bounds.min.x, shape->bounds.min.y, shape->bounds.max.x, shape->bounds.max.y),
+        kvg__f32_4_bits(shape->band_height, shape->inv_band_height, origin.x, origin.y),
+    };
+    for (kvg_u32 i = 0; i < 4u; i++)
+    {
+        koi_u32_4 * const w = kvg__brush_data_append_alloc(&encoder->mask_instances, &encoder->allocator);
+        if (w == KVG_NULL) return kvg_alloc;
+        *w = words[i];
+    }
+    kvg_bounds_extend_point_in_place(&run->bounds, bounds.min);
+    kvg_bounds_extend_point_in_place(&run->bounds, bounds.max);
+    *run->record = kvg__f32_4_bits(run->bounds.min.x, run->bounds.min.y, run->bounds.max.x, run->bounds.max.y);
+    run->record_count->y++;
+    encoder->analytic_n++;
+    encoder->wind_n++;
+    kvg_bounds_extend_point_in_place(&encoder->bounds, bounds.min);
+    kvg_bounds_extend_point_in_place(&encoder->bounds, bounds.max);
+    return kvg_ok;
+}
+
 // the scope's transform onto the target, and its inverse for brushes
 static void kvg__api_draw_transforms(const kvg_api * const api, kvg_transform * const transform, kvg_transform * const brush_transform)
 {
@@ -12446,6 +14235,73 @@ static kvg_result kvg__api_empty_clip(kvg_api * api);
 static kvg_result kvg__api_begin_clip_path(kvg_api * api);
 static kvg_result kvg__api_end_clip_path(kvg_api * api);
 
+// A rect in perspective (or its clip): a rect record whose header maps
+// target pixels onto its unit square, projectively (KVG__ANALYTIC_PROJECTIVE),
+// normalized so w is 1 at its center. Not a fast clip: a clip of it is a
+// coverage clip.
+KVG_NOINLINE kvg_result kvg__api_projected_rect(
+    kvg_api * const api,
+    const kvg__scope * const scope,
+    const float x, const float y, const float width, const float height,
+    const kvg_bool clip
+)
+{
+    kvg_transform transforms[2];
+    kvg__api_draw_transforms(api, &transforms[0], &transforms[1]);
+    const kvg_transform * const transform = &transforms[0];
+    const kvg_transform * const brush_transform = &transforms[1];
+    const kvg__projection p = kvg__encoder_projection(&api->encoder);
+    // the unit square onto the target: h after the transform after the rect
+    const kvg_transform * const t = transform;
+    const float r[9] = {
+        t->c[0] * width, t->c[2] * height, t->c[0] * x + t->c[2] * y + t->c[4],
+        t->c[1] * width, t->c[3] * height, t->c[1] * x + t->c[3] * y + t->c[5],
+        0.0f, 0.0f, 1.0f,
+    };
+    float to_target[9];
+    for (kvg_u32 i = 0; i < 3u; i++)
+    {
+        for (kvg_u32 j = 0; j < 3u; j++)
+        {
+            to_target[i * 3u + j] = p.h[i * 3u] * r[j] + p.h[i * 3u + 1u] * r[3u + j] + p.h[i * 3u + 2u] * r[6u + j];
+        }
+    }
+    const float wc = 0.5f * to_target[6] + 0.5f * to_target[7] + to_target[8];
+    kvg_bounds bounds = { { 0.0f, 0.0f }, { 1.0f, 1.0f } };
+    kvg__projection unit = p;
+    KVG_MEMCPY(unit.h, to_target, sizeof(to_target));
+    bounds = kvg__projected_bounds(&unit, bounds);
+    // (its center behind the camera: what's in front is a sliver at most)
+    if (!(wc > p.w_min) || !(bounds.min.x < bounds.max.x) || !(bounds.min.y < bounds.max.y)) return clip ? kvg__api_empty_clip(api) : kvg_ok;
+    kvg_bounds_inflate_in_place(&bounds, (kvg_point){ 1.0f, 1.0f });
+    float m[9];
+    kvg__h_inverse(to_target, m);
+    // (w 1 at the center: d's w there, over the adjugate's)
+    const float dx = (to_target[0] * 0.5f + to_target[1] * 0.5f + to_target[2]) / wc;
+    const float dy = (to_target[3] * 0.5f + to_target[4] * 0.5f + to_target[5]) / wc;
+    const float k = m[6] * dx + m[7] * dy + m[8];
+    if (k == 0.0f) return clip ? kvg__api_empty_clip(api) : kvg_ok;
+    for (kvg_u32 i = 0; i < 9u; i++) m[i] /= k;
+    const kvg_transform header = { .c = { m[0], m[3], m[1], m[4], m[2], m[5] } };
+    koi_u32_4 record[KVG__ANALYTIC_HEADER + 1u];
+    kvg__analytic_header(record, &bounds, &header, kvg__coverage_tag_rectangle | KVG__ANALYTIC_PROJECTIVE);
+    record[KVG__ANALYTIC_HEADER] = kvg__f32_4_bits(m[6], m[7], m[8], 0.0f);
+    const kvg_size draws = api->encoder.draw_tags.len;
+    KVG_TRY_GUARD(api, kvg__encoder_push_analytic(
+        &api->encoder, kvg__coverage_tag_rectangle, record, KVG__ANALYTIC_HEADER + 1u,
+        scope->brushes[0], brush_transform, scope->object_mix, scope->object_opacity, clip
+    ));
+    // (its box on the plane, for the scheduler)
+    if (api->encoder.draw_tags.len > draws)
+    {
+        kvg_bounds plane;
+        kvg_bounds_init(&plane, fminf(x, x + width), fminf(y, y + height), fmaxf(x, x + width), fmaxf(y, y + height));
+        kvg_bounds_transform_in_place(&plane, transform);
+        KVG_TRY_GUARD(api, kvg__encoder_plane_box(&api->encoder, scope->projection, plane));
+    }
+    return kvg_ok;
+}
+
 // a rect drawn, or (clip) the clip pushed by kvg_clip_rect
 static kvg_result kvg__api_rect(kvg_api * const api, const float x, const float y, const float width, const float height, const kvg_bool clip)
 {
@@ -12454,6 +14310,11 @@ static kvg_result kvg__api_rect(kvg_api * const api, const float x, const float 
     const kvg__scope * const scope = kvg__api_get_current_scope();
     if (!clip && !kvg__scope_has_fill(scope) && !kvg__scope_has_stroke(scope)) return kvg_ok;
     if (!clip && !(scope->object_opacity > 0.0f)) return kvg_ok;
+
+    // in perspective, filled (or a clip): a rect record of its own (decided
+    // first: the 2D path keeps its transforms in registers)
+    const kvg_bool projected = kvg__api_projected(api);
+    if (projected && (clip || !kvg__scope_has_stroke(scope))) return kvg__api_projected_rect(api, scope, x, y, width, height, clip);
 
     kvg_transform transform, brush_transform;
     kvg__api_draw_transforms(api, &transform, &brush_transform);
@@ -12465,8 +14326,8 @@ static kvg_result kvg__api_rect(kvg_api * const api, const float x, const float 
         (fabsf(transform.c[0]) <= tiny && fabsf(transform.c[3]) <= tiny);
 
     // a path when the rect isn't axis-aligned on the target or has a stroke, or
-    // in a scene (appended at any transform)
-    if (!axis_aligned || (!clip && kvg__scope_has_stroke(scope)) || api->encoder.scene)
+    // in a scene (appended at any transform), or in perspective (stroked)
+    if (!axis_aligned || (!clip && kvg__scope_has_stroke(scope)) || api->encoder.scene || projected)
     {
         KVG_TRY(clip ? kvg__api_begin_clip_path(api) : kvg_begin_path());
         KVG_TRY(kvg_move_to(x, y));
@@ -12520,8 +14381,9 @@ typedef struct kvg__blur_shape
 {
     kvg_point translate;   // target pixels -> the rect's space: the 2x2 of to_local, then this
     float width, height;
-    float exponent, recip_exponent, scale, stddev_inv;
-    float min_edge, w, h, r1;
+    float scale, stddev_inv, w, h;
+    // its corners' (top left, top right, bottom right, bottom left)
+    float exponent[4], r1[4];
 } kvg__blur_shape;
 
 // as scriblz (after vello_cpu's blurred rounded rectangle)
@@ -12529,19 +14391,25 @@ static void kvg__blur_shape_init(
     kvg__blur_shape * const shape,
     const kvg_transform * const to_local,
     const kvg_bounds * const rect,
-    float radius,
+    const float * const radii,
     float stddev
 )
 {
     const float width = rect->max.x - rect->min.x;
     const float height = rect->max.y - rect->min.y;
     const float min_edge = fminf(width, height);
-    radius = fminf(fmaxf(radius, 0.0f), 0.5f * min_edge);
     stddev = fmaxf(stddev, 1e-6f);
     const float rmax = 0.5f * min_edge;
-    const float r0 = fminf(sqrtf(radius * radius + 1.15f * 1.15f * stddev * stddev), rmax);
-    const float r1 = fminf(sqrtf(radius * radius + 4.0f * stddev * stddev), rmax);
-    const float exponent = 2.0f * r1 / r0;
+    float exponent[4], r1[4], radius_sum = 0.0f;
+    for (int i = 0; i < 4; i++)
+    {
+        const float radius = fminf(fmaxf(radii[i], 0.0f), rmax);
+        const float r0 = fminf(sqrtf(radius * radius + 1.15f * 1.15f * stddev * stddev), rmax);
+        r1[i] = fminf(sqrtf(radius * radius + 4.0f * stddev * stddev), rmax);
+        exponent[i] = 2.0f * r1[i] / r0;
+        radius_sum += radius;
+    }
+    const float radius = 0.25f * radius_sum;
     const float stddev_inv = 1.0f / stddev;
     const float ew = 0.5f * stddev_inv * width;
     const float eh = 0.5f * stddev_inv * height;
@@ -12553,14 +14421,12 @@ static void kvg__blur_shape_init(
         .translate = { to_local->c[4] - rect->min.x, to_local->c[5] - rect->min.y },
         .width = width,
         .height = height,
-        .exponent = exponent,
-        .recip_exponent = 1.0f / exponent,
         .scale = 0.5f * kvg__erf7(stddev_inv * 0.5f * (fmaxf(w, h) - 0.5f * radius)),
         .stddev_inv = stddev_inv,
-        .min_edge = min_edge,
         .w = w,
         .h = h,
-        .r1 = r1,
+        .exponent = { exponent[0], exponent[1], exponent[2], exponent[3] },
+        .r1 = { r1[0], r1[1], r1[2], r1[3] },
     };
 }
 
@@ -12581,6 +14447,15 @@ static kvg_result kvg__api_blur(kvg_api * const api, const kvg_blur * const blur
     kvg__api_draw_transforms(api, &transform, &brush_transform);
     kvg_transform to_target = transform;
     if (blur->transform != KVG_NULL) kvg_transform_mul(&to_target, blur->transform);
+    // (on a plane: its reach there, for the scheduler)
+    const kvg_bool projected = kvg__api_projected(api);
+    kvg_bounds plane = blur->rect;
+    if (projected)
+    {
+        kvg_bounds_inflate_in_place(&plane, (kvg_point){ 2.5f * fmaxf(blur->stddev, 0.0f), 2.5f * fmaxf(blur->stddev, 0.0f) });
+        kvg_bounds_transform_in_place(&plane, &to_target);
+        if (!kvg__api_projected_affine(api, &to_target, blur->rect)) return clip ? kvg__api_empty_clip(api) : kvg_ok;
+    }
     kvg_transform to_local = to_target;
     kvg_transform_inverse(&to_local);
 
@@ -12600,8 +14475,8 @@ static kvg_result kvg__api_blur(kvg_api * const api, const kvg_blur * const blur
 
     kvg__blur_shape outer = {0};
     kvg__blur_shape inner = {0};
-    if (!empty) kvg__blur_shape_init(&outer, &to_local, &blur->rect, blur->radius, blur->stddev);
-    if (border) kvg__blur_shape_init(&inner, &to_local, &blur->inner_rect, blur->inner_radius, blur->stddev);
+    if (!empty) kvg__blur_shape_init(&outer, &to_local, &blur->rect, blur->radii, blur->stddev);
+    if (border) kvg__blur_shape_init(&inner, &to_local, &blur->inner_rect, blur->inner_radii, blur->stddev);
 
     kvg_transform record_local = to_local;
     record_local.c[4] = outer.translate.x;
@@ -12610,7 +14485,7 @@ static kvg_result kvg__api_blur(kvg_api * const api, const kvg_blur * const blur
         (blur->invert ? KVG__ANALYTIC_INVERT : 0u) |
         (border ? KVG__ANALYTIC_BORDER : 0u);
 
-    koi_u32_4 record[KVG__ANALYTIC_HEADER + 6u];
+    koi_u32_4 record[KVG__ANALYTIC_HEADER + 8u];
     kvg__analytic_header(record, &bounds, &record_local, flags);
     koi_u32_4 * const params = record + KVG__ANALYTIC_HEADER;
     params[0] = kvg__f32_4_bits(
@@ -12618,21 +14493,29 @@ static kvg_result kvg__api_blur(kvg_api * const api, const kvg_blur * const blur
         border ? outer.translate.x - inner.translate.x : 0.0f,
         border ? outer.translate.y - inner.translate.y : 0.0f
     );
-    params[1] = kvg__f32_4_bits(outer.exponent, outer.recip_exponent, outer.scale, outer.stddev_inv);
-    params[2] = kvg__f32_4_bits(outer.min_edge, outer.w, outer.h, outer.r1);
-    params[3] = kvg__f32_4_bits(inner.width, inner.height, 0.0f, 0.0f);
-    params[4] = kvg__f32_4_bits(inner.exponent, inner.recip_exponent, inner.scale, inner.stddev_inv);
-    params[5] = kvg__f32_4_bits(inner.min_edge, inner.w, inner.h, inner.r1);
+    params[1] = kvg__f32_4_bits(outer.scale, outer.stddev_inv, outer.w, outer.h);
+    params[2] = kvg__f32_4_bits(outer.exponent[0], outer.exponent[1], outer.exponent[2], outer.exponent[3]);
+    params[3] = kvg__f32_4_bits(outer.r1[0], outer.r1[1], outer.r1[2], outer.r1[3]);
+    params[4] = kvg__f32_4_bits(inner.width, inner.height, 0.0f, 0.0f);
+    params[5] = kvg__f32_4_bits(inner.scale, inner.stddev_inv, inner.w, inner.h);
+    params[6] = kvg__f32_4_bits(inner.exponent[0], inner.exponent[1], inner.exponent[2], inner.exponent[3]);
+    params[7] = kvg__f32_4_bits(inner.r1[0], inner.r1[1], inner.r1[2], inner.r1[3]);
     if (empty)
     {
         // inverted and empty: covers everything (coverage 0, inverted)
-        params[1] = kvg__f32_4_bits(1.0f, 1.0f, 0.0f, 0.0f);
+        params[1] = kvg__f32_4_bits(0.0f, 0.0f, 0.0f, 0.0f);
+        params[2] = kvg__f32_4_bits(1.0f, 1.0f, 1.0f, 1.0f);
     }
 
+    const kvg_size draws = api->encoder.draw_tags.len;
     KVG_TRY_GUARD(api, kvg__encoder_push_analytic(
-        &api->encoder, kvg__coverage_tag_blur, record, KVG__ANALYTIC_HEADER + 6u,
+        &api->encoder, kvg__coverage_tag_blur, record, KVG__ANALYTIC_HEADER + 8u,
         scope->brushes[0], &brush_transform, scope->object_mix, scope->object_opacity, clip
     ));
+    if (projected && !blur->invert && api->encoder.draw_tags.len > draws)
+    {
+        KVG_TRY_GUARD(api, kvg__encoder_plane_box(&api->encoder, scope->projection, plane));
+    }
     return kvg_ok;
 }
 
@@ -12678,7 +14561,7 @@ static kvg_result kvg__api_mask(kvg_api * const api, const kvg_mask * const mask
     // unrotated (flips are fine) and drawn, not a clip or hit tested: an
     // instance of a mask run
     if (
-        !clip && !mask->invert && !api->encoder.scene && kvg__encoder_hit_scope() == KVG_NULL &&
+        !clip && !mask->invert && !api->encoder.scene && kvg__encoder_hit_scope() == KVG_NULL && !kvg__api_projected(api) &&
         to_target.c[0] != 0.0f && to_target.c[3] != 0.0f && to_target.c[1] == 0.0f && to_target.c[2] == 0.0f
     )
     {
@@ -12699,6 +14582,10 @@ static kvg_result kvg__api_mask(kvg_api * const api, const kvg_mask * const mask
 
     kvg_transform brush_transform = transform;
     kvg_transform_inverse(&brush_transform);
+    if (!kvg__api_projected_affine(api, &to_target, (kvg_bounds){ { 0.0f, 0.0f }, { (float)width, (float)height } }))
+    {
+        return clip ? kvg__api_empty_clip(api) : kvg_ok;
+    }
     kvg_transform to_local = to_target;
     kvg_transform_inverse(&to_local);
 
@@ -12740,6 +14627,102 @@ KVG_EXPORT windz_bundle * kvg_get_wind_bundle()
     return api == KVG_NULL ? KVG_NULL : api->winds;
 }
 
+// A wind as a wind run's instance. Its run's glyph space is the shape's
+// units before the wind's translation: target pixels to it are the wind's
+// linear part's inverse after the scope's (under a projection, after the
+// projection's inverse), the same for a run of text's glyphs; the
+// translation, in that space, is the instance's origin.
+static kvg_result kvg__api_wind_instance(
+    kvg_api * const api,
+    const kvg__scope * const scope,
+    const windz_shape * const shape,
+    const kvg_wind * const wind,
+    const kvg_transform * const transform,
+    const kvg_transform * const brush_transform
+)
+{
+    kvg_transform place = wind->transform != KVG_NULL ? *wind->transform : (kvg_transform)KVG_IDENTITY;
+    kvg_transform_mul(&place, &(kvg_transform)KVG_TRANSLATE(wind->x, wind->y));
+    kvg_transform linear = place;
+    linear.c[4] = 0.0f;
+    linear.c[5] = 0.0f;
+    const kvg_bool projected = kvg__api_projected(api);
+    const kvg_projection * const projection = projected ? scope->projection : KVG_NULL;
+    // (the map the last one's, the same transform, linear part, projection
+    // and target)
+    if (
+        !api->wind_map.valid || api->wind_map.projection != projection || api->wind_map.target != api->encoder.target ||
+        KVG_MEMCMP(&api->wind_map.transform, transform, sizeof(*transform)) != 0 ||
+        KVG_MEMCMP(&api->wind_map.linear, &linear, sizeof(linear)) != 0
+    )
+    {
+        if (kvg_transform_determinant(&linear) == 0.0f) return kvg_ok;
+        api->wind_map.valid = kvg_true;
+        api->wind_map.transform = *transform;
+        api->wind_map.linear = linear;
+        api->wind_map.projection = projection;
+        api->wind_map.target = api->encoder.target;
+        kvg_transform inverse = linear;
+        kvg_transform_inverse(&inverse);
+        api->wind_map.inverse = inverse;
+        // target pixels to the glyph space: the linear part's inverse after
+        // the scope's (brush_transform), after the projection's
+        kvg_transform g = inverse;
+        kvg_transform_mul(&g, brush_transform);
+        const float affine[9] = { g.c[0], g.c[2], g.c[4], g.c[1], g.c[3], g.c[5], 0.0f, 0.0f, 1.0f };
+        KVG_MEMCPY(api->wind_map.to_glyphs, affine, sizeof(affine));
+        KVG_MEMSET(&api->wind_map.p, 0, sizeof(api->wind_map.p));
+        if (projected)
+        {
+            api->wind_map.p = kvg__encoder_projection(&api->encoder);
+            float pinv[9];
+            kvg__h_inverse(api->wind_map.p.h, pinv);
+            for (kvg_u32 i = 0; i < 3u; i++)
+            {
+                for (kvg_u32 j = 0; j < 3u; j++)
+                {
+                    api->wind_map.to_glyphs[i * 3u + j] = affine[i * 3u] * pinv[j] + affine[i * 3u + 1u] * pinv[3u + j] + affine[i * 3u + 2u] * pinv[6u + j];
+                }
+            }
+        }
+    }
+    const kvg_transform * const inverse = &api->wind_map.inverse;
+    koi_f32_2 origin;
+    origin.x = inverse->c[0] * place.c[4] + inverse->c[2] * place.c[5];
+    origin.y = inverse->c[1] * place.c[4] + inverse->c[3] * place.c[5];
+    const float * const to_glyphs = api->wind_map.to_glyphs;
+
+    kvg_transform to_target = *transform;
+    kvg_transform_mul(&to_target, &place);
+    kvg_bounds bounds = { { shape->bounds.min.x, shape->bounds.min.y }, { shape->bounds.max.x, shape->bounds.max.y } };
+    koi_f32_2 center = { 0.5f * (bounds.min.x + bounds.max.x), 0.5f * (bounds.min.y + bounds.max.y) };
+    kvg_transform_apply_xy(&to_target, &center.x, &center.y);
+    kvg_bounds_transform_in_place(&bounds, &to_target);
+    const kvg_bounds plane = bounds;
+    if (projected)
+    {
+        const kvg__projection * const p = &api->wind_map.p;
+        // (its center behind the camera: dropped)
+        const float w = p->h[6] * center.x + p->h[7] * center.y + p->h[8];
+        if (!(w > p->w_min)) return kvg_ok;
+        const koi_f32_2 c = {
+            (p->h[0] * center.x + p->h[1] * center.y + p->h[2]) / w,
+            (p->h[3] * center.x + p->h[4] * center.y + p->h[5]) / w,
+        };
+        center = c;
+        bounds = kvg__projected_bounds(p, bounds);
+    }
+    if (!(bounds.min.x < bounds.max.x) || !(bounds.min.y < bounds.max.y)) return kvg_ok;
+    const kvg_size instances = api->encoder.mask_instances.len;
+    KVG_TRY_GUARD(api, kvg__encoder_push_wind_instance(
+        &api->encoder, bounds, shape, origin, to_glyphs, scope->fill == kvg_fill_even_odd, center,
+        scope->brushes[0], brush_transform, scope->object_mix, scope->object_opacity
+    ));
+    // (its run's box on the plane, for the scheduler)
+    if (projected && api->encoder.mask_instances.len > instances) KVG_TRY_GUARD(api, kvg__encoder_plane_box(&api->encoder, scope->projection, plane));
+    return kvg_ok;
+}
+
 static kvg_result kvg__api_wind(kvg_api * const api, const kvg_wind * const wind, const kvg_bool clip)
 {
     KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
@@ -12756,9 +14739,16 @@ static kvg_result kvg__api_wind(kvg_api * const api, const kvg_wind * const wind
 
     kvg_transform transform, brush_transform;
     kvg__api_draw_transforms(api, &transform, &brush_transform);
+    // drawn, not a clip or hit tested: an instance of a wind run
+    if (!clip && !api->encoder.scene && kvg__encoder_hit_scope() == KVG_NULL)
+    {
+        return kvg__api_wind_instance(api, scope, shape, wind, &transform, &brush_transform);
+    }
     kvg_transform to_target = transform;
     if (wind->transform != KVG_NULL) kvg_transform_mul(&to_target, wind->transform);
     kvg_transform_mul(&to_target, &(kvg_transform)KVG_TRANSLATE(wind->x, wind->y));
+    const kvg_bounds shape_bounds = { { shape->bounds.min.x, shape->bounds.min.y }, { shape->bounds.max.x, shape->bounds.max.y } };
+    if (!kvg__api_projected_affine(api, &to_target, shape_bounds)) return clip ? kvg__api_empty_clip(api) : kvg_ok;
     kvg_transform to_local = to_target;
     kvg_transform_inverse(&to_local);
 
@@ -13056,7 +15046,7 @@ KVG_EXPORT kvg_result kvg_push_layer()
 }
 
 static kvg_result kvg__api_end_filter(kvg_api * api, kvg__filter_layer * filter);
-static void kvg__device_hits_collect(kvg_api * api);
+static void kvg__device_hits_collect(kvg_api * api, kvg_bool wait_oldest);
 static kvg__filter_layer * kvg__api_current_filter(kvg_api * api);
 static void kvg__api_swap_encoder_at(kvg_api * api, kvg_u32 index);
 static kvg_result kvg__api_target_run(kvg_api * api);
@@ -13283,9 +15273,21 @@ static kvg_bool kvg__filter_spatial(const kvg_filter_kind kind)
         case kvg_filter_erode:
         case kvg_filter_convolve:
         case kvg_filter_diffuse_lighting:
-        case kvg_filter_specular_lighting: return kvg_true;
+        case kvg_filter_specular_lighting:
+        case kvg_filter_effect: return kvg_true;
         default: return kvg_false;
     }
+}
+
+// whether the frame has room for filters' effects' parameters
+static kvg_bool kvg__effect_params_fit(const kvg_api * const api, const kvg_filter * const filters, const kvg_size filters_n)
+{
+    kvg_size n = api->effect_params_n;
+    for (kvg_size i = 0; i < filters_n; i++)
+    {
+        if (filters[i].kind == kvg_filter_effect) n += (filters[i].params_n + 3u) & ~3u;
+    }
+    return n <= KVG_FRAME_EFFECT_PARAMS;
 }
 
 static kvg_bool kvg__filter_valid(const kvg_filter * const f)
@@ -13301,6 +15303,8 @@ static kvg_bool kvg__filter_valid(const kvg_filter * const f)
         }
         case kvg_filter_diffuse_lighting:
         case kvg_filter_specular_lighting: return f->lighting != KVG_NULL && f->lighting->light <= kvg_light_spot;
+        case kvg_filter_effect:
+            return f->effect != KVG_NULL && f->params_n <= KVG_MAX_EFFECT_PARAMS && (f->params != KVG_NULL || f->params_n == 0u);
         default: return f->kind >= kvg_filter_blur && f->kind <= kvg_filter_specular_lighting;
     }
 }
@@ -13352,7 +15356,9 @@ static void kvg__filter_steps_build(
     kvg_u32 * const steps_count,
     kvg__color_matrix * const m_out,
     kvg_bool * const has_m_out,
-    const koi_f32_4 luma
+    const koi_f32_4 luma,
+    float * const params,
+    kvg_u32 * const params_n
 )
 {
     const float scale_x = sqrtf(t->c[0] * t->c[0] + t->c[2] * t->c[2]);
@@ -13402,6 +15408,18 @@ static void kvg__filter_steps_build(
             kvg__filter_light(f->lighting, f->kind == kvg_filter_specular_lighting, t, step.light);
             step.radius_x = 1;
             step.radius_y = 1;
+        }
+        else if (f->kind == kvg_filter_effect)
+        {
+            // its reach: the layer's contents with that much room round them
+            const float r = fmaxf(f->amount, 0.0f);
+            step.effect = f->effect;
+            // (room checked: kvg__effect_params_fit)
+            step.params_at = *params_n;
+            if (f->params_n > 0u) KVG_MEMCPY(params + *params_n, f->params, f->params_n * sizeof(float));
+            *params_n += (f->params_n + 3u) & ~3u;
+            step.radius_x = (kvg_i32)fminf(ceilf(r * scale_x), (float)KVG__EFFECT_MAX_REACH);
+            step.radius_y = (kvg_i32)fminf(ceilf(r * scale_y), (float)KVG__EFFECT_MAX_REACH);
         }
         else
         {
@@ -13462,6 +15480,52 @@ KVG_EXPORT kvg_result kvg_set_layer_filter(const kvg_filter * const filter)
     return kvg_set_layer_filters(filter, 1u);
 }
 
+// an effect: its code, a hook for kvg_effect_color's hook point
+struct kvg_effect
+{
+    koi_hook * hook;
+};
+
+KVG_EXPORT kvg_result kvg_create_effect(const char * const source, kvg_effect ** const effect, kvg_effect_error * const error)
+{
+    if (error != KVG_NULL) KVG_MEMSET(error, 0, sizeof(*error));
+    if (source == KVG_NULL || effect == KVG_NULL) return kvg_error;
+    *effect = KVG_NULL;
+    kvg_effect * const made = (kvg_effect *)KVG_MALLOC(sizeof(kvg_effect));
+    if (made == KVG_NULL) return kvg_alloc;
+    koi_hook_error why;
+    KVG_MEMSET(&why, 0, sizeof(why));
+    const koi_result compiled = koi_hook_create(kvg_effect_color, source, &made->hook, &why);
+    if (compiled != KOI_SUCCESS)
+    {
+        if (error != KVG_NULL)
+        {
+            error->line = why.line;
+            error->column = why.column;
+            if (compiled == KOI_ERROR_UNSUPPORTED) snprintf(error->message, sizeof(error->message), "effects need koi's hooks (KOI_HOOKS)");
+            else KVG_MEMCPY(error->message, why.message, sizeof(error->message) < sizeof(why.message) ? sizeof(error->message) : sizeof(why.message));
+            error->message[sizeof(error->message) - 1u] = '\0';
+        }
+        KVG_FREE(made);
+        return kvg_error;
+    }
+    *effect = made;
+    return kvg_ok;
+}
+
+KVG_EXPORT void kvg_delete_effect(kvg_effect * const effect)
+{
+    if (effect == KVG_NULL) return;
+    koi_hook_destroy(effect->hook);
+    KVG_FREE(effect);
+}
+
+KVG_EXPORT kvg_result kvg_set_effect_uniform(kvg_effect * const effect, const char * const name, const float * const values, const kvg_u32 n)
+{
+    if (effect == KVG_NULL || name == KVG_NULL || values == KVG_NULL || n == 0u) return kvg_error;
+    return koi_hook_set_uniform(effect->hook, name, values, (unsigned)n) == KOI_SUCCESS ? kvg_ok : kvg_error;
+}
+
 KVG_EXPORT kvg_result kvg_set_layer_filters(const kvg_filter * const filters, const kvg_size filters_n)
 {
     kvg_api * const api = kvg_get_api();
@@ -13484,7 +15548,10 @@ KVG_EXPORT kvg_result kvg_set_layer_filters(const kvg_filter * const filters, co
     kvg_u32 steps_n;
     kvg__color_matrix m;
     kvg_bool has_m;
-    kvg__filter_steps_build(filters, filters_n, &kvg__api_get_current_scope()->transform, steps, &steps_n, &m, &has_m, api->luma);
+    kvg_transform filter_transform = kvg__api_get_current_scope()->transform;
+    kvg__api_projected_affine(api, &filter_transform, (kvg_bounds){ { 0.0f, 0.0f }, { 0.0f, 0.0f } });
+    KVG_ENSURE_GUARD(api, kvg_error, kvg__effect_params_fit(api, filters, filters_n));
+    kvg__filter_steps_build(filters, filters_n, &filter_transform, steps, &steps_n, &m, &has_m, api->luma, api->effect_params, &api->effect_params_n);
 
     // color filters alone: applied as the layer ends
     if (steps_n == 0)
@@ -13564,6 +15631,22 @@ static kvg_result kvg__api_end_filter(kvg_api * const api, kvg__filter_layer * c
         };
         KVG_TRY_GUARD(api, kvg_create_texture_brush(&(kvg_texture){ .cpu = slices, .layer = f->slice, .quality = kvg_quality_low }, &brush));
     }
+    else if (api->backend == kvg_backend_hybrid)
+    {
+        kvg_cpu_texture * const slices = &api->cpu.filters[f->texture];
+        *slices = (kvg_cpu_texture){
+            .format = kvg_pixel_format_rgba32f,
+            .width = api->cpu.width,
+            .height = api->cpu.height,
+            .layers = api->filter_slices[f->texture],
+            .pixels = slices,
+        };
+        KVG_TRY_GUARD(api, kvg__device_filters_reserve(&api->device, f->texture));
+        KVG_TRY_GUARD(api, kvg_create_texture_brush(
+            &(kvg_texture){ .cpu = slices, .texture = api->device.filters[f->texture], .layer = f->slice, .quality = kvg_quality_low },
+            &brush
+        ));
+    }
     else
     {
         KVG_TRY_GUARD(api, kvg__device_filters_reserve(&api->device, f->texture));
@@ -13618,7 +15701,10 @@ KVG_EXPORT kvg_result kvg_set_layer_backdrop_filters(const kvg_filter * const fi
     kvg_u32 steps_n;
     kvg__color_matrix m;
     kvg_bool has_m;
-    kvg__filter_steps_build(filters, filters_n, &kvg__api_get_current_scope()->transform, steps, &steps_n, &m, &has_m, api->luma);
+    kvg_transform filter_transform = kvg__api_get_current_scope()->transform;
+    kvg__api_projected_affine(api, &filter_transform, (kvg_bounds){ { 0.0f, 0.0f }, { 0.0f, 0.0f } });
+    KVG_ENSURE_GUARD(api, kvg_error, kvg__effect_params_fit(api, filters, filters_n));
+    kvg__filter_steps_build(filters, filters_n, &filter_transform, steps, &steps_n, &m, &has_m, api->luma, api->effect_params, &api->effect_params_n);
     if (steps_n == 0)
     {
         // nothing filters it
@@ -13712,6 +15798,22 @@ KVG_EXPORT kvg_result kvg_set_layer_backdrop_filters(const kvg_filter * const fi
             .pixels = slices,
         };
         KVG_TRY_GUARD(api, kvg_create_texture_brush(&(kvg_texture){ .cpu = slices, .layer = f->slice, .quality = kvg_quality_low }, &brush));
+    }
+    else if (api->backend == kvg_backend_hybrid)
+    {
+        kvg_cpu_texture * const slices = &api->cpu.filters[texture];
+        *slices = (kvg_cpu_texture){
+            .format = kvg_pixel_format_rgba32f,
+            .width = api->cpu.width,
+            .height = api->cpu.height,
+            .layers = api->filter_slices[texture],
+            .pixels = slices,
+        };
+        KVG_TRY_GUARD(api, kvg__device_filters_reserve(&api->device, texture));
+        KVG_TRY_GUARD(api, kvg_create_texture_brush(
+            &(kvg_texture){ .cpu = slices, .texture = api->device.filters[texture], .layer = f->slice, .quality = kvg_quality_low },
+            &brush
+        ));
     }
     else
     {
@@ -13810,18 +15912,66 @@ KVG_EXPORT kvg_result kvg_get_hits(
     KVG_ENSURE_GUARD(api, kvg_error, hits_n != KVG_NULL && (hits != KVG_NULL || max == 0));
     *hits_n = 0;
     if (frame != KVG_NULL) *frame = 0;
-    if (api->backend != kvg_backend_cpu) kvg__device_hits_collect(api);
-    for (kvg_u32 p = 0; p < api->hit_results_n; p++)
+    const kvg__hit_frame * const f = &api->hit_read;
+    for (kvg_u32 p = 0; p < f->results_n; p++)
     {
-        const kvg__hit_result * const r = &api->hit_results[p];
+        const kvg__hit_result * const r = &f->results[p];
         if (r->probe != probe_id) continue;
         const kvg_size n = r->hits_n < max ? r->hits_n : max;
         KVG_MEMCPY(hits, r->hits, n * sizeof(kvg_hit));
         *hits_n = n;
-        if (frame != KVG_NULL) *frame = api->hit_frame;
+        if (frame != KVG_NULL) *frame = f->frame;
         break;
     }
     return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_get_hit_probes(kvg_hit_probe * const probes, const kvg_size max, kvg_size * const probes_n)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ENSURE_GUARD(api, kvg_error, probes_n != KVG_NULL && (probes != KVG_NULL || max == 0));
+    const kvg__hit_frame * const f = &api->hit_read;
+    *probes_n = f->results_n < max ? f->results_n : max;
+    KVG_MEMCPY(probes, f->probes, *probes_n * sizeof(kvg_hit_probe));
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_next_hits(kvg_u64 * const frame)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ENSURE_GUARD(api, kvg_error, frame != KVG_NULL);
+    *frame = 0;
+    if (!kvg__cpu_front(api)) kvg__device_hits_collect(api, kvg_false);
+    if (api->hit_queue_n == 0u) return kvg_ok;
+    api->hit_read = api->hit_queue[api->hit_queue_first];
+    api->hit_queue_first = (api->hit_queue_first + 1u) % KVG_HIT_QUEUE;
+    api->hit_queue_n--;
+    *frame = api->hit_read.frame;
+    return kvg_ok;
+}
+
+// a frame hit tested, queued with its probes (no hits yet); the oldest
+// unread dropped for it when the queue's full
+static kvg__hit_frame * kvg__hit_frame_queue(kvg_api * const api, const kvg_u64 frame, const kvg_hit_probe * const probes, const kvg_u32 probes_n)
+{
+    if (api->hit_queue_n == KVG_HIT_QUEUE)
+    {
+        api->hit_queue_first = (api->hit_queue_first + 1u) % KVG_HIT_QUEUE;
+        api->hit_queue_n--;
+        api->hit_dropped++;
+    }
+    kvg__hit_frame * const f = &api->hit_queue[(api->hit_queue_first + api->hit_queue_n) % KVG_HIT_QUEUE];
+    api->hit_queue_n++;
+    f->frame = frame;
+    f->results_n = probes_n;
+    for (kvg_u32 p = 0; p < probes_n; p++)
+    {
+        f->probes[p] = probes[p];
+        f->results[p] = (kvg__hit_result){ .probe = probes[p].id };
+    }
+    return f;
 }
 
 // a draw's distance to a probe into its result: by id, the nearest (then
@@ -13907,6 +16057,7 @@ static kvg_result kvg__api_end_clip_path(kvg_api * const api)
         kvg_bounds_extend_point_in_place(&bounds, *kvg__points_get(api->path_builder.points, i));
     }
     kvg_bounds_transform_in_place(&bounds, &transform);
+    bounds = kvg__api_bounds_onto_target(api, &api->encoder, bounds);
     kvg__encoder_top_layer(&api->encoder)->clip_bounds = bounds;
     KVG_TRY_GUARD(api, kvg__encoder_trim_clip(&api->encoder, bounds));
     return kvg_ok;
@@ -14057,6 +16208,7 @@ KVG_EXPORT kvg_result kvg_begin_scene(void)
     api->scene_saved = api->encoder;
     KVG_TRY(kvg__encoder_init(&api->encoder, &api->frame_allocator));
     api->encoder.scene = kvg_true;
+    api->encoder.scopes = &api->scopes;
     return kvg_ok;
 }
 
@@ -14320,11 +16472,13 @@ KVG_EXPORT kvg_bool kvg_scene_is_empty(const kvg_scene * const scene)
     return scene == KVG_NULL || scene->draw_tags.len == 0u;
 }
 
-// a box in pixels through a transform, conservatively
-static kvg__bbox kvg__bbox_transform(const kvg__bbox box, const kvg_transform * const t)
+// a box in pixels through a transform onto the target (and a projection),
+// conservatively
+static kvg__bbox kvg__bbox_onto_target(const kvg_api * const api, const kvg_encoder * const e, const kvg__bbox box, const kvg_transform * const t)
 {
     kvg_bounds b = { { (float)box.x0, (float)box.y0 }, { (float)box.x1, (float)box.y1 } };
     kvg_bounds_transform_in_place(&b, t);
+    b = kvg__api_bounds_onto_target(api, e, b);
     return (kvg__bbox){
         (kvg_i32)fmaxf(floorf(b.min.x), -1073741824.0f), (kvg_i32)fmaxf(floorf(b.min.y), -1073741824.0f),
         (kvg_i32)fminf(ceilf(b.max.x), 1073741824.0f), (kvg_i32)fminf(ceilf(b.max.y), 1073741824.0f),
@@ -14433,9 +16587,22 @@ static kvg_result kvg__encoder_append_scene(
             if (st == KVG_NULL) return kvg_alloc;
             *st = strokes[i];
         }
+        // (each with the projection it's appended under, as a draw's)
+        const kvg__projection projection = kvg__encoder_projection(e);
+        const kvg__projection brush_projection = kvg__projection_inverse(&projection);
+        const kvg_bool projecting = projection.w_min > 0.0f;
+        kvg__encoder_projections * const projected = projecting || e->projected != KVG_NULL ? kvg__encoder_projections_of(e) : KVG_NULL;
+        if ((projecting || e->projected != KVG_NULL) && projected == KVG_NULL) return kvg_alloc;
         const kvg_transform * const transforms = (const kvg_transform *)kvg__scene_items(scene, kvg__scene_transforms);
         for (kvg_size i = 0; i < scene->transforms.len; i++)
         {
+            if (projected != KVG_NULL && (projecting || projected->transforms.len > 0u))
+            {
+                KVG_TRY(kvg__projections_fill(&projected->transforms, &e->allocator, e->transforms.len));
+                kvg__projection * const add = kvg__projections_append_alloc(&projected->transforms, &e->allocator);
+                if (add == KVG_NULL) return kvg_alloc;
+                *add = projection;
+            }
             kvg_transform * const t = kvg__transforms_append_alloc(&e->transforms, &e->allocator);
             if (t == KVG_NULL) return kvg_alloc;
             *t = *to_target;
@@ -14444,6 +16611,13 @@ static kvg_result kvg__encoder_append_scene(
         const kvg_transform * const brush_transforms = (const kvg_transform *)kvg__scene_items(scene, kvg__scene_brush_transforms);
         for (kvg_size i = 0; i < scene->brush_transforms.len; i++)
         {
+            if (projected != KVG_NULL && (projecting || projected->brushes.len > 0u))
+            {
+                KVG_TRY(kvg__projections_fill(&projected->brushes, &e->allocator, e->brush_transforms.len));
+                kvg__projection * const add = kvg__projections_append_alloc(&projected->brushes, &e->allocator);
+                if (add == KVG_NULL) return kvg_alloc;
+                *add = brush_projection;
+            }
             kvg_transform * const t = kvg__transforms_append_alloc(&e->brush_transforms, &e->allocator);
             if (t == KVG_NULL) return kvg_alloc;
             *t = brush_transforms[i];
@@ -14504,7 +16678,7 @@ static kvg_result kvg__encoder_append_scene(
             const kvg_bool unbounded = b.x0 == none.x0 && b.y0 == none.y0 && b.x1 == none.x1 && b.y1 == none.y1;
             kvg__trim_run * const run = kvg__trim_runs_append_alloc(&e->trims, &e->allocator);
             if (run == KVG_NULL) return kvg_alloc;
-            *run = (kvg__trim_run){ trims[i].draw + draws, unbounded ? around : kvg__bbox_intersect(kvg__bbox_transform(b, to_target), around) };
+            *run = (kvg__trim_run){ trims[i].draw + draws, unbounded ? around : kvg__bbox_intersect(kvg__bbox_onto_target(api, e, b, to_target), around) };
         }
         if (scene->trims.len > 0u) KVG_TRY(kvg__encoder_trim_run(e, around));
     }
@@ -14544,6 +16718,7 @@ static kvg_result kvg__encoder_append_scene(
     {
         kvg_bounds b = scene->bounds;
         kvg_bounds_transform_in_place(&b, to_target);
+        b = kvg__api_bounds_onto_target(api, e, b);
         kvg_bounds_extend_point_in_place(&e->bounds, b.min);
         kvg_bounds_extend_point_in_place(&e->bounds, b.max);
     }
@@ -14691,6 +16866,30 @@ static void kvg__color_cache_maintain(kvg_api * const api, const kvg_size keep_e
         entry->mask_id = KVG__MASK_CACHE_FREE;
         entry->generation++;
     }
+}
+
+// cached masks and color glyphs a full atlas (or cache) frees first, to try
+// again: those no frame has used for this many frames (a resize, say, makes
+// glyphs at a new size each frame, and the old ones wait 60 frames otherwise)
+#define KVG__CACHE_EVICT_EPOCHS 2u
+
+// a place in the mask atlas, cached masks unused lately freed for it when
+// it's full
+static kvg_result kvg__mask_atlas_allocate(kvg_api * const api, const kvg_u32 width, const kvg_u32 height, kvg_u32 * const id)
+{
+    const kvg_result allocated = kvg__atlas_allocate(&api->masks, width, height, id);
+    if (allocated != kvg_alloc) return allocated;
+    kvg__mask_cache_maintain(api, KVG__CACHE_EVICT_EPOCHS);
+    return kvg__atlas_allocate(&api->masks, width, height, id);
+}
+
+// the same in the color atlas
+static kvg_result kvg__color_atlas_allocate(kvg_api * const api, const kvg_u32 width, const kvg_u32 height, kvg_u32 * const id)
+{
+    const kvg_result allocated = kvg__atlas_allocate(&api->colors, width, height, id);
+    if (allocated != kvg_alloc) return allocated;
+    kvg__color_cache_maintain(api, KVG__CACHE_EVICT_EPOCHS);
+    return kvg__atlas_allocate(&api->colors, width, height, id);
 }
 
 static int kvg__color_scene_compare(const void * const a, const void * const b)
@@ -14872,11 +17071,16 @@ static kvg_result kvg__api_end_cache(kvg_api * const api)
     const float px1 = ceilf((x1 + pad) * strike) + 1.0f;
     const float py1 = ceilf((y1 + pad) * strike) + 1.0f;
     kvg_u32 id;
-    KVG_TRY_GUARD(api, kvg__atlas_allocate(&api->masks, (kvg_u32)(px1 - px0), (kvg_u32)(py1 - py0), &id));
+    KVG_TRY_GUARD(api, kvg__mask_atlas_allocate(api, (kvg_u32)(px1 - px0), (kvg_u32)(py1 - py0), &id));
     const kvg__atlas_allocation * const allocation = kvg__atlas_get_allocation(&api->masks, id);
     const float rx = (float)allocation->rect.x;
     const float ry = (float)allocation->rect.y;
     state->id = kvg__mask_cache_add(api, id);
+    if (state->id == KVG__CACHE_EMPTY)
+    {
+        kvg__mask_cache_maintain(api, KVG__CACHE_EVICT_EPOCHS);
+        state->id = kvg__mask_cache_add(api, id);
+    }
     if (state->id == KVG__CACHE_EMPTY)
     {
         kvg__atlas_free(&api->masks, id);
@@ -14998,6 +17202,16 @@ typedef struct kvg__text_font
         float scale, inv;
         kvg_u32 run_draw;
     } masks;
+    // its segment's glyphs straight into wind runs, where masks aren't
+    // drawn (turned, or in perspective): when ok, their wind key (glyph_id
+    // 0), and the scope's transform onto the target and its inverse
+    struct
+    {
+        kvg_bool ok;
+        kvg__glyph_key key;
+        kvg_transform transform;
+        kvg_transform brush_transform;
+    } winds;
 } kvg__text_font;
 
 // a glyph's key from its font's: key (seed and glyph_id 0) sealed, or its
@@ -15463,10 +17677,15 @@ static kvg_result kvg__text_color_bitmap(
         if (w > (float)api->options.atlas_dimensions.x || h > (float)api->options.atlas_dimensions.y) return kvg_alloc;
         if (api->backend != kvg_backend_cpu) KVG_TRY(kvg__device_colors_reserve(&api->device, &api->options));
         kvg_u32 bitmap;
-        if (kvg__atlas_allocate(&api->colors, (kvg_u32)w, (kvg_u32)h, &bitmap) != kvg_ok) return kvg_alloc;
+        if (kvg__color_atlas_allocate(api, (kvg_u32)w, (kvg_u32)h, &bitmap) != kvg_ok) return kvg_alloc;
         const kvg__atlas_allocation * const allocation = kvg__atlas_get_allocation(&api->colors, bitmap);
         const float rx = (float)allocation->rect.x, ry = (float)allocation->rect.y;
-        const kvg_u64 slot = kvg__color_cache_add(api, bitmap);
+        kvg_u64 slot = kvg__color_cache_add(api, bitmap);
+        if (slot == KVG__CACHE_EMPTY)
+        {
+            kvg__color_cache_maintain(api, KVG__CACHE_EVICT_EPOCHS);
+            slot = kvg__color_cache_add(api, bitmap);
+        }
         if (slot == KVG__CACHE_EMPTY)
         {
             kvg__atlas_free(&api->colors, bitmap);
@@ -15508,7 +17727,7 @@ static kvg_result kvg__text_color_bitmap(
     const kvg_texture texture = {
         .transform = &texels,
         .texture = api->backend == kvg_backend_cpu ? KVG_NULL : api->device.colors,
-        .cpu = api->backend == kvg_backend_cpu ? &api->cpu.colors_texture : KVG_NULL,
+        .cpu = kvg__cpu_front(api) ? &api->cpu.colors_texture : KVG_NULL,
         .quality = kvg_quality_medium,
         .rect = &rect,
     };
@@ -15608,7 +17827,7 @@ static kvg_result kvg__text_color_glyph(
     }
     const kvg_feature features = scope->features;
     kvg_result drawn = kvg_error;
-    if ((features & kvg_feature_color_glyph_bitmaps) != 0u && kvg__transform_bitmap_allowed(&scope->transform))
+    if ((features & kvg_feature_color_glyph_bitmaps) != 0u && kvg__transform_bitmap_allowed(&scope->transform) && !kvg__api_projected(api))
     {
         drawn = kvg__text_color_bitmap(api, font, glyph_id, scale, x, y, &options);
         if (drawn == kvg_ok || api->last_error != kvg_ok) return drawn;
@@ -15631,7 +17850,7 @@ static void kvg__text_masks_prepare(kvg_api * const api, kvg__text_font * const 
     font->masks.ok = kvg_false;
     font->masks.run_draw = 0xffffffffu;
     const kvg__scope * const scope = kvg__api_get_current_scope();
-    if (api->encoder.scene || api->target_kind != kvg_target_main || kvg__encoder_hit_scope() != KVG_NULL) return;
+    if (api->encoder.scene || api->target_kind != kvg_target_main || kvg__encoder_hit_scope() != KVG_NULL || kvg__api_projected(api)) return;
     if (scope->fill == kvg_fill_none || kvg__scope_has_stroke(scope) || !(scope->object_opacity > 0.0f) || !(scale > 0.0f)) return;
     const kvg_transform * const t = &scope->transform;
     if (!(t->c[0] > 0.0f) || !(t->c[3] > 0.0f) || t->c[1] != 0.0f || t->c[2] != 0.0f) return;
@@ -15697,6 +17916,45 @@ static kvg_bool kvg__text_glyph_fast(kvg_api * const api, kvg__text_font * const
     return kvg_true;
 }
 
+// a segment's glyphs into wind runs (kvg__text_wind_fast) when they'd be
+// winds: filled, not stroked, not masks (turned or in perspective), drawn
+// (not in a scene, not hit tested)
+static void kvg__text_winds_prepare(kvg_api * const api, kvg__text_font * const font)
+{
+    font->winds.ok = kvg_false;
+    const kvg__scope * const scope = kvg__api_get_current_scope();
+    if (font->masks.ok || api->encoder.scene || kvg__encoder_hit_scope() != KVG_NULL) return;
+    if (scope->fill == kvg_fill_none || kvg__scope_has_stroke(scope) || !(scope->object_opacity > 0.0f)) return;
+    if (kvg__transform_bitmap_allowed(&scope->transform) && !kvg__api_projected(api)) return;
+    kvg__api_draw_transforms(api, &font->winds.transform, &font->winds.brush_transform);
+    font->winds.key = kvg__glyph_key_seal((kvg__glyph_key){
+        .font_id = font->font_id, .instance = { font->instance[0], font->instance[1] }, .style = kvg_cache_wind,
+    });
+    font->winds.ok = kvg_true;
+}
+
+// a glyph whose wind is cached drawn from it, at pen (x, y) at scale, into a
+// wind run: kvg_true and *result, else kvg_false (drawn the long way)
+static kvg_bool kvg__text_wind_fast(
+    kvg_api * const api, const kvg__text_font * const font, const kvg_u32 glyph_id, const float scale, const float x, const float y,
+    kvg_result * const result
+)
+{
+    kvg__glyph_key key = font->winds.key;
+    key.glyph_id = glyph_id;
+    kvg_cache_state * const state = kvg__glyph_cache(api, key);
+    if (state == KVG_NULL || state->kind != kvg_cache_wind || state->is_stroke || state->id == KVG__CACHE_EMPTY) return kvg_false;
+    // (drawing it keeps it)
+    if (!windz_bundle_touch_shape(api->winds, state->id)) return kvg_false;
+    const windz_shape * const shape = windz_bundle_get_shape(api->winds, state->id);
+    if (shape == KVG_NULL) return kvg_false;
+    // font units (y up) to text pixels (y down), at the pen
+    const kvg_transform place = { .c = { scale, 0.0f, 0.0f, -scale, x, y } };
+    const kvg_wind wind = { .transform = &place, .id = state->id };
+    *result = kvg__api_wind_instance(api, kvg__api_get_current_scope(), shape, &wind, &font->winds.transform, &font->winds.brush_transform);
+    return kvg_true;
+}
+
 static kvg_result kvg__text_glyph(
     kvg_api * const api,
     kvg__text_font * const font,
@@ -15710,6 +17968,12 @@ static kvg_result kvg__text_glyph(
     {
         kvg_result result;
         if (kvg__text_glyph_fast(api, font, glyph_id, x, y, &result)) return result;
+    }
+    // its wind cached (not a color glyph): straight from it
+    if (font->winds.ok && (font->otf->colr.length == 0u || !hwotf_glyph_has_color(font->otf, glyph_id)))
+    {
+        kvg_result result;
+        if (kvg__text_wind_fast(api, font, glyph_id, scale, x, y, &result)) return result;
     }
     kvg__scope * const scope = kvg__api_get_current_scope();
     const kvg_bool fill = scope->fill != kvg_fill_none;
@@ -15738,7 +18002,7 @@ static kvg_result kvg__text_glyph(
         }
         return kvg_ok;
     }
-    const kvg_bool masks = kvg__transform_bitmap_allowed(&scope->transform);
+    const kvg_bool masks = kvg__transform_bitmap_allowed(&scope->transform) && !kvg__api_projected(api);
     const float strike = kvg__cache_strike(&scope->transform, scale);
 
     if (fill)
@@ -15917,6 +18181,7 @@ KVG_EXPORT kvg_result kvg_draw_text(
                 scoped = kvg_true;
                 kvg__text_part_scope(kvg__api_get_current_scope(), kvg__text_style_brushes(api, segment.tag), 0u);
                 kvg__text_masks_prepare(api, &font, segment.scale);
+                kvg__text_winds_prepare(api, &font);
                 break;
             case scripz_display_kind_glyph:
             {
@@ -16231,7 +18496,7 @@ void kvg__tile_setup(
 __compute__ koi_workgroup_size(KVG__TILE_WG, 1, 1)
 void kvg__tile_count(
     const kvg__line * const lines,
-    const kvg__frame_info * const info,
+    __uniform__ const kvg__frame_info * const info,
     const unsigned * const draw_clip_indices,
     const kvg__bbox * const layer_clips,
     kvg__tile * const tiles,
@@ -16259,7 +18524,7 @@ void kvg__tile_count(
 // per segmented sort bucket (in the workgroup, then globally)
 __compute__ koi_workgroup_size(KVG__TILE_WG, 1, 1)
 void kvg__tile_place(
-    const kvg__frame_info * const info,
+    __uniform__ const kvg__frame_info * const info,
     const unsigned * const offsets,
     unsigned * const draw_tiles,
     _Atomic unsigned * const bump,
@@ -16295,7 +18560,7 @@ void kvg__tile_place(
 __compute__ koi_workgroup_size(KVG__TILE_WG, 1, 1)
 void kvg__tile_lines(
     const kvg__line * const lines,
-    const kvg__frame_info * const info,
+    __uniform__ const kvg__frame_info * const info,
     const unsigned * const draw_clip_indices,
     const kvg__bbox * const layer_clips,
     kvg__tile * const tiles,
@@ -16320,12 +18585,14 @@ void kvg__tile_lines(
     kvg__tile_walk(line, line_i, tb, tiles, base, tiles_capacity, kvg_true);
 }
 
-__host__ __device__ static kvg_bool kvg__analytic_is_masks(const unsigned * const coverage_tag_words, const unsigned draw)
+// a mask run or a wind run
+__host__ __device__ static kvg_bool kvg__analytic_is_run(const unsigned * const coverage_tag_words, const unsigned draw)
 {
-    return (kvg__tag_byte(coverage_tag_words, draw) & kvg__coverage_tag_kind_mask) == kvg__coverage_tag_masks;
+    const unsigned kind = kvg__tag_byte(coverage_tag_words, draw) & kvg__coverage_tag_kind_mask;
+    return kind == kvg__coverage_tag_masks || kind == kvg__coverage_tag_winds;
 }
 
-// an analytic entry's tiles: a mask run's instances, else one
+// an analytic entry's tiles: a run's instances, else one
 __host__ __device__ static unsigned kvg__analytic_tiles_n(
     const unsigned * const coverage_tag_words,
     const kvg__coverage_monoid * const coverage_monoids,
@@ -16333,7 +18600,7 @@ __host__ __device__ static unsigned kvg__analytic_tiles_n(
     const unsigned draw
 )
 {
-    if (!kvg__analytic_is_masks(coverage_tag_words, draw)) return 1u;
+    if (!kvg__analytic_is_run(coverage_tag_words, draw)) return 1u;
     const unsigned offset = kvg__coverage_tag_prefix_tag_monoid(coverage_tag_words, coverage_monoids, draw).data_offset;
     return coverage_data[offset + 1u].y;
 }
@@ -16362,7 +18629,7 @@ __host__ __device__ static kvg__bbox kvg__tile_analytic_pixels(
 
 __compute__ koi_workgroup_size(KVG__TILE_WG, 1, 1)
 void kvg__tile_analytic_count(
-    const kvg__frame_info * const info,
+    __uniform__ const kvg__frame_info * const info,
     const unsigned * const coverage_tag_words,
     const kvg__coverage_monoid * const coverage_monoids,
     const koi_u32_4 * const coverage_data,
@@ -16380,7 +18647,7 @@ void kvg__tile_analytic_count(
 
 __compute__ koi_workgroup_size(KVG__TILE_WG, 1, 1)
 void kvg__tile_analytic(
-    const kvg__frame_info * const info,
+    __uniform__ const kvg__frame_info * const info,
     const unsigned * const coverage_tag_words,
     const kvg__coverage_monoid * const coverage_monoids,
     const koi_u32_4 * const coverage_data,
@@ -16399,8 +18666,8 @@ void kvg__tile_analytic(
     tile.coverage_index = draw;
     tile.xy = (unsigned)px.x0 / KVG__TILE_WIDTH | (((unsigned)px.y0 / KVG__TILE_HEIGHT) << 16u);
     tile.line = KVG__TILE_ANALYTIC;
-    // a mask run's: one an instance, its x the instance's index
-    const kvg_bool masks = kvg__analytic_is_masks(coverage_tag_words, draw);
+    // a run's: one an instance, its x the instance's index
+    const kvg_bool masks = kvg__analytic_is_run(coverage_tag_words, draw);
     const unsigned n = kvg__analytic_tiles_n(coverage_tag_words, coverage_monoids, coverage_data, draw);
     for (unsigned i = 0u; i < n && draw_tiles[draw] + i < tiles_capacity; i++)
     {
@@ -33910,7 +36177,7 @@ __host__ __device__ static unsigned kvg__segsort_segment_len(const unsigned * co
 // (it's rerun): its ends count tiles past the buffers
 __compute__ koi_workgroup_size(KVG__SEGSORT_WG, 1, 1)
 void kvg__segsort_group(
-    const kvg__frame_info * const info,
+    __uniform__ const kvg__frame_info * const info,
     const unsigned * const ends,
     const unsigned * const bump,
     _Atomic unsigned * const counts,
@@ -34776,7 +37043,7 @@ __compute__ koi_workgroup_size(KVG__STRIP_WG, 1, 1)
 void kvg__strip_cells(
     const kvg__tile * const tiles,
     const kvg__line * const lines,
-    const kvg__frame_info * const info,
+    __uniform__ const kvg__frame_info * const info,
     const unsigned * const draw_clip_indices,
     const kvg__bbox * const layer_clips,
     const unsigned * const sizes,
@@ -34848,7 +37115,7 @@ void kvg__strip_locations(
 __compute__ koi_workgroup_size(KVG__STRIP_WG, 1, 1)
 void kvg__strip_alphas(
     const kvg__tile * const tiles,
-    const kvg__frame_info * const info,
+    __uniform__ const kvg__frame_info * const info,
     const unsigned * const draw_clip_indices,
     const kvg__bbox * const layer_clips,
     const unsigned * const coverage_tag_words,
@@ -34928,6 +37195,7 @@ void kvg__strip_spans(
     unsigned * const sizes,
     const kvg__strip_monoid * const monoids,
     unsigned * const counts,
+    unsigned * const spans_count,
     const unsigned alphas_capacity,
     const unsigned spans_capacity
 )
@@ -34946,6 +37214,9 @@ void kvg__strip_spans(
     }
     counts[spans_n] = 0u;
     sizes[kvg__strip_size_spans] = spans_n + 1u;
+    // (and for the spans' scan, in a buffer of its own: see
+    // kvg__strip_buffers.spans_n)
+    spans_count[0] = spans_n + 1u;
     kvg__dispatch_write(dispatch, kvg__dispatch_slot_spans, spans_n);
     kvg__u32_sum_prefix_write_dispatch(spans_n + 1u < spans_capacity ? spans_n + 1u : spans_capacity, dispatch, kvg__dispatch_slot_spans_scan * 3u);
 }
@@ -34965,7 +37236,7 @@ __device__ static kvg_bool kvg__strip_column_covered(koi_utexture2d alphas, cons
 __compute__ koi_workgroup_size(KVG__STRIP_WG, 1, 1)
 void kvg__strip_count(
     const kvg__tile * const tiles,
-    const kvg__frame_info * const info,
+    __uniform__ const kvg__frame_info * const info,
     const unsigned * const draw_clip_indices,
     const kvg__bbox * const layer_clips,
     const unsigned * const sizes,
@@ -35025,10 +37296,10 @@ __device__ static kvg__strip kvg__strip_analytic_rect(
     const unsigned draw = tile.coverage_index;
     unsigned offset = kvg__coverage_tag_prefix_tag_monoid(coverage_tag_words, coverage_monoids, draw).data_offset;
     unsigned alpha = offset;
-    if (kvg__analytic_is_masks(coverage_tag_words, draw))
+    if (kvg__analytic_is_run(coverage_tag_words, draw))
     {
         const koi_u32_4 run = coverage_data[offset + 1u];
-        offset = info[0].mask_instances_base + run.x + 2u * tile.xy;
+        offset = info[0].mask_instances_base + run.x + KVG__RUN_STRIDE(run.z) * tile.xy;
         alpha = offset | (run.z << 29u) | KVG__STRIP_ALPHA_INSTANCE;
     }
     const kvg__bbox px = kvg__analytic_pixels(coverage_data, offset, clip);
@@ -35045,7 +37316,7 @@ __device__ static kvg__strip kvg__strip_analytic_rect(
 __compute__ koi_workgroup_size(KVG__STRIP_WG, 1, 1)
 void kvg__strip_analytic(
     const kvg__tile * const tiles,
-    const kvg__frame_info * const info,
+    __uniform__ const kvg__frame_info * const info,
     const unsigned * const draw_clip_indices,
     const kvg__bbox * const layer_clips,
     const unsigned * const coverage_tag_words,
@@ -35073,7 +37344,7 @@ void kvg__strip_analytic(
 __compute__ koi_workgroup_size(KVG__STRIP_WG, 1, 1)
 void kvg__strip_emit(
     const kvg__tile * const tiles,
-    const kvg__frame_info * const info,
+    __uniform__ const kvg__frame_info * const info,
     const unsigned * const draw_clip_indices,
     const kvg__bbox * const layer_clips,
     const unsigned * const sizes,
@@ -35213,6 +37484,11 @@ typedef struct kvg__strip_buffers
     koi_dptr(kvg_u32) counts;
     koi_dptr(kvg_u32) offsets;
     koi_dptr(kvg_u32) offsets_reduced;
+    // the spans' count, written with sizes' for their scan: there, sizes
+    // shares its binding with the offsets it writes (the strip pool), which
+    // makes it read-write, and its loads not uniform (WGSL's barriers need
+    // the count to be)
+    koi_dptr(kvg_u32) spans_n;
     koi_utexture2d alphas;
     koi_dptr(kvg__strip) strips;
     koi_dptr(koi_u32_4) coverage_data;
@@ -35290,7 +37566,7 @@ static kvg_result kvg__strip_launch(
     ));
     KVG__STRIP_TRY(koi_launch(
         kvg__strip_spans, koi_dim3_make(1, 1, 1),
-        bump, (koi_dptr(void))b.dispatch, sizes, b.monoids, b.counts, alphas_capacity, locations_capacity + 1u
+        bump, (koi_dptr(void))b.dispatch, sizes, b.monoids, b.counts, b.spans_n, alphas_capacity, locations_capacity + 1u
     ));
     KVG__STRIP_TRY(koi_launch_indirect(
         kvg__strip_count, b.dispatch + kvg__dispatch_slot_spans,
@@ -35298,7 +37574,7 @@ static kvg_result kvg__strip_launch(
     ));
     KVG__STRIP_TRY(kvg__u32_sum_prefix_sum_indirect_dispatched(
         b.counts, b.offsets_reduced, b.offsets, locations_capacity + 1u,
-        sizes + kvg__strip_size_spans, b.dispatch + kvg__dispatch_slot_spans_scan
+        b.spans_n, b.dispatch + kvg__dispatch_slot_spans_scan
     ));
     KVG__STRIP_TRY(koi_launch_indirect(
         kvg__strip_emit, b.dispatch + kvg__dispatch_slot_spans,
@@ -35426,7 +37702,7 @@ __host__ __device__ static koi_f32_4 kvg__premultiply(const koi_f32_4 c)
 __host__ __device__ static kvg_transform kvg__draw_brush_transform(
     const kvg__draw_tag tag,
     const kvg__draw_monoid monoid,
-    const kvg_transform * const brush_transforms
+    __arena__ const kvg_transform * const brush_transforms
 )
 {
     const unsigned index = monoid.brush_transform_index + ((tag & kvg__draw_tag_brush_transform) != 0u ? 1u : 0u);
@@ -35438,7 +37714,9 @@ __host__ __device__ static kvg__paint kvg__paint_decode(
     const kvg__draw_monoid * const draw_monoids,
     const unsigned * const draw_paints,
     const koi_u32_4 * const brush_data,
-    const kvg_transform * const brush_transforms,
+    __arena__ const kvg_transform * const brush_transforms,
+    __arena__ const kvg__projection * const brush_projections,
+    const unsigned brush_projections_n,
     const unsigned draw
 )
 {
@@ -35565,19 +37843,53 @@ __host__ __device__ static kvg__paint kvg__paint_decode(
 
     // target pixels to the paint's space: t after the brush transform
     const kvg_transform b = kvg__draw_brush_transform(tag, monoid, brush_transforms);
-    out.t2 = koi_u32_4_make(
-        koi_f32_as_u32(t.c[0] * b.c[0] + t.c[2] * b.c[1]),
-        koi_f32_as_u32(t.c[0] * b.c[2] + t.c[2] * b.c[3]),
-        koi_f32_as_u32(t.c[0] * b.c[4] + t.c[2] * b.c[5] + t.c[4]),
-        0u
-    );
-    out.t3 = koi_u32_4_make(
-        koi_f32_as_u32(t.c[1] * b.c[0] + t.c[3] * b.c[1]),
-        koi_f32_as_u32(t.c[1] * b.c[2] + t.c[3] * b.c[3]),
-        koi_f32_as_u32(t.c[1] * b.c[4] + t.c[3] * b.c[5] + t.c[5]),
-        0u
-    );
+    const float r0[3] = {
+        t.c[0] * b.c[0] + t.c[2] * b.c[1],
+        t.c[0] * b.c[2] + t.c[2] * b.c[3],
+        t.c[0] * b.c[4] + t.c[2] * b.c[5] + t.c[4],
+    };
+    const float r1[3] = {
+        t.c[1] * b.c[0] + t.c[3] * b.c[1],
+        t.c[1] * b.c[2] + t.c[3] * b.c[3],
+        t.c[1] * b.c[4] + t.c[3] * b.c[5] + t.c[5],
+    };
+    // under a projection, after its inverse (target pixels to the plane):
+    // rows over the last one, its first two in the w's (the paint's w is
+    // g x + h y + 1). Its last entry kept from 0: a horizon a millionth of a
+    // pixel off.
+    const unsigned brush = monoid.brush_transform_index + ((tag & kvg__draw_tag_brush_transform) != 0u ? 1u : 0u);
+    if (brush > 0u && brush <= brush_projections_n && brush_projections[brush - 1u].w_min > 0.0f)
+    {
+        const kvg__projection q = brush_projections[brush - 1u];
+        const float least = 1e-6f * (fabsf(q.h[6]) + fabsf(q.h[7]));
+        float k = q.h[8];
+        if (fabsf(k) < least) k = k < 0.0f ? -least : least;
+        const float inv = 1.0f / k;
+        float m0[3];
+        float m1[3];
+        for (unsigned c = 0u; c < 3u; c++)
+        {
+            m0[c] = (r0[0] * q.h[c] + r0[1] * q.h[3u + c] + r0[2] * q.h[6u + c]) * inv;
+            m1[c] = (r1[0] * q.h[c] + r1[1] * q.h[3u + c] + r1[2] * q.h[6u + c]) * inv;
+        }
+        out.t0.x |= KVG__PAINT_PROJECTIVE;
+        out.t2 = koi_u32_4_make(koi_f32_as_u32(m0[0]), koi_f32_as_u32(m0[1]), koi_f32_as_u32(m0[2]), koi_f32_as_u32(q.h[6] * inv));
+        out.t3 = koi_u32_4_make(koi_f32_as_u32(m1[0]), koi_f32_as_u32(m1[1]), koi_f32_as_u32(m1[2]), koi_f32_as_u32(q.h[7] * inv));
+        return out;
+    }
+    out.t2 = koi_u32_4_make(koi_f32_as_u32(r0[0]), koi_f32_as_u32(r0[1]), koi_f32_as_u32(r0[2]), 0u);
+    out.t3 = koi_u32_4_make(koi_f32_as_u32(r1[0]), koi_f32_as_u32(r1[1]), koi_f32_as_u32(r1[2]), 0u);
     return out;
+}
+
+// a target pixel in a paint's space (its t2 and t3: rows; projective, w's
+// in their w and over g x + h y + 1)
+__host__ __device__ static koi_f32_2 kvg__paint_point(const unsigned word, const koi_f32_4 x0, const koi_f32_4 x1, const float px, const float py)
+{
+    const koi_f32_2 p = koi_f32_2_make(x0.x * px + x0.y * py + x0.z, x1.x * px + x1.y * py + x1.z);
+    if ((word & KVG__PAINT_PROJECTIVE) == 0u) return p;
+    const float w = x0.w * px + x1.w * py + 1.0f;
+    return koi_f32_2_make(p.x / w, p.y / w);
 }
 
 __host__ __device__ static koi_f32_4 kvg__paint_color(const koi_u32_4 t0)
@@ -35601,14 +37913,23 @@ void kvg__paint_decode_draws(
     const kvg__draw_monoid * const draw_monoids,
     const unsigned * const draw_paints,
     const koi_u32_4 * const brush_data,
-    const kvg_transform * const brush_transforms,
+    void * const scene,
+    const unsigned brush_transforms_at,
+    const unsigned brush_projections_at,
     __texture_format__(rgba32uint) koi_ustorage_texture2d paints,
-    const unsigned draws_n
+    const unsigned draws_n,
+    const unsigned brush_projections_n
 )
 {
     const unsigned draw = koi_global_id.x;
     if (draw >= draws_n) return;
-    const kvg__paint p = kvg__paint_decode(draw_tags, draw_monoids, draw_paints, brush_data, brush_transforms, draw);
+    // (the brush transforms and their projections: in the scene's arena, as
+    // flatten takes them)
+    const unsigned * const words = (const unsigned *)scene;
+    const kvg__paint p = kvg__paint_decode(
+        draw_tags, draw_monoids, draw_paints, brush_data, (const kvg_transform *)(words + brush_transforms_at),
+        (const kvg__projection *)(words + brush_projections_at), brush_projections_n, draw
+    );
     const unsigned i = draw * KVG__PAINT_TEXELS;
     const int x = (int)(i & (KVG__PAINT_TEXTURE_WIDTH - 1u));
     const int y = (int)(i >> KVG__PAINT_TEXTURE_SHIFT);
@@ -35870,10 +38191,13 @@ __host__ __device__ static koi_f32_4 kvg__image_tinted(const unsigned word, cons
 
 // the paint at g, a point in its space: an rgba8 solid from payload, else
 // the draw's paint texels (payload is the draw)
-__device__ static koi_f32_4 kvg__paint_eval(
+// a paint at g in its space; a projective one's at the target pixel (its g
+// isn't interpolated, but mapped there)
+__device__ static koi_f32_4 kvg__paint_eval_at(
     const unsigned word,
     const unsigned payload,
-    const koi_f32_2 g,
+    koi_f32_2 g,
+    const koi_f32_2 pixel,
     koi_utexture2d paints,
     koi_texture2d_array atlas,
     koi_texture2d ramp
@@ -35886,11 +38210,30 @@ __device__ static koi_f32_4 kvg__paint_eval(
     if (kind == KVG__PAINT_SOLID) return color;
     const koi_f32_4 params = kind == KVG__PAINT_LINEAR ? koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f) :
         kvg__u32_4_as_f32_4(kvg__paint_texel(paints, payload, 1u));
+    if ((word & KVG__PAINT_PROJECTIVE) != 0u)
+    {
+        g = kvg__paint_point(
+            word, kvg__u32_4_as_f32_4(kvg__paint_texel(paints, payload, 2u)), kvg__u32_4_as_f32_4(kvg__paint_texel(paints, payload, 3u)),
+            pixel.x, pixel.y
+        );
+    }
     if (kind == KVG__PAINT_IMAGE) return kvg__image_tinted(word, kvg__image_at(atlas, word, params, g), color);
     kvg_bool valid;
     const float t = kvg__gradient_t(word, params, g, &valid);
     if (!valid) return koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f);
     return kvg__f32_4_mul(kvg__ramp_fetch(ramp, kvg__gradient_texel(word, t0.y, t)), color);
+}
+
+__device__ static koi_f32_4 kvg__paint_eval(
+    const unsigned word,
+    const unsigned payload,
+    const koi_f32_2 g,
+    koi_utexture2d paints,
+    koi_texture2d_array atlas,
+    koi_texture2d ramp
+)
+{
+    return kvg__paint_eval_at(word & ~KVG__PAINT_PROJECTIVE, payload, g, g, paints, atlas, ramp);
 }
 
 static koi_f32_4 kvg__cpu_paint_eval(const kvg__cpu_textures * const tex, const unsigned word, const unsigned payload, const koi_f32_2 g)
@@ -35915,8 +38258,8 @@ typedef struct kvg__strip_vertex_output
 {
     koi_f32_4 position __position__;
     koi_f32_2 tex_coord;                        // pixels from the record's x and y
-    koi_f32_2 sample_xy;                        // the paint's space
-    koi_f32_2 scene_at;                         // target pixels, for analytic coverage
+    koi_f32_2 sample_xy;                        // the paint's space (unless it's projective)
+    koi_f32_2 scene_at;                         // target pixels, for analytic coverage and projective paints
     unsigned payload __flat__;                  // an rgba8 solid's color, else the draw
     unsigned paint_and_coverage_flag __flat__;  // the paint word (see kvg__paint)
     unsigned dense_end __flat__;                // alpha columns from tex_coord.x 0
@@ -36039,7 +38382,10 @@ __fragment__ koi_f32_4 kvg__strip_fs(
         a = (float)((kvg__alpha_column(alphas, in.col_idx_or_coverage + dx) >> (8u * row)) & 0xffu) / 255.0f;
     }
     a *= kvg__fast_clip_cover(in.clip, floorf(in.scene_at.x), floorf(in.scene_at.y));
-    const koi_f32_4 color = kvg__paint_eval(in.paint_and_coverage_flag, in.payload, in.sample_xy, paints, atlas, ramp);
+    const koi_f32_4 color = kvg__paint_eval_at(
+        in.paint_and_coverage_flag, in.payload, in.sample_xy, in.scene_at,
+        paints, atlas, ramp
+    );
     // a mask target (R8) keeps coverage: alpha in red
     if ((in.paint_and_coverage_flag & KVG__PAINT_COARSE) != 0u) return koi_f32_4_make(color.w * a, color.w * a, color.w * a, color.w * a);
     return koi_f32_4_make(color.x * a, color.y * a, color.z * a, color.w * a);
@@ -36369,18 +38715,22 @@ __device__ static unsigned kvg__coarse_strips_n(_Atomic unsigned * const bump)
     return atomic_load_explicit(&bump[kvg__bump_slot_strips], memory_order_relaxed);
 }
 
+// The coarse ranges' table: a row each in run order (first draw, first
+// coarse index: a fine pass's coarse draws together) and its end's, then
+// each one's group (continues), fine pass, and the rows by first draw
 __device__ static unsigned kvg__coarse_pass_of(const unsigned * const passes, const unsigned passes_n, const unsigned draw)
 {
+    const unsigned * const by_draw = passes + (passes_n + 1u) * 2u + 2u * passes_n;
     unsigned lo = 0u;
     unsigned hi = passes_n;
     while (lo < hi)
     {
         const unsigned mid = lo + (hi - lo) / 2u;
-        if (passes[mid * 2u] <= draw) lo = mid + 1u;
+        if (passes[by_draw[mid] * 2u] <= draw) lo = mid + 1u;
         else hi = mid;
     }
     if (lo == 0u) return KVG__NOT_FOUND;
-    const unsigned k = lo - 1u;
+    const unsigned k = by_draw[lo - 1u];
     return draw - passes[k * 2u] < passes[k * 2u + 3u] - passes[k * 2u + 1u] ? k : KVG__NOT_FOUND;
 }
 
@@ -36448,7 +38798,7 @@ void kvg__coarse_visit_init(
     const unsigned at = c * KVG__COARSE_BOX_WORDS;
     const koi_u32_4 t0 = kvg__paint_texel(paints, draw, 0u);
     const unsigned kind = t0.x & KVG__PAINT_KIND_MASK;
-    boxes[at + KVG__COARSE_PASS] = k;
+    boxes[at + KVG__COARSE_PASS] = passes[(passes_n + 1u) * 2u + passes_n + k];
     boxes[at + KVG__COARSE_GROUP] = passes[(passes_n + 1u) * 2u + k];
     boxes[at + KVG__COARSE_OWNER] = kind == KVG__PAINT_END_LAYER ? kvg__coarse_index(passes, passes_n, t0.y) : c;
     boxes[at + KVG__COARSE_DRAW] = draw;
@@ -36762,8 +39112,9 @@ void kvg__coarse(
     const unsigned dynamic_start = passes_n * tiles_n + tiles_n * KVG__PTCL_INITIAL;
 
     if (l == 0u) sh_failed = atomic_load_explicit(&bump[kvg__bump_slot_failed], memory_order_relaxed) & (KVG__COARSE_INPUT_STAGES | kvg__bump_stage_table);
-    koi_workgroup_barrier();
-    const unsigned failed = sh_failed;
+    // (a barrier, then the workgroup's one value: uniform, as WGSL wants it
+    // before the barriers below)
+    const unsigned failed = koi_workgroup_uniform_load(&sh_failed);
     if (failed != 0u)
     {
         if (valid)
@@ -37568,8 +39919,7 @@ void kvg__fine(
             if (ar[r] == 0.0f) continue;
             const float sx = (float)px + 0.5f;
             const float sy = (float)(py + r) + 0.5f;
-            const koi_f32_2 g = koi_f32_2_make(x0.x * sx + x0.y * sy + x0.z, x1.x * sx + x1.y * sy + x1.z);
-            const koi_f32_4 color = kvg__paint_eval(t0.x, payload, g, paints, atlas, ramp);
+            const koi_f32_4 color = kvg__paint_eval(t0.x, payload, kvg__paint_point(t0.x, x0, x1, sx, sy), paints, atlas, ramp);
             p[r] = kvg__fine_blend(color, ar[r], p[r], mix, unorm, luma);
         }
     }
@@ -37882,6 +40232,53 @@ void kvg__filter_back(
     koi_storage_texture2d_array_store(filters, koi_i32_2_make(x, y), (int)slice, kvg__color_rows_apply(v, post));
 }
 
+// An effect's hook point (kvg_create_effect): a pixel of the layer, its
+// center in target pixels, its color, to_uv, a target pixel in the source
+// slot's uv, and at, its use's parameters' first word in the params slot.
+// The default: the pixel as it is.
+__hook__ koi_hook_textures(source) koi_hook_buffers(params) koi_hook_uniforms(1024)
+koi_f32_4 kvg_effect_color(koi_f32_2 pixel, koi_f32_2 to_uv, koi_f32_4 color, int at)
+{
+    return color;
+}
+
+// an effect's step: the layer (its pre filter applied) into scratch, which
+// the effect's code reads (its source slot); then the effect's pixels back
+// into the slice
+__compute__ koi_workgroup_size(KVG__BLUR_WG, KVG__BLUR_WG, 1)
+void kvg__filter_pre(
+    koi_texture2d_array filters,
+    __texture_format__(rgba16float) koi_storage_texture2d scratch,
+    const unsigned slice,
+    const int x0, const int y0, const int x1, const int y1,
+    const kvg__color_rows pre
+)
+{
+    const int x = x0 + (int)koi_global_id.x;
+    const int y = y0 + (int)koi_global_id.y;
+    if (x >= x1 || y >= y1) return;
+    koi_storage_texture2d_store(scratch, koi_i32_2_make(x, y), kvg__filter_read(filters, slice, x, y, x0, y0, x1, y1, pre));
+}
+
+__compute__ koi_workgroup_size(KVG__BLUR_WG, KVG__BLUR_WG, 1)
+void kvg__effect_step(
+    koi_texture2d scratch,
+    __texture_format__(rgba16float) koi_storage_texture2d_array filters,
+    const unsigned slice,
+    const int x0, const int y0, const int x1, const int y1,
+    const koi_f32_2 to_uv,
+    const int at,
+    const kvg__color_rows post
+)
+{
+    const int x = x0 + (int)koi_global_id.x;
+    const int y = y0 + (int)koi_global_id.y;
+    if (x >= x1 || y >= y1) return;
+    const koi_f32_4 color = koi_texture2d_load(scratch, koi_i32_2_make(x, y), 0);
+    const koi_f32_4 out = kvg_effect_color(koi_f32_2_make((float)x + 0.5f, (float)y + 0.5f), to_uv, color, at);
+    koi_storage_texture2d_array_store(filters, koi_i32_2_make(x, y), (int)slice, kvg__color_rows_apply(out, post));
+}
+
 typedef struct kvg__coarse_copy_output
 {
     koi_f32_4 position __position__;
@@ -37929,6 +40326,165 @@ __fragment__ koi_f32_4 kvg__coarse_copy_fs(const kvg__coarse_copy_output in, koi
 {
     const koi_f32_4 c = koi_texture2d_load(scratch, koi_i32_2_make((int)koi_frag_coord.x, (int)koi_frag_coord.y), 0);
     return in.alpha_only != 0u ? koi_f32_4_make(c.w, c.w, c.w, c.w) : c;
+}
+
+/************** HYBRID: DRAWS ****************/
+
+typedef struct kvg__hybrid_varyings
+{
+    koi_f32_4 position __position__;
+    koi_f32_2 local;              // pixels from the instance's first
+    koi_f32_2 scene_at;           // scene pixels, for coverage records and clips
+    koi_f32_2 sample_xy;          // the paint's space (unless it's projective)
+    unsigned word __flat__;       // a.y
+    unsigned source __flat__;     // a.z
+    unsigned draw __flat__;       // a.w
+    unsigned backdrop __flat__;   // b.y
+    unsigned mask __flat__;       // b.z
+    unsigned clip_record __flat__; // b.w
+    unsigned paint __flat__;      // the draw's paint word
+    unsigned payload __flat__;    // an rgba8 solid's color, else the draw
+    koi_f32_4 clip;               // the fast clips' rect (the same at every vertex)
+} kvg__hybrid_varyings;
+
+// an instance's quad, a triangle strip: its rows' first to last, its width
+// across, in its texture (width x height)
+__vertex__ kvg__hybrid_varyings kvg__hybrid_vs(
+    __instance__ const kvg__hybrid_instance * const inst,
+    koi_utexture2d paints,
+    const unsigned width,
+    const unsigned height
+)
+{
+    const koi_u32_4 a = inst->a;
+    const koi_u32_4 b = inst->b;
+    const unsigned w = a.y & KVG__HYBRID_WIDTH_MASK;
+    const unsigned rows = (a.y >> KVG__HYBRID_ROWS_SHIFT) & 0xfu;
+    unsigned first = 4u;
+    unsigned last = 0u;
+    for (unsigned r = 0u; r < 4u; r++)
+    {
+        if ((rows & (1u << r)) != 0u)
+        {
+            if (first == 4u) first = r;
+            last = r + 1u;
+        }
+    }
+    const kvg_bool right = (koi_vertex_index & 1u) != 0u;
+    const kvg_bool bottom = koi_vertex_index >= 2u;
+    float dx = right ? (float)w : 0.0f;
+    float dy = bottom ? (float)last : (float)first;
+    if (first >= last)
+    {
+        dx = 0.0f;
+        dy = 0.0f;
+    }
+    kvg__hybrid_varyings out;
+    out.word = a.y;
+    out.source = a.z;
+    out.draw = a.w;
+    out.backdrop = b.y;
+    out.mask = b.z;
+    out.clip_record = b.w;
+    out.clip = inst->clip;
+    out.local = koi_f32_2_make(dx, dy);
+    const float sx = (float)(b.x & 0xffffu) + dx;
+    const float sy = (float)(b.x >> 16u) + dy;
+    out.scene_at = koi_f32_2_make(sx, sy);
+    out.sample_xy = koi_f32_2_make(0.0f, 0.0f);
+    out.paint = 0u;
+    out.payload = 0u;
+    if (((a.y & KVG__HYBRID_OP_MASK) >> KVG__HYBRID_OP_SHIFT) == KVG__HYBRID_FILL)
+    {
+        const koi_u32_4 t0 = kvg__paint_texel(paints, a.w, 0u);
+        const kvg_bool rgba8 = (t0.x & (KVG__PAINT_KIND_MASK | KVG__PAINT_HDR)) == KVG__PAINT_SOLID;
+        out.paint = t0.x;
+        out.payload = rgba8 ? t0.y : a.w;
+        if ((t0.x & KVG__PAINT_KIND_MASK) != KVG__PAINT_SOLID)
+        {
+            const koi_f32_4 x0 = kvg__u32_4_as_f32_4(kvg__paint_texel(paints, a.w, 2u));
+            const koi_f32_4 x1 = kvg__u32_4_as_f32_4(kvg__paint_texel(paints, a.w, 3u));
+            out.sample_xy = koi_f32_2_make(x0.x * sx + x0.y * sy + x0.z, x1.x * sx + x1.y * sy + x1.z);
+        }
+    }
+    const float px = (float)(a.x & 0xffffu) + dx;
+    const float py = (float)(a.x >> 16u) + dy;
+    out.position = koi_f32_4_make(px / (float)width * 2.0f - 1.0f, 1.0f - py / (float)height * 2.0f, 0.0f, 1.0f);
+    return out;
+}
+
+__device__ static koi_f32_4 kvg__hybrid_load(koi_texture2d t, const unsigned at, const unsigned dx, const unsigned dy)
+{
+    return koi_texture2d_load(t, koi_i32_2_make((int)((at & 0xffffu) + dx), (int)((at >> 16u) + dy)), 0);
+}
+
+// an instance's pixel: its op's (see KVG__HYBRID_*). It reads slots and the
+// target from source_a or source_b, the two textures it doesn't draw into.
+__fragment__ koi_f32_4 kvg__hybrid_fs(
+    const kvg__hybrid_varyings in,
+    koi_utexture2d alphas,
+    koi_utexture2d coverage,
+    koi_utexture2d paints,
+    koi_texture2d ramp,
+    koi_texture2d_array atlas,
+    koi_texture2d masks,
+    koi_utexture2d wind_curves,
+    koi_utexture2d wind_rows,
+    koi_texture2d source_a,
+    koi_texture2d source_b,
+    koi_texture2d levels,
+    const koi_f32_4 luma
+)
+{
+    const unsigned dx = (unsigned)in.local.x;
+    const unsigned row = (unsigned)in.local.y;
+    const unsigned op = (in.word & KVG__HYBRID_OP_MASK) >> KVG__HYBRID_OP_SHIFT;
+    if (op == KVG__HYBRID_CLEAR) return koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f);
+    const kvg_bool b = (in.word & KVG__HYBRID_SOURCE_B) != 0u;
+    if (op == KVG__HYBRID_COPY) return b ? kvg__hybrid_load(source_b, in.backdrop, dx, row) : kvg__hybrid_load(source_a, in.backdrop, dx, row);
+
+    float a = 1.0f;
+    if ((in.word & KVG__HYBRID_RECT) != 0u)
+    {
+        a = kvg__analytic_coverage(coverage, in.source, in.scene_at, masks, wind_curves, wind_rows);
+    }
+    else if (op == KVG__HYBRID_FILL && dx < ((in.word >> KVG__HYBRID_DENSE_SHIFT) & KVG__HYBRID_WIDTH_MASK))
+    {
+        a = (float)((kvg__alpha_column(alphas, in.source + dx) >> (8u * row)) & 0xffu) / 255.0f;
+    }
+    a *= kvg__fast_clip_cover(in.clip, floorf(in.scene_at.x), floorf(in.scene_at.y));
+    if (in.mask != KVG__HYBRID_NO_MASK) a *= kvg__hybrid_load(levels, in.mask, dx, row).x;
+    if (in.clip_record != 0u) a *= kvg__analytic_coverage(coverage, in.clip_record - 1u, in.scene_at, masks, wind_curves, wind_rows);
+    if (op == KVG__HYBRID_FILL)
+    {
+        const koi_f32_4 color = kvg__paint_eval_at(in.paint, in.payload, in.sample_xy, in.scene_at, paints, atlas, ramp);
+        return koi_f32_4_make(color.x * a, color.y * a, color.z * a, color.w * a);
+    }
+
+    // a layer's end (or a mix draw's): its pixels, then onto what's under them
+    const koi_u32_4 t0 = kvg__paint_texel(paints, in.draw, 0u);
+    koi_f32_4 p = b ? kvg__hybrid_load(source_b, in.source, dx, row) : kvg__hybrid_load(source_a, in.source, dx, row);
+    unsigned mix = (t0.x & KVG__PAINT_MIX_MASK) >> KVG__PAINT_MIX_SHIFT;
+    unsigned compose = kvg_compose_src_over;
+    if ((in.word & KVG__HYBRID_IMPLICIT) == 0u)
+    {
+        compose = (t0.x & KVG__PAINT_COMPOSE_MASK) >> KVG__PAINT_COMPOSE_SHIFT;
+        if ((t0.x & KVG__PAINT_LAYER_FILTER) != 0u)
+        {
+            p = kvg__color_apply(
+                p,
+                kvg__u32_4_as_f32_4(kvg__paint_texel(paints, in.draw, 1u)),
+                kvg__u32_4_as_f32_4(kvg__paint_texel(paints, in.draw, 2u)),
+                kvg__u32_4_as_f32_4(kvg__paint_texel(paints, in.draw, 3u)),
+                koi_u32_as_f32(t0.w)
+            );
+        }
+        const float opacity = koi_u32_as_f32(t0.z);
+        p = koi_f32_4_make(p.x * opacity, p.y * opacity, p.z * opacity, p.w * opacity);
+    }
+    if (op == KVG__HYBRID_OVER) return koi_f32_4_make(p.x * a, p.y * a, p.z * a, p.w * a);
+    const koi_f32_4 under = b ? kvg__hybrid_load(source_b, in.backdrop, dx, row) : kvg__hybrid_load(source_a, in.backdrop, dx, row);
+    return kvg__f32_4_mix(under, kvg__blend(under, p, mix, compose, luma), a);
 }
 
 /************** ENCODE ****************/
@@ -38025,6 +40581,289 @@ __fragment__ koi_f32_4 kvg__encode_fs(
     const unsigned y = (unsigned)koi_frag_coord.y;
     const koi_f32_4 c = koi_texture2d_load(source, koi_i32_2_make(x0 + (int)x, y0 + (int)y), 0);
     return kvg__encode_pixel(c, encoding, x, y, levels, store_srgb);
+}
+
+// kvg__encode_channel's inverse
+__host__ __device__ static float kvg__decode_channel(const float v, const unsigned encoding)
+{
+    if (encoding == kvg_encoding_srgb) return kvg__encode_srgb_decode(v);
+    if (encoding == kvg_encoding_pq)
+    {
+        const float p = powf(fminf(fmaxf(v, 0.0f), 1.0f), 1.0f / 78.84375f);
+        const float y = powf(fmaxf(p - 0.8359375f, 0.0f) / (18.8515625f - 18.6875f * p), 1.0f / 0.1593017578125f);
+        return y * (10000.0f / 203.0f);
+    }
+    return v;
+}
+
+// kvg_load's: the source's pixel (rows bottom up: flip) at the target's,
+// from the viewport's origin (x0, y0), decoded (unless it decoded itself)
+__fragment__ koi_f32_4 kvg__load_fs(
+    const kvg__encode_output in,
+    koi_texture2d source,
+    const int x0,
+    const int y0,
+    const int height,
+    const unsigned flip,
+    const unsigned encoding
+)
+{
+    (void)in;
+    const int x = (int)koi_frag_coord.x - x0;
+    const int y = (int)koi_frag_coord.y - y0;
+    const koi_f32_4 c = koi_texture2d_load(source, koi_i32_2_make(x, flip != 0u ? height - 1 - y : y), 0);
+    return koi_f32_4_make(kvg__decode_channel(c.x, encoding), kvg__decode_channel(c.y, encoding), kvg__decode_channel(c.z, encoding), c.w);
+}
+
+// the hybrid backend's blur (kvg__blur_x and kvg__blur_y as draws over the
+// filtered layer's rect): along x from its slice into scratch
+__fragment__ koi_f32_4 kvg__hybrid_blur_x_fs(
+    const kvg__encode_output in,
+    koi_texture2d_array filters,
+    const unsigned slice,
+    const int x0, const int y0, const int x1, const int y1,
+    const float sigma,
+    const int radius,
+    const kvg__color_rows pre
+)
+{
+    (void)in;
+    const int x = (int)koi_frag_coord.x;
+    const int y = (int)koi_frag_coord.y;
+    const float k = -0.5f / (sigma * sigma);
+    koi_f32_4 sum = koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f);
+    float total = 0.0f;
+    for (int i = -radius; i <= radius; i++)
+    {
+        const float w = kvg__blur_weight(k, i);
+        total += w;
+        const koi_f32_4 c = kvg__filter_read(filters, slice, x + i, y, x0, y0, x1, y1, pre);
+        sum = koi_f32_4_make(sum.x + c.x * w, sum.y + c.y * w, sum.z + c.z * w, sum.w + c.w * w);
+    }
+    const float n = 1.0f / total;
+    return koi_f32_4_make(sum.x * n, sum.y * n, sum.z * n, sum.w * n);
+}
+
+// then along y from scratch back into the slice
+__fragment__ koi_f32_4 kvg__hybrid_blur_y_fs(
+    const kvg__encode_output in,
+    koi_texture2d scratch,
+    const int y0, const int y1,
+    const float sigma,
+    const int radius,
+    const kvg__color_rows post
+)
+{
+    (void)in;
+    const int x = (int)koi_frag_coord.x;
+    const int y = (int)koi_frag_coord.y;
+    const float k = -0.5f / (sigma * sigma);
+    koi_f32_4 sum = koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f);
+    float total = 0.0f;
+    for (int i = -radius; i <= radius; i++)
+    {
+        const float w = kvg__blur_weight(k, i);
+        total += w;
+        const int sy = y + i;
+        if (sy < y0 || sy >= y1) continue;
+        const koi_f32_4 c = koi_texture2d_load(scratch, koi_i32_2_make(x, sy), 0);
+        sum = koi_f32_4_make(sum.x + c.x * w, sum.y + c.y * w, sum.z + c.z * w, sum.w + c.w * w);
+    }
+    const float n = 1.0f / total;
+    return kvg__color_rows_apply(koi_f32_4_make(sum.x * n, sum.y * n, sum.z * n, sum.w * n), post);
+}
+
+// a drop shadow's (kvg__shadow_x and kvg__shadow_y as draws): the layer
+// (its pre filter applied) into scratch2, its alpha blurred along x
+// (moved) into scratch, then along y and the layer over it, into the slice
+__fragment__ koi_f32_4 kvg__hybrid_pre_fs(
+    const kvg__encode_output in,
+    koi_texture2d_array filters,
+    const unsigned slice,
+    const int x0, const int y0, const int x1, const int y1,
+    const kvg__color_rows pre
+)
+{
+    (void)in;
+    return kvg__filter_read(filters, slice, (int)koi_frag_coord.x, (int)koi_frag_coord.y, x0, y0, x1, y1, pre);
+}
+
+__fragment__ koi_f32_4 kvg__hybrid_shadow_x_fs(
+    const kvg__encode_output in,
+    koi_texture2d_array filters,
+    const unsigned slice,
+    const int x0, const int y0, const int x1, const int y1,
+    const float sigma,
+    const int radius,
+    const int dx,
+    const int dy,
+    const kvg__color_rows pre
+)
+{
+    (void)in;
+    const int x = (int)koi_frag_coord.x;
+    const int y = (int)koi_frag_coord.y;
+    const float k = -0.5f / (sigma * sigma);
+    float sum = 0.0f;
+    float total = 0.0f;
+    for (int i = -radius; i <= radius; i++)
+    {
+        const float w = kvg__blur_weight(k, i);
+        total += w;
+        sum += kvg__filter_read(filters, slice, x - dx + i, y - dy, x0, y0, x1, y1, pre).w * w;
+    }
+    return koi_f32_4_make(0.0f, 0.0f, 0.0f, sum / total);
+}
+
+__fragment__ koi_f32_4 kvg__hybrid_shadow_y_fs(
+    const kvg__encode_output in,
+    koi_texture2d scratch,
+    koi_texture2d scratch2,
+    const int y0, const int y1,
+    const float sigma,
+    const int radius,
+    const koi_f32_4 color,
+    const kvg__color_rows post
+)
+{
+    (void)in;
+    const int x = (int)koi_frag_coord.x;
+    const int y = (int)koi_frag_coord.y;
+    const float k = -0.5f / (sigma * sigma);
+    float sum = 0.0f;
+    float total = 0.0f;
+    for (int i = -radius; i <= radius; i++)
+    {
+        const float w = kvg__blur_weight(k, i);
+        total += w;
+        const int sy = y + i;
+        if (sy < y0 || sy >= y1) continue;
+        sum += koi_texture2d_load(scratch, koi_i32_2_make(x, sy), 0).w * w;
+    }
+    const float a = sum / total;
+    const koi_f32_4 over = koi_texture2d_load(scratch2, koi_i32_2_make(x, y), 0);
+    const float under = 1.0f - over.w;
+    const koi_f32_4 out = koi_f32_4_make(
+        over.x + color.x * a * under, over.y + color.y * a * under, over.z + color.z * a * under, over.w + color.w * a * under
+    );
+    return kvg__color_rows_apply(out, post);
+}
+
+// dilate or erode (kvg__morph_x and kvg__morph_y as draws)
+__fragment__ koi_f32_4 kvg__hybrid_morph_x_fs(
+    const kvg__encode_output in,
+    koi_texture2d_array filters,
+    const unsigned slice,
+    const int x0, const int y0, const int x1, const int y1,
+    const int radius,
+    const unsigned erode,
+    const kvg__color_rows pre
+)
+{
+    (void)in;
+    const int x = (int)koi_frag_coord.x;
+    const int y = (int)koi_frag_coord.y;
+    koi_f32_4 v = kvg__filter_read(filters, slice, x - radius, y, x0, y0, x1, y1, pre);
+    for (int i = 1 - radius; i <= radius; i++) v = kvg__morph(v, kvg__filter_read(filters, slice, x + i, y, x0, y0, x1, y1, pre), erode);
+    return v;
+}
+
+__fragment__ koi_f32_4 kvg__hybrid_morph_y_fs(
+    const kvg__encode_output in,
+    koi_texture2d scratch,
+    const int y0, const int y1,
+    const int radius,
+    const unsigned erode,
+    const kvg__color_rows post
+)
+{
+    (void)in;
+    const int x = (int)koi_frag_coord.x;
+    const int y = (int)koi_frag_coord.y;
+    koi_f32_4 v = koi_texture2d_load(scratch, koi_i32_2_make(x, y), 0);
+    for (int i = -radius; i <= radius; i++)
+    {
+        const int sy = y + i;
+        const koi_f32_4 c = sy < y0 || sy >= y1 ? koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f) : koi_texture2d_load(scratch, koi_i32_2_make(x, sy), 0);
+        v = kvg__morph(v, c, erode);
+    }
+    return kvg__color_rows_apply(v, post);
+}
+
+// a convolution, and a light on the alpha, into scratch (kvg__convolve's
+// and kvg__light's as draws); then scratch back into the slice
+__fragment__ koi_f32_4 kvg__hybrid_convolve_fs(
+    const kvg__encode_output in,
+    koi_texture2d_array filters,
+    const unsigned slice,
+    const int x0, const int y0, const int x1, const int y1,
+    const int width, const int height,
+    const float scale, const float bias, const unsigned preserve_alpha,
+    const kvg__kernel kernel,
+    const kvg__color_rows pre
+)
+{
+    (void)in;
+    const int x = (int)koi_frag_coord.x;
+    const int y = (int)koi_frag_coord.y;
+    koi_f32_4 sum = koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int i = 0; i < height; i++)
+    {
+        for (int j = 0; j < width; j++)
+        {
+            const float w = kvg__kernel_at(kernel, i * width + j);
+            koi_f32_4 c = kvg__filter_read(filters, slice, x - width / 2 + j, y - height / 2 + i, x0, y0, x1, y1, pre);
+            if (preserve_alpha != 0u) c = kvg__unpremultiply(c);
+            sum = koi_f32_4_make(sum.x + c.x * w, sum.y + c.y * w, sum.z + c.z * w, sum.w + c.w * w);
+        }
+    }
+    const koi_f32_4 center = kvg__filter_read(filters, slice, x, y, x0, y0, x1, y1, pre);
+    return kvg__convolve_out(sum, center, scale, bias, preserve_alpha);
+}
+
+__fragment__ koi_f32_4 kvg__hybrid_light_fs(
+    const kvg__encode_output in,
+    koi_texture2d_array filters,
+    const unsigned slice,
+    const int x0, const int y0, const int x1, const int y1,
+    const kvg__light_params light,
+    const kvg__color_rows pre
+)
+{
+    (void)in;
+    const int x = (int)koi_frag_coord.x;
+    const int y = (int)koi_frag_coord.y;
+    const float a00 = kvg__filter_read(filters, slice, x - 1, y - 1, x0, y0, x1, y1, pre).w;
+    const float a10 = kvg__filter_read(filters, slice, x, y - 1, x0, y0, x1, y1, pre).w;
+    const float a20 = kvg__filter_read(filters, slice, x + 1, y - 1, x0, y0, x1, y1, pre).w;
+    const float a01 = kvg__filter_read(filters, slice, x - 1, y, x0, y0, x1, y1, pre).w;
+    const float a21 = kvg__filter_read(filters, slice, x + 1, y, x0, y0, x1, y1, pre).w;
+    const float a02 = kvg__filter_read(filters, slice, x - 1, y + 1, x0, y0, x1, y1, pre).w;
+    const float a12 = kvg__filter_read(filters, slice, x, y + 1, x0, y0, x1, y1, pre).w;
+    const float a22 = kvg__filter_read(filters, slice, x + 1, y + 1, x0, y0, x1, y1, pre).w;
+    const float gx = (a20 + 2.0f * a21 + a22) - (a00 + 2.0f * a01 + a02);
+    const float gy = (a02 + 2.0f * a12 + a22) - (a00 + 2.0f * a10 + a20);
+    const koi_f32_4 src = kvg__filter_read(filters, slice, x, y, x0, y0, x1, y1, pre);
+    return kvg__light_pixel(gx, gy, src, x, y, light);
+}
+
+__fragment__ koi_f32_4 kvg__hybrid_back_fs(const kvg__encode_output in, koi_texture2d scratch, const kvg__color_rows post)
+{
+    (void)in;
+    return kvg__color_rows_apply(koi_texture2d_load(scratch, koi_i32_2_make((int)koi_frag_coord.x, (int)koi_frag_coord.y), 0), post);
+}
+
+// an effect's (kvg__effect_step's as a draw): scratch (the layer, by
+// kvg__hybrid_pre_fs) through the effect, into the slice
+__fragment__ koi_f32_4 kvg__hybrid_effect_fs(
+    const kvg__encode_output in, koi_texture2d scratch, const koi_f32_2 to_uv, const int at, const kvg__color_rows post
+)
+{
+    (void)in;
+    const int x = (int)koi_frag_coord.x;
+    const int y = (int)koi_frag_coord.y;
+    const koi_f32_4 color = koi_texture2d_load(scratch, koi_i32_2_make(x, y), 0);
+    return kvg__color_rows_apply(kvg_effect_color(koi_f32_2_make((float)x + 0.5f, (float)y + 0.5f), to_uv, color, at), post);
 }
 
 /************** GPU: FINE IN THE RENDER PASS ****************/
@@ -38242,7 +41081,7 @@ __device__ static koi_f32_4 kvg__fine_pixel(
             const koi_f32_4 x1 = kvg__u32_4_as_f32_4(kvg__paint_texel(paints, draw, 3u));
             const float sx = (float)px + 0.5f;
             const float sy = (float)py + 0.5f;
-            g = koi_f32_2_make(x0.x * sx + x0.y * sy + x0.z, x1.x * sx + x1.y * sy + x1.z);
+            g = kvg__paint_point(t0.x, x0, x1, sx, sy);
         }
         const koi_f32_4 color = kvg__paint_eval(t0.x, payload, g, paints, atlas, ramp);
         p = kvg__fine_blend(color, a, p, mix, unorm, luma);
@@ -38374,8 +41213,8 @@ void kvg__hits(
     const unsigned * const hit_draws,
     const unsigned * const hit_chain,
     const koi_f32_4 * const probes,
-    _Atomic unsigned * const out_count,
-    unsigned * const out,
+    // (one binding, all atomic: its count and its entries)
+    _Atomic unsigned * const out,
     const unsigned draws_n,
     const unsigned probes_n,
     const unsigned width,
@@ -38413,13 +41252,13 @@ void kvg__hits(
         }
     }
     if (best > slop) return;
-    const unsigned slot = atomic_fetch_add_explicit(&out_count[0], 1u, memory_order_relaxed);
+    const unsigned slot = atomic_fetch_add_explicit(&out[0], 1u, memory_order_relaxed);
     if (slot >= KVG__HIT_ENTRIES) return;
-    unsigned * const entry = out + 4u + slot * 4u;
-    entry[0] = koi_f32_as_u32(probe.w);
-    entry[1] = hit_draws[h + 1u];
-    entry[2] = draw;
-    entry[3] = koi_f32_as_u32(best);
+    _Atomic unsigned * const entry = out + 4u + slot * 4u;
+    atomic_store_explicit(&entry[0], koi_f32_as_u32(probe.w), memory_order_relaxed);
+    atomic_store_explicit(&entry[1], hit_draws[h + 1u], memory_order_relaxed);
+    atomic_store_explicit(&entry[2], draw, memory_order_relaxed);
+    atomic_store_explicit(&entry[3], koi_f32_as_u32(best), memory_order_relaxed);
 }
 
 /************** GPU: FRAME BUFFERS ****************/
@@ -38436,10 +41275,11 @@ static kvg_size kvg__gpu_buffer_capacity_for(const kvg_size size)
     return capacity;
 }
 
-static kvg_result kvg__gpu_buffer_reserve(
+static kvg_result kvg__gpu_buffer_reserve_with(
     koi_dptr(void) * const buffer,
     const kvg_size size,
-    kvg_bool * const grown
+    kvg_bool * const grown,
+    const koi_malloc_options * const options
 )
 {
     if (grown != KVG_NULL) *grown = kvg_false;
@@ -38451,14 +41291,64 @@ static kvg_result kvg__gpu_buffer_reserve(
     if (koi_free(*buffer) != KOI_SUCCESS) return kvg_error;
     *buffer = KVG_NULL;
 
-    if (koi_malloc(buffer, kvg__gpu_buffer_capacity_for(size)) != KOI_SUCCESS) return kvg_error;
+    if (koi_malloc2(buffer, kvg__gpu_buffer_capacity_for(size), options) != KOI_SUCCESS) return kvg_error;
     if (grown != KVG_NULL) *grown = kvg_true;
 
     return kvg_ok;
 }
 
+static kvg_result kvg__gpu_buffer_reserve(koi_dptr(void) * const buffer, const kvg_size size, kvg_bool * const grown)
+{
+    return kvg__gpu_buffer_reserve_with(buffer, size, grown, KVG_NULL);
+}
+
 #define KVG__GPU_BUFFER_RESERVE(buffer, size, grown) \
     kvg__gpu_buffer_reserve((koi_dptr(void) *)&(buffer), (size), (grown))
+
+// A pool: one allocation holding several buffers, each a view at an offset
+// that's a multiple of 256 (WebGPU's binding alignment) and of its
+// element's size (a view's indexed from its offset in elements). A kernel
+// binds every view of one element type into a pool as one buffer, so
+// pooling buffers a kernel takes together keeps it under WebGPU's storage
+// buffers a stage (8); views of other types are read through an arena.
+typedef struct kvg__gpu_view
+{
+    koi_dptr(void) * view;
+    kvg_size bytes;
+    kvg_size element;
+} kvg__gpu_view;
+
+#define KVG__GPU_VIEW(buffer, bytes, element) ((kvg__gpu_view){ (koi_dptr(void) *)&(buffer), (bytes), (element) })
+#define KVG__GPU_POOL_MAX 8u
+
+static kvg_size kvg__gpu_view_align(const kvg_size element)
+{
+    kvg_size align = 256u;
+    while (element > 0u && align % element != 0u) align += 256u;
+    return align;
+}
+
+// (grown, if not NULL: whether the pool was made again, its contents gone)
+static kvg_result kvg__gpu_pool_reserve(
+    koi_dptr(void) * const pool, const kvg__gpu_view * const views, const kvg_u32 views_n, kvg_bool * const grown
+)
+{
+    KVG_ASSERT(views_n <= KVG__GPU_POOL_MAX);
+    kvg_size offsets[KVG__GPU_POOL_MAX];
+    kvg_size total = 0u;
+    for (kvg_u32 i = 0; i < views_n; i++)
+    {
+        const kvg_size align = kvg__gpu_view_align(views[i].element);
+        total = (total + align - 1u) / align * align;
+        offsets[i] = total;
+        // (an empty buffer still a view of its own, inside the pool)
+        total += (KVG_MAX(views[i].bytes, (kvg_size)16u) + 15u) & ~(kvg_size)15u;
+    }
+    KVG_TRY(kvg__gpu_buffer_reserve(pool, total, grown));
+    for (kvg_u32 i = 0; i < views_n; i++) *views[i].view = (koi_dptr(void))((koi_dptr(kvg_u8))*pool + offsets[i]);
+    return kvg_ok;
+}
+
 
 static void kvg__gpu_buffer_free(koi_dptr(void) * const buffer)
 {
@@ -38530,6 +41420,7 @@ KVG__DEFINE_SEGMENTS_WRITE(kvg__draw_tags, kvg__draw_tag)
 KVG__DEFINE_SEGMENTS_WRITE(kvg__draw_paints, kvg_u32)
 KVG__DEFINE_SEGMENTS_WRITE(kvg__points, kvg_point)
 KVG__DEFINE_SEGMENTS_WRITE(kvg__transforms, kvg_transform)
+KVG__DEFINE_SEGMENTS_WRITE(kvg__projections, kvg__projection)
 KVG__DEFINE_SEGMENTS_WRITE(kvg__styles, kvg__style)
 KVG__DEFINE_SEGMENTS_WRITE(kvg__brush_data, koi_u32_4)
 KVG__DEFINE_SEGMENTS_WRITE(kvg__span_draws, kvg_u32)
@@ -38539,6 +41430,7 @@ KVG__DEFINE_SEGMENTS_COPY(kvg__draw_tags, kvg__draw_tag)
 KVG__DEFINE_SEGMENTS_COPY(kvg__draw_paints, kvg_u32)
 KVG__DEFINE_SEGMENTS_COPY(kvg__points, kvg_point)
 KVG__DEFINE_SEGMENTS_COPY(kvg__transforms, kvg_transform)
+KVG__DEFINE_SEGMENTS_COPY(kvg__projections, kvg__projection)
 KVG__DEFINE_SEGMENTS_COPY(kvg__styles, kvg__style)
 KVG__DEFINE_SEGMENTS_COPY(kvg__brush_data, koi_u32_4)
 
@@ -38558,6 +41450,8 @@ static kvg__frame_info kvg__frame_info_from(
         .stroke_base = (kvg_u32)encoder->fill_styles.len,
         .draw_paints_n = (kvg_u32)encoder->draw_paints.len,
         .brush_transforms_n = (kvg_u32)encoder->brush_transforms.len,
+        .projections_n = encoder->projected != KVG_NULL ? (kvg_u32)encoder->projected->transforms.len : 0u,
+        .brush_projections_n = encoder->projected != KVG_NULL ? (kvg_u32)encoder->projected->brushes.len : 0u,
         .brush_data_n = (kvg_u32)encoder->brush_data.len,
         .layers_n = (kvg_u32)encoder->layers_n,
         .gradient_texels_n = (kvg_u32)(gradients->colors.len / gradients->texel_bytes),
@@ -38728,17 +41622,18 @@ static kvg_result kvg__device_coverage_upload(
 
 // The frame's inputs packed into a few uploads: a buffer per element type
 // (koi binds one allocation as one type in a kernel), each stream a view into
-// its type's at a 256-byte offset (any backend binds a view there). They're
-// copied into frame memory, then each type's written with one copy; if the
-// frame arena can't hold the copy, each stream is written at its offset.
+// its type's at a 256-byte offset (any backend binds a view there). The
+// scene (points, transforms, styles) is one buffer of several types, with
+// the buffers flatten makes after it: flatten reads it as an arena (one
+// binding; see kvg__flatten), other kernels one view each. They're copied
+// into frame memory, then each buffer's uploads written with one copy; if
+// the frame arena can't hold the copy, each stream is written at its offset.
 #define KVG__UPLOAD_ALIGN 256u
 typedef enum kvg__upload_group_enum
 {
     kvg__upload_group_info = 0,
     kvg__upload_group_u32,
-    kvg__upload_group_point,
-    kvg__upload_group_transform,
-    kvg__upload_group_style,
+    kvg__upload_group_scene,
     kvg__upload_group_draw_tag,
     kvg__upload_group_u32_4,
     kvg__upload_group_n,
@@ -38755,12 +41650,16 @@ typedef enum kvg__upload_enum
     kvg__upload_draw_tags,
     kvg__upload_draw_paints,
     kvg__upload_brush_transforms,
+    kvg__upload_projections,
+    kvg__upload_brush_projections,
     kvg__upload_brush_data,
     kvg__upload_coverage_data,
     kvg__upload_schedule_draws,
     kvg__upload_coarse_passes,
     kvg__upload_n,
 } kvg__upload_enum;
+
+static kvg_result kvg__device_strip_pool_reserve(kvg__device * device, kvg_bool * grown);
 
 static kvg_result kvg__device_upload_frame(
     kvg__device * const device,
@@ -38784,61 +41683,100 @@ static kvg_result kvg__device_upload_frame(
     bytes[kvg__upload_draw_tags] = info->draws_n * sizeof(kvg__draw_tag);
     bytes[kvg__upload_draw_paints] = info->draw_paints_n * sizeof(kvg_u32);
     bytes[kvg__upload_brush_transforms] = info->brush_transforms_n * sizeof(kvg_transform);
+    bytes[kvg__upload_projections] = info->projections_n * sizeof(kvg__projection);
+    bytes[kvg__upload_brush_projections] = info->brush_projections_n * sizeof(kvg__projection);
     bytes[kvg__upload_brush_data] = info->brush_data_n * sizeof(koi_u32_4);
     bytes[kvg__upload_coverage_data] = (encoder->coverage_data.len + encoder->mask_instances.len) * sizeof(koi_u32_4);
     bytes[kvg__upload_schedule_draws] = schedule_draws_bytes;
     bytes[kvg__upload_coarse_passes] = coarse_passes_bytes;
-    // each stream's type, in the order its type's buffer holds them
+    // each stream's buffer, in the order its buffer holds them
     static const kvg_u8 group_of[kvg__upload_n] = {
         [kvg__upload_info] = kvg__upload_group_info,
         [kvg__upload_path_tags] = kvg__upload_group_u32,
-        [kvg__upload_points] = kvg__upload_group_point,
-        [kvg__upload_transforms] = kvg__upload_group_transform,
-        [kvg__upload_styles] = kvg__upload_group_style,
+        [kvg__upload_points] = kvg__upload_group_scene,
+        [kvg__upload_transforms] = kvg__upload_group_scene,
+        [kvg__upload_styles] = kvg__upload_group_scene,
         [kvg__upload_coverage_tags] = kvg__upload_group_u32,
         [kvg__upload_draw_tags] = kvg__upload_group_draw_tag,
         [kvg__upload_draw_paints] = kvg__upload_group_u32,
-        [kvg__upload_brush_transforms] = kvg__upload_group_transform,
+        [kvg__upload_brush_transforms] = kvg__upload_group_scene,
+        [kvg__upload_projections] = kvg__upload_group_scene,
+        [kvg__upload_brush_projections] = kvg__upload_group_scene,
         [kvg__upload_brush_data] = kvg__upload_group_u32_4,
         [kvg__upload_coverage_data] = kvg__upload_group_u32_4,
         [kvg__upload_schedule_draws] = kvg__upload_group_u32,
         [kvg__upload_coarse_passes] = kvg__upload_group_u32,
     };
+    static const kvg_u32 element_of[kvg__upload_n] = {
+        [kvg__upload_info] = sizeof(kvg__frame_info),
+        [kvg__upload_path_tags] = sizeof(kvg_u32),
+        [kvg__upload_points] = sizeof(kvg_point),
+        [kvg__upload_transforms] = sizeof(kvg_transform),
+        [kvg__upload_styles] = sizeof(kvg__style),
+        [kvg__upload_coverage_tags] = sizeof(kvg_u32),
+        [kvg__upload_draw_tags] = sizeof(kvg__draw_tag),
+        [kvg__upload_draw_paints] = sizeof(kvg_u32),
+        [kvg__upload_brush_transforms] = sizeof(kvg_transform),
+        [kvg__upload_projections] = sizeof(kvg__projection),
+        [kvg__upload_brush_projections] = sizeof(kvg__projection),
+        [kvg__upload_brush_data] = sizeof(koi_u32_4),
+        [kvg__upload_coverage_data] = sizeof(koi_u32_4),
+        [kvg__upload_schedule_draws] = sizeof(kvg_u32),
+        [kvg__upload_coarse_passes] = sizeof(kvg_u32),
+    };
+    // the buffers flatten makes, after the scene's uploads (the GPU's: not
+    // written by the host)
+    const kvg__gpu_view made[] = {
+        KVG__GPU_VIEW(b->path_monoids, kvg__path_tag_prefix_tag_words_n(info->path_tags_n) * sizeof(kvg__path_monoid), sizeof(kvg__path_monoid)),
+        KVG__GPU_VIEW(b->path_entries, KVG_MAX(info->paths_n, 1u) * sizeof(kvg__path_entry), sizeof(kvg__path_entry)),
+        KVG__GPU_VIEW(b->fill_starts, KVG_MAX(info->path_tags_n, 1u) * sizeof(koi_f32_2), sizeof(koi_f32_2)),
+        // (under projections, their landings after them)
+        KVG__GPU_VIEW(b->segments, (kvg_size)info->path_tags_n * (info->projections_n > 0u ? 2u : 1u) * sizeof(kvg__segment), sizeof(kvg__segment)),
+    };
+    const kvg_u32 made_n = (kvg_u32)(sizeof(made) / sizeof(made[0]));
+    // the host copy: each buffer's uploads one after another (a stream's
+    // offset in its buffer is its offset less its buffer's); in its buffer,
     // a view's offset is a multiple of 256 and of its element's size (WebGPU
     // indexes a view from its offset in elements)
-    static const kvg_u32 element_of[kvg__upload_group_n] = {
-        [kvg__upload_group_info] = sizeof(kvg__frame_info),
-        [kvg__upload_group_u32] = sizeof(kvg_u32),
-        [kvg__upload_group_point] = sizeof(kvg_point),
-        [kvg__upload_group_transform] = sizeof(kvg_transform),
-        [kvg__upload_group_style] = sizeof(kvg__style),
-        [kvg__upload_group_draw_tag] = sizeof(kvg__draw_tag),
-        [kvg__upload_group_u32_4] = sizeof(koi_u32_4),
-    };
-    // offsets within the host copy: the groups one after another; a stream's
-    // offset in its buffer is its offset less its group's
     kvg_size offsets[kvg__upload_n];
     kvg_size group_from[kvg__upload_group_n + 1u];
+    kvg_size group_bytes[kvg__upload_group_n];
+    kvg_size made_at[sizeof(made) / sizeof(made[0])];
     kvg_size total = 0;
     for (kvg_u32 g = 0; g < kvg__upload_group_n; g++)
     {
-        kvg_size align = KVG__UPLOAD_ALIGN;
-        while (align % element_of[g] != 0u) align += KVG__UPLOAD_ALIGN;
-        total = (total + align - 1u) / align * align;
         group_from[g] = total;
+        kvg_size at = 0;
         for (kvg_u32 i = 0; i < kvg__upload_n; i++)
         {
             if (group_of[i] != g) continue;
-            offsets[i] = total;
+            const kvg_size align = kvg__gpu_view_align(element_of[i]);
+            at = (at + align - 1u) / align * align;
+            offsets[i] = group_from[g] + at;
             // (an empty stream still a view of its own, inside the buffer)
-            total += (KVG_MAX(bytes[i], (kvg_size)16u) + align - 1u) / align * align;
+            at += (KVG_MAX(bytes[i], (kvg_size)16u) + 15u) & ~(kvg_size)15u;
         }
+        total = group_from[g] + at;
+        group_bytes[g] = at;
+        if (g != kvg__upload_group_scene) continue;
+        for (kvg_u32 i = 0; i < made_n; i++)
+        {
+            const kvg_size align = kvg__gpu_view_align(made[i].element);
+            at = (at + align - 1u) / align * align;
+            made_at[i] = at;
+            at += (KVG_MAX(made[i].bytes, (kvg_size)16u) + 15u) & ~(kvg_size)15u;
+        }
+        group_bytes[g] = at;
     }
     group_from[kvg__upload_group_n] = total;
+    // (the frame info: bound as a uniform buffer)
+    const koi_malloc_options uniform = { .uniform = 1 };
     for (kvg_u32 g = 0; g < kvg__upload_group_n; g++)
     {
-        KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->uploads[g], group_from[g + 1u] - group_from[g], KVG_NULL));
+        KVG_TRY(kvg__gpu_buffer_reserve_with((koi_dptr(void) *)&b->uploads[g], group_bytes[g], KVG_NULL,
+            g == kvg__upload_group_info ? &uniform : KVG_NULL));
     }
+    for (kvg_u32 i = 0; i < made_n; i++) *made[i].view = (koi_dptr(void))(b->uploads[kvg__upload_group_scene] + made_at[i]);
 #define KVG__UPLOAD_VIEW(STREAM) (b->uploads[group_of[STREAM]] + (offsets[STREAM] - group_from[group_of[STREAM]]))
     b->info_buffer = (koi_dptr(kvg__frame_info))KVG__UPLOAD_VIEW(kvg__upload_info);
     b->path_tags = (koi_dptr(kvg_u32))KVG__UPLOAD_VIEW(kvg__upload_path_tags);
@@ -38849,6 +41787,8 @@ static kvg_result kvg__device_upload_frame(
     b->draw_tags = (koi_dptr(kvg__draw_tag))KVG__UPLOAD_VIEW(kvg__upload_draw_tags);
     b->draw_paints = (koi_dptr(kvg_u32))KVG__UPLOAD_VIEW(kvg__upload_draw_paints);
     b->brush_transforms = (koi_dptr(kvg_transform))KVG__UPLOAD_VIEW(kvg__upload_brush_transforms);
+    b->projections = (koi_dptr(kvg__projection))KVG__UPLOAD_VIEW(kvg__upload_projections);
+    b->brush_projections = (koi_dptr(kvg__projection))KVG__UPLOAD_VIEW(kvg__upload_brush_projections);
     b->brush_data = (koi_dptr(koi_u32_4))KVG__UPLOAD_VIEW(kvg__upload_brush_data);
     b->coverage_data = (koi_dptr(koi_u32_4))KVG__UPLOAD_VIEW(kvg__upload_coverage_data);
     b->schedule_draws = (koi_dptr(kvg_u32))KVG__UPLOAD_VIEW(kvg__upload_schedule_draws);
@@ -38868,6 +41808,11 @@ static kvg_result kvg__device_upload_frame(
         kvg__draw_tags_copy_host(&encoder->draw_tags, host + offsets[kvg__upload_draw_tags]);
         kvg__draw_paints_copy_host(&encoder->draw_paints, host + offsets[kvg__upload_draw_paints]);
         kvg__transforms_copy_host(&encoder->brush_transforms, host + offsets[kvg__upload_brush_transforms]);
+        if (encoder->projected != KVG_NULL)
+        {
+            kvg__projections_copy_host(&encoder->projected->transforms, host + offsets[kvg__upload_projections]);
+            kvg__projections_copy_host(&encoder->projected->brushes, host + offsets[kvg__upload_brush_projections]);
+        }
         kvg__brush_data_copy_host(&encoder->brush_data, host + offsets[kvg__upload_brush_data]);
         kvg__brush_data_copy_host(&encoder->coverage_data, host + offsets[kvg__upload_coverage_data]);
         kvg__brush_data_copy_host(&encoder->mask_instances, host + offsets[kvg__upload_coverage_data] + encoder->coverage_data.len * sizeof(koi_u32_4));
@@ -38875,8 +41820,13 @@ static kvg_result kvg__device_upload_frame(
         KVG_MEMCPY(host + offsets[kvg__upload_coarse_passes], coarse_passes, coarse_passes_bytes);
         for (kvg_u32 g = 0; g < kvg__upload_group_n; g++)
         {
+            // (the scene's buffer: its uploads, not what flatten makes after)
             KVG_TRY(kvg__gpu_buffer_write(b->uploads[g], 0, host + group_from[g], group_from[g + 1u] - group_from[g]));
         }
+        // the coverage tags in the strip pool too (its kernels take them
+        // with its buffers, one binding)
+        KVG_TRY(kvg__device_strip_pool_reserve(device, KVG_NULL));
+        KVG_TRY(kvg__gpu_buffer_write(b->strip_coverage_tags, 0, host + offsets[kvg__upload_coverage_tags], bytes[kvg__upload_coverage_tags]));
     }
     else
     {
@@ -38886,11 +41836,18 @@ static kvg_result kvg__device_upload_frame(
         KVG_TRY(kvg__points_write_gpu(&encoder->points, KVG__UPLOAD_AT(kvg__upload_points)));
         KVG_TRY(kvg__transforms_write_gpu(&encoder->transforms, KVG__UPLOAD_AT(kvg__upload_transforms)));
         KVG_TRY(kvg__styles_write_gpu(&encoder->fill_styles, KVG__UPLOAD_AT(kvg__upload_styles)));
-        KVG_TRY(kvg__styles_write_gpu(&encoder->stroke_styles, b->uploads[kvg__upload_group_style], offsets[kvg__upload_styles] - group_from[kvg__upload_group_style] + fill_styles_bytes));
+        KVG_TRY(kvg__styles_write_gpu(&encoder->stroke_styles, b->uploads[kvg__upload_group_scene], offsets[kvg__upload_styles] - group_from[kvg__upload_group_scene] + fill_styles_bytes));
         KVG_TRY(kvg__coverage_tags_write_gpu(&encoder->coverage_tags, KVG__UPLOAD_AT(kvg__upload_coverage_tags)));
+        KVG_TRY(kvg__device_strip_pool_reserve(device, KVG_NULL));
+        KVG_TRY(kvg__coverage_tags_write_gpu(&encoder->coverage_tags, b->strip_coverage_tags, 0));
         KVG_TRY(kvg__draw_tags_write_gpu(&encoder->draw_tags, KVG__UPLOAD_AT(kvg__upload_draw_tags)));
         KVG_TRY(kvg__draw_paints_write_gpu(&encoder->draw_paints, KVG__UPLOAD_AT(kvg__upload_draw_paints)));
         KVG_TRY(kvg__transforms_write_gpu(&encoder->brush_transforms, KVG__UPLOAD_AT(kvg__upload_brush_transforms)));
+        if (encoder->projected != KVG_NULL)
+        {
+            KVG_TRY(kvg__projections_write_gpu(&encoder->projected->transforms, KVG__UPLOAD_AT(kvg__upload_projections)));
+            KVG_TRY(kvg__projections_write_gpu(&encoder->projected->brushes, KVG__UPLOAD_AT(kvg__upload_brush_projections)));
+        }
         KVG_TRY(kvg__brush_data_write_gpu(&encoder->brush_data, KVG__UPLOAD_AT(kvg__upload_brush_data)));
         KVG_TRY(kvg__brush_data_write_gpu(&encoder->coverage_data, KVG__UPLOAD_AT(kvg__upload_coverage_data)));
         KVG_TRY(kvg__brush_data_write_gpu(
@@ -38932,7 +41889,6 @@ static kvg_result kvg__device_write_frame(
     info.atlas_height = device->atlas_height;
     info.mask_instances_base = (kvg_u32)encoder->coverage_data.len;
 
-    const kvg_size path_words_n = kvg__path_tag_prefix_tag_words_n(info.path_tags_n);
     const kvg_size coverage_words_n = kvg__coverage_tag_prefix_tag_words_n(info.draws_n);
     const kvg_size colors_bytes = gradients->colors.len;
     const kvg_u32 ramp_texels = (kvg_u32)(colors_bytes / gradients->texel_bytes);
@@ -38941,7 +41897,6 @@ static kvg_result kvg__device_write_frame(
     KVG_TRY(kvg__device_paints_reserve(device, info.draws_n));
     KVG_TRY(kvg__device_ramp_reserve(device, (ramp_texels + KVG__RAMP_WIDTH - 1u) / KVG__RAMP_WIDTH, &ramp_remade));
 
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->path_monoids, path_words_n * sizeof(kvg__path_monoid), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->path_reduced, kvg__path_tag_scan_groups_n(info.path_tags_n) * sizeof(kvg__path_monoid), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->coverage_monoids, coverage_words_n * sizeof(kvg__coverage_monoid), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->coverage_reduced, kvg__coverage_tag_scan_groups_n(info.draws_n) * sizeof(kvg__coverage_monoid), KVG_NULL));
@@ -38954,12 +41909,9 @@ static kvg_result kvg__device_write_frame(
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->layer_links, info.layers_n * sizeof(kvg_u32), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->layer_clips, encoder->layer_begins_n * sizeof(kvg__bbox), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->layer_rects, KVG_MAX(encoder->layer_begins_n, 1u) * 2u * sizeof(koi_f32_4), KVG_NULL));
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->draw_clip_indices, info.draws_n * sizeof(kvg_u32), KVG_NULL));
 
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->bump, sizeof(kvg__bump), KVG_NULL));
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->segments, info.path_tags_n * sizeof(kvg__segment), KVG_NULL));
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->path_entries, KVG_MAX(info.paths_n, 1u) * sizeof(kvg__path_entry), KVG_NULL));
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->fill_starts, KVG_MAX(info.path_tags_n, 1u) * sizeof(koi_f32_2), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->bump_staged, sizeof(kvg__bump), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->lines, (kvg_size)info.path_tags_n * KVG__LINES_PER_PATH_TAG * sizeof(kvg__line), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->coverage_bboxes, info.draws_n * sizeof(kvg__bbox), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->tile_dispatch, sizeof(koi_dispatch_indirect_args), KVG_NULL));
@@ -38967,7 +41919,6 @@ static kvg_result kvg__device_write_frame(
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->strips, (kvg_size)info.path_tags_n * KVG__LINES_PER_PATH_TAG * KVG__TILES_PER_LINE * sizeof(kvg__strip), KVG_NULL));
     KVG_TRY(kvg__device_alphas_reserve(device, (kvg_size)info.path_tags_n * KVG__LINES_PER_PATH_TAG * KVG__TILES_PER_LINE / KVG__LOCATIONS_PER_TILE_DIVISOR));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->dispatch, kvg__dispatch_slot_n * sizeof(koi_dispatch_indirect_args), KVG_NULL));
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->strip_sizes, kvg__strip_size_n * sizeof(kvg_u32), KVG_NULL));
     // a segment each (none: one, from draw 0)
     const kvg_size schedules_n = encoder->scheduler.passes.len > 0 ? encoder->scheduler.passes.len : 1u;
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->schedule_firsts, schedules_n * sizeof(kvg_u32), KVG_NULL));
@@ -38996,7 +41947,7 @@ static kvg_result kvg__device_write_frame(
 
         // the coarse passes' first draws and first coarse draws
         const kvg__passes * const passes = &encoder->scheduler.passes;
-        kvg_u32 * const table = (kvg_u32 *)mems_allocator_alloc(&encoder->allocator, KVG_ALIGNOF(kvg_u32), ((passes->len + 1u) * 2u + passes->len) * sizeof(kvg_u32));
+        kvg_u32 * const table = (kvg_u32 *)mems_allocator_alloc(&encoder->allocator, KVG_ALIGNOF(kvg_u32), ((passes->len + 1u) * 2u + passes->len * 3u) * sizeof(kvg_u32));
         if (table == KVG_NULL) return kvg_alloc;
         kvg_u32 k = 0u;
         for (hwds_size i = 0; i < passes->len; i++)
@@ -39025,9 +41976,32 @@ static kvg_result kvg__device_write_frame(
             if (pass->coarse) groups[pass->k] = pass->continues ? 1u : 0u;
         }
         for (kvg_u32 j = 0; j < k; j++) groups[j] = groups[j] != 0u && j > 0u ? groups[j - 1u] : j;
-        const kvg_size table_bytes = ((k + 1u) * 2u + k) * sizeof(kvg_u32);
+        // each one's fine pass, then the coarse ranges by first draw (their
+        // rows run in run order: a draw's found through these)
+        kvg_u32 * const fines = groups + k;
+        kvg_u32 * const by_draw = fines + k;
+        kvg_u32 fine_n = 0u;
+        for (hwds_size i = 0; i < passes->len; i++)
+        {
+            const kvg__pass * const pass = kvg__passes_get(passes, i);
+            if (!pass->coarse) continue;
+            fines[pass->k] = pass->fine;
+            fine_n = KVG_MAX(fine_n, pass->fine + 1u);
+        }
+        for (kvg_u32 j = 0; j < k; j++)
+        {
+            kvg_u32 at = j;
+            while (at > 0u && table[by_draw[at - 1u] * 2u] > table[j * 2u])
+            {
+                by_draw[at] = by_draw[at - 1u];
+                at--;
+            }
+            by_draw[at] = j;
+        }
+        const kvg_size table_bytes = ((k + 1u) * 2u + k * 3u) * sizeof(kvg_u32);
         KVG_TRY(kvg__device_upload_frame(device, encoder, &info, firsts, schedules_n * 2u * sizeof(kvg_u32), table, table_bytes));
         b->coarse_passes_n = k;
+        b->fine_passes_n = fine_n;
         b->coarse_n = c;
         b->grid_width = device->width;
         b->grid_height = device->height;
@@ -39076,6 +42050,7 @@ static kvg_result kvg__device_flatten(kvg__device * const device)
     KVG_TRY(kvg__device_lines_capacity(device, &lines_capacity));
 
     return kvg__flatten_launch(
+        (koi_dptr(void))b->uploads[kvg__upload_group_scene],
         b->path_tags,
         b->path_monoids,
         b->points,
@@ -39086,6 +42061,7 @@ static kvg_result kvg__device_flatten(kvg__device * const device)
         b->segments,
         b->path_entries,
         b->fill_starts,
+        b->projections,
         b->lines,
         b->bump,
         b->coverage_bboxes,
@@ -39093,6 +42069,7 @@ static kvg_result kvg__device_flatten(kvg__device * const device)
         b->info.draws_n,
         b->info.paths_n,
         b->info.stroke_base,
+        b->info.projections_n,
         lines_capacity
     );
 }
@@ -39205,6 +42182,19 @@ static kvg_result kvg__device_clip(kvg__device * const device)
 
 // the tiles sorted per draw (see GPU: SEGMENTED TILE SORT), into
 // tiles_scratch; once per tile stage (it zeroes the buckets' cursors)
+// segsort's keys and values (or their swaps), each cap u32s, in one pool:
+// its merge kernels take both, one binding
+static kvg_result kvg__device_segsort_pool(
+    koi_dptr(kvg_u8) * const pool, koi_dptr(kvg_u32) * const keys, koi_dptr(kvg_u32) * const values, const kvg_u32 cap
+)
+{
+    const kvg__gpu_view views[] = {
+        KVG__GPU_VIEW(*keys, (kvg_size)cap * sizeof(kvg_u32), sizeof(kvg_u32)),
+        KVG__GPU_VIEW(*values, (kvg_size)cap * sizeof(kvg_u32), sizeof(kvg_u32)),
+    };
+    return kvg__gpu_pool_reserve((koi_dptr(void) *)pool, views, 2u, KVG_NULL);
+}
+
 static kvg_result kvg__device_segsort(kvg__device * const device)
 {
     kvg__frame_buffers * const b = &device->buffers;
@@ -39240,19 +42230,16 @@ static kvg_result kvg__device_segsort(kvg__device * const device)
     {
         KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->segsort_large, (kvg_size)draws_n * sizeof(kvg__segsort_large), KVG_NULL));
         KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->segsort_segs, (kvg_size)cap * sizeof(kvg_u32), KVG_NULL));
-        KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->segsort_keys, (kvg_size)cap * sizeof(kvg_u32), KVG_NULL));
-        KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->segsort_values, (kvg_size)cap * sizeof(kvg_u32), KVG_NULL));
+        KVG_TRY(kvg__device_segsort_pool(&b->segsort_pool, &b->segsort_keys, &b->segsort_values, cap));
     }
     else if (passes > 0u)
     {
         KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->segsort_tiles, (kvg_size)spill_tiles * sizeof(kvg__segsort_tile_info), KVG_NULL));
-        KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->segsort_keys, (kvg_size)cap * sizeof(kvg_u32), KVG_NULL));
-        KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->segsort_values, (kvg_size)cap * sizeof(kvg_u32), KVG_NULL));
+        KVG_TRY(kvg__device_segsort_pool(&b->segsort_pool, &b->segsort_keys, &b->segsort_values, cap));
     }
     if (passes > 0u)
     {
-        KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->segsort_keys_swap, (kvg_size)cap * sizeof(kvg_u32), KVG_NULL));
-        KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->segsort_values_swap, (kvg_size)cap * sizeof(kvg_u32), KVG_NULL));
+        KVG_TRY(kvg__device_segsort_pool(&b->segsort_swap_pool, &b->segsort_keys_swap, &b->segsort_values_swap, cap));
     }
 
     const kvg_u32 draw_groups = (draws_n + KVG__SEGSORT_WG - 1u) / KVG__SEGSORT_WG;
@@ -39383,40 +42370,103 @@ static kvg_result kvg__device_locations_capacity(const kvg__device * const devic
     return kvg_ok;
 }
 
-static kvg_result kvg__device_strips(kvg__device * const device)
+// the strips' capacities this run: tiles, locations (with an analytic
+// entry's each), alpha columns' locations and strips
+typedef struct kvg__strip_capacities
 {
-    kvg__frame_buffers * const b = &device->buffers;
-    kvg_size tiles_capacity;
-    kvg_size locations_capacity;
-    kvg_size strips_capacity;
-    KVG_TRY(kvg__device_tiles_capacity(device, &tiles_capacity));
-    KVG_TRY(kvg__device_locations_capacity(device, &locations_capacity));
-    KVG_TRY(kvg__device_strips_capacity(device, &strips_capacity));
+    kvg_size tiles;
+    kvg_size locations;
+    kvg_size alphas;
+    kvg_size strips;
+} kvg__strip_capacities;
+
+static kvg_result kvg__device_strip_capacities(const kvg__device * const device, kvg__strip_capacities * const c)
+{
+    KVG_TRY(kvg__device_tiles_capacity(device, &c->tiles));
+    KVG_TRY(kvg__device_locations_capacity(device, &c->locations));
+    KVG_TRY(kvg__device_strips_capacity(device, &c->strips));
     // analytic locations have no alpha columns: room for one per entry
-    const kvg_size alphas_capacity = locations_capacity > 0xfffffffeu ? 0xfffffffeu : locations_capacity;
-    locations_capacity += b->analytic_n;
+    c->alphas = c->locations > 0xfffffffeu ? 0xfffffffeu : c->locations;
+    c->locations += device->buffers.analytic_n;
     // no more than a dispatch reaches (KOI_ALGO_MAX_GROUPS workgroups); the
     // first frame's tiles estimate can be far past it
     const kvg_size dispatch_max = (kvg_size)KOI_ALGO_MAX_GROUPS * KVG__STRIP_WG - 1u;
-    if (tiles_capacity > dispatch_max) tiles_capacity = dispatch_max;
-    if (locations_capacity > dispatch_max) locations_capacity = dispatch_max;
-    if (strips_capacity > 0xffffffffu) strips_capacity = 0xffffffffu;
+    if (c->tiles > dispatch_max) c->tiles = dispatch_max;
+    if (c->locations > dispatch_max) c->locations = dispatch_max;
+    if (c->strips > 0xffffffffu) c->strips = 0xffffffffu;
+    return kvg_ok;
+}
+
+// The run's u32 buffers the strip kernels take together, in one pool (one
+// binding: WebGPU's storage buffers a stage are 8), with the frame's
+// coverage tags (written with the frame's uploads); reserved with them, and
+// at each run's start (the capacities can grow between runs: if the pool's
+// made again, or the tags' view moved in it, they're copied in from the
+// upload).
+static kvg_result kvg__device_strip_pool_reserve(kvg__device * const device, kvg_bool * const grown)
+{
+    kvg__frame_buffers * const b = &device->buffers;
+    kvg__strip_capacities c;
+    KVG_TRY(kvg__device_strip_capacities(device, &c));
+    const kvg_size locations_n = c.locations + 1u;
+    const kvg_size coverage_bytes = kvg__coverage_tag_prefix_tag_words_n(b->info.draws_n) * sizeof(kvg_u32);
+    // (the coverage tags first: a copy written once a frame, they stay where
+    // they are when the locations' views grow inside the pool)
+    const kvg__gpu_view views[] = {
+        KVG__GPU_VIEW(b->strip_coverage_tags, coverage_bytes, sizeof(kvg_u32)),
+        KVG__GPU_VIEW(b->draw_clip_indices, b->info.draws_n * sizeof(kvg_u32), sizeof(kvg_u32)),
+        KVG__GPU_VIEW(b->strip_sizes, kvg__strip_size_n * sizeof(kvg_u32), sizeof(kvg_u32)),
+        KVG__GPU_VIEW(b->location_tiles, locations_n * sizeof(kvg_u32), sizeof(kvg_u32)),
+        KVG__GPU_VIEW(b->strip_counts, locations_n * sizeof(kvg_u32), sizeof(kvg_u32)),
+        KVG__GPU_VIEW(b->strip_offsets, locations_n * sizeof(kvg_u32), sizeof(kvg_u32)),
+    };
+    KVG_TRY(kvg__gpu_pool_reserve((koi_dptr(void) *)&b->strip_pool, views, (kvg_u32)(sizeof(views) / sizeof(views[0])), grown));
+    b->strip_pool_locations = locations_n;
+    return kvg_ok;
+}
+
+static kvg_result kvg__device_strip_pool(kvg__device * const device)
+{
+    kvg__frame_buffers * const b = &device->buffers;
+    kvg_bool grown;
+    // (its copy of the coverage tags again when the pool was made again, or
+    // its view moved)
+    koi_dptr(kvg_u32) const tags = b->strip_coverage_tags;
+    KVG_TRY(kvg__device_strip_pool_reserve(device, &grown));
+    const kvg_size coverage_bytes = kvg__coverage_tag_prefix_tag_words_n(b->info.draws_n) * sizeof(kvg_u32);
+    if ((grown || b->strip_coverage_tags != tags) && coverage_bytes > 0u &&
+        koi_memcpy(b->strip_coverage_tags, b->coverage_tags, coverage_bytes) != KOI_SUCCESS) return kvg_error;
+    return kvg_ok;
+}
+
+static kvg_result kvg__device_strips(kvg__device * const device)
+{
+    kvg__frame_buffers * const b = &device->buffers;
+    kvg__strip_capacities c;
+    KVG_TRY(kvg__device_strip_capacities(device, &c));
+    // (no more locations than the run's strip pool holds: grown since,
+    // they're counted, and the next run has them)
+    if (c.locations + 1u > b->strip_pool_locations) c.locations = b->strip_pool_locations > 0u ? b->strip_pool_locations - 1u : 0u;
+    if (c.alphas > c.locations) c.alphas = c.locations;
+    const kvg_size tiles_capacity = c.tiles, locations_capacity = c.locations, alphas_capacity = c.alphas, strips_capacity = c.strips;
 
     const kvg_size tiles_n = tiles_capacity + 1u;
     const kvg_size locations_n = locations_capacity + 1u;
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->location_flags, tiles_n * sizeof(kvg_u32), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->location_indices, tiles_n * sizeof(kvg_u32), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->location_indices_reduced, kvg__u32_sum_prefix_groups_n((kvg_u32)tiles_n) * sizeof(kvg_u32), KVG_NULL));
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->location_tiles, locations_n * sizeof(kvg_u32), KVG_NULL));
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->strip_inputs, locations_n * sizeof(kvg__strip_monoid), KVG_NULL));
+    // (location_tiles, strip_counts and strip_offsets: the strip pool's)
+    const kvg__gpu_view monoids[] = {
+        KVG__GPU_VIEW(b->strip_inputs, locations_n * sizeof(kvg__strip_monoid), sizeof(kvg__strip_monoid)),
+        KVG__GPU_VIEW(b->strip_monoids, locations_n * sizeof(kvg__strip_monoid), sizeof(kvg__strip_monoid)),
+    };
+    KVG_TRY(kvg__gpu_pool_reserve((koi_dptr(void) *)&b->strip_monoid_pool, monoids, 2u, KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->strip_areas, locations_n * 4u * sizeof(koi_f32_4), KVG_NULL));
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->strip_monoids, locations_n * sizeof(kvg__strip_monoid), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->strip_reduced, kvg__strip_scan_prefix_groups_n((kvg_u32)locations_n) * sizeof(kvg__strip_monoid), KVG_NULL));
     // a strip holds at least one location
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->strip_spans, locations_capacity * sizeof(kvg__strip_span), KVG_NULL));
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->strip_counts, locations_n * sizeof(kvg_u32), KVG_NULL));
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->strip_offsets, locations_n * sizeof(kvg_u32), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->strip_offsets_reduced, kvg__u32_sum_prefix_groups_n((kvg_u32)locations_n) * sizeof(kvg_u32), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->strip_spans_n, sizeof(kvg_u32), KVG_NULL));
 
     const kvg__strip_buffers sb = {
         .tiles = b->sorted_tiles,
@@ -39424,7 +42474,7 @@ static kvg_result kvg__device_strips(kvg__device * const device)
         .info = b->info_buffer,
         .draw_clip_indices = b->draw_clip_indices,
         .layer_clips = b->layer_clips,
-        .coverage_tags = b->coverage_tags,
+        .coverage_tags = b->strip_coverage_tags,
         .coverage_monoids = b->coverage_monoids,
         .styles = b->styles,
         .bump = b->bump,
@@ -39442,6 +42492,7 @@ static kvg_result kvg__device_strips(kvg__device * const device)
         .counts = b->strip_counts,
         .offsets = b->strip_offsets,
         .offsets_reduced = b->strip_offsets_reduced,
+        .spans_n = b->strip_spans_n,
         .alphas = device->alphas,
         .strips = b->strips,
         .coverage_data = b->coverage_data,
@@ -39480,6 +42531,8 @@ static kvg_result kvg__device_atlas_reserve(kvg__device * const device, const kv
     if (device->atlas != KVG_NULL) return kvg_ok;
     const koi_result result = koi_texture_create(
         koi_texture_desc(
+            // (an array of any layers: draws bind it as one)
+            .dimension = KOI_TEXTURE_2D_ARRAY,
             .format = kvg__target_koi_format(options->target_format),
             .width = options->atlas_dimensions.x,
             .height = options->atlas_dimensions.y,
@@ -39495,6 +42548,8 @@ static kvg_result kvg__device_colors_reserve(kvg__device * const device, const k
     if (device->colors != KVG_NULL) return kvg_ok;
     const koi_result result = koi_texture_create(
         koi_texture_desc(
+            // (bound as an array, as the atlas)
+            .dimension = KOI_TEXTURE_2D_ARRAY,
             .format = KOI_FORMAT_RGBA8_UNORM_SRGB,
             .width = options->atlas_dimensions.x,
             .height = options->atlas_dimensions.y,
@@ -39542,6 +42597,9 @@ static kvg_result kvg__device_filter_scratch2_reserve(kvg__device * const device
 
 static void kvg__device_filters_free(kvg__device * const device)
 {
+    if (device->effect_sampler != KVG_NULL) koi_sampler_destroy(device->effect_sampler);
+    kvg__gpu_buffer_free((koi_dptr(void) *)&device->effect_params);
+    device->effect_sampler = KVG_NULL;
     if (device->filter_scratch2 != KVG_NULL) koi_texture_destroy(device->filter_scratch2);
     device->filter_scratch2 = KVG_NULL;
     for (kvg_u32 i = 0; i < 2u; i++)
@@ -39581,6 +42639,26 @@ static kvg__light_params kvg__light_params_of(const kvg__filter_step * const ste
     kvg__light_params l;
     KVG_MEMCPY(&l, step->light, sizeof(l));
     return l;
+}
+
+// the frame's effects' parameters to the device, once a frame (before its
+// first effect runs: the frames before it have read theirs, as koi_memcpy
+// is ordered with the work queued)
+static kvg_result kvg__effect_params_send(kvg__device * const device, kvg_api * const api)
+{
+    if (api->effect_params_sent) return kvg_ok;
+    api->effect_params_sent = kvg_true;
+    device->effect_params_n = api->effect_params_n;
+    if (api->effect_params_n == 0u) return kvg_ok;
+    KVG_TRY(kvg__gpu_buffer_reserve((koi_dptr(void) *)&device->effect_params, (kvg_size)api->effect_params_n * sizeof(float), KVG_NULL));
+    return kvg__gpu_buffer_write(device->effect_params, 0u, api->effect_params, (kvg_size)api->effect_params_n * sizeof(float));
+}
+
+// an effect's params slot: the frame's parameters (it reads its use's)
+static kvg_result kvg__effect_bind_params(kvg__device * const device, const kvg_effect * const effect)
+{
+    const kvg_size bytes = device->effect_params != KVG_NULL ? (kvg_size)device->effect_params_n * sizeof(float) : 0u;
+    return koi_hook_set_buffer(effect->hook, "params", bytes > 0u ? device->effect_params : KVG_NULL, bytes) == KOI_SUCCESS ? kvg_ok : kvg_error;
 }
 
 // a filtered layer's steps on its rect, in order, in place in its slice
@@ -39625,6 +42703,25 @@ static kvg_result kvg__device_filter(kvg__device * const device, const kvg__filt
             ) != KOI_SUCCESS) return kvg_error;
             if (koi_launch(
                 kvg__filter_back, groups, device->filter_scratch, slices, f->slice, f->x0, f->y0, f->x1, f->y1, post
+            ) != KOI_SUCCESS) return kvg_error;
+            continue;
+        }
+        if (step->kind == kvg_filter_effect)
+        {
+            // the layer into scratch, the effect's source; its pixels back
+            if (device->effect_sampler == KVG_NULL && koi_sampler_create(
+                koi_sampler_desc(.mag_filter = KOI_FILTER_LINEAR, .min_filter = KOI_FILTER_LINEAR), &device->effect_sampler
+            ) != KOI_SUCCESS) return kvg_error;
+            if (koi_launch(
+                kvg__filter_pre, groups, slices, device->filter_scratch, f->slice, f->x0, f->y0, f->x1, f->y1, pre
+            ) != KOI_SUCCESS) return kvg_error;
+            koi_hook * const hooks[2] = { step->effect->hook, KVG_NULL };
+            if (koi_hook_set_texture(step->effect->hook, "source", device->filter_scratch, device->effect_sampler) != KOI_SUCCESS ||
+                kvg__effect_bind_params(device, step->effect) != kvg_ok) return kvg_error;
+            const koi_f32_2 to_uv = koi_f32_2_make(1.0f / (float)device->width, 1.0f / (float)device->height);
+            if (koi_launch_hooks(
+                kvg__effect_step, groups, hooks, device->filter_scratch, slices, f->slice, f->x0, f->y0, f->x1, f->y1, to_uv,
+                (int)step->params_at, post
             ) != KOI_SUCCESS) return kvg_error;
             continue;
         }
@@ -39717,7 +42814,9 @@ static kvg_result kvg__device_atlas_empty_reserve(kvg__device * const device, co
 {
     if (device->atlas_empty != KVG_NULL) return kvg_ok;
     const koi_result result = koi_texture_create(
-        koi_texture_desc(.format = kvg__target_koi_format(options->target_format), .width = 1, .height = 1, .depth_or_layers = 1),
+        koi_texture_desc(
+            .dimension = KOI_TEXTURE_2D_ARRAY, .format = kvg__target_koi_format(options->target_format), .width = 1, .height = 1, .depth_or_layers = 1
+        ),
         &device->atlas_empty
     );
     return result == KOI_SUCCESS ? kvg_ok : kvg_error;
@@ -40006,6 +43105,8 @@ static kvg_result kvg__device_draw(kvg__device * const device, const kvg_options
             *kvg__passes_get(b->passes, i) : (kvg__pass){ .first = 0u, .last = b->info.draws_n };
         if (segment.coarse)
         {
+            // (a fine pass's draw: at its first coarse range)
+            if (!segment.fine_first) continue;
             KVG_TRY(kvg__device_clear_target(device));
             KVG_TRY(kvg__device_fine(device, options, &segment));
             if (segment.backdrop != 0u)
@@ -40110,7 +43211,7 @@ static kvg_result kvg__device_coarse_prepare(kvg__device * const device)
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->coarse_offsets_reduced, kvg__u32_sum_prefix_groups_n(n + 1u) * sizeof(kvg_u32), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->coarse_table, KVG_MAX(g.tiles_n, (kvg_size)n * 8u) * sizeof(kvg_u32), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->coarse_bitmaps, bitmaps_bytes, KVG_NULL));
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->ptcl, ((kvg_size)passes_n * g.tiles_n + g.tiles_n * KVG__PTCL_INITIAL + 64u * KVG__PTCL_INCREMENT) * sizeof(kvg_u32), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->ptcl, ((kvg_size)b->fine_passes_n * g.tiles_n + g.tiles_n * KVG__PTCL_INITIAL + 64u * KVG__PTCL_INCREMENT) * sizeof(kvg_u32), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->coarse_blend, 16u * KVG__WIDE_TILE_PIXELS * 2u * sizeof(kvg_u32), KVG_NULL));
 
     kvg_size strips_capacity, table_bytes, ptcl_bytes, blend_bytes;
@@ -40161,7 +43262,7 @@ static kvg_result kvg__device_coarse_prepare(kvg__device * const device)
     KVG__COARSE_TRY(koi_launch(
         kvg__coarse, koi_dim3_make(g.bins_x, g.bins_y, 1),
         bump, b->strips, b->coarse_boxes, b->coarse_offsets, b->coarse_table, b->coarse_bitmaps, device->paints, b->ptcl,
-        n, passes_n, g.wide_width, g.wide_height, g.wide_width * KVG__WIDE_TILE_WIDTH,
+        n, b->fine_passes_n, g.wide_width, g.wide_height, g.wide_width * KVG__WIDE_TILE_WIDTH,
         (unsigned)KVG_MIN(ptcl_bytes / sizeof(kvg_u32), (kvg_size)0xffffffffu),
         (unsigned)KVG_MIN(blend_bytes / sizeof(kvg_u32), (kvg_size)0xffffffffu),
         b->pls ? 1u : 0u
@@ -40178,7 +43279,7 @@ static kvg_result kvg__device_fine(
 )
 {
     const kvg__frame_buffers * const b = &device->buffers;
-    const kvg_u32 k = pass->k;
+    const kvg_u32 k = pass->fine;
     KVG_TRY(kvg__device_draw_reserve(device, options));
     kvg__pass_target t;
     KVG_TRY(kvg__device_pass_target(device, options, pass->target, &t));
@@ -40206,7 +43307,7 @@ static kvg_result kvg__device_fine(
                 (koi_dptr(const unsigned))b->draw_clip_indices, (koi_dptr(const koi_f32_4))b->layer_rects, b->strips,
                 device->alphas, device->coverage, device->paints, device->ramp,
                 texture != KVG_NULL ? texture : t.atlas, t.masks, device->wind_curves, device->wind_rows,
-                k, b->coarse_passes_n, (unsigned)g.tiles_n, t.height, t.mode, unorm, b->luma
+                k, b->fine_passes_n, (unsigned)g.tiles_n, t.height, t.mode, unorm, b->luma
             )
         ));
         return kvg_ok;
@@ -40244,7 +43345,7 @@ static kvg_result kvg__device_fine(
         t.mode == KVG__FINE_TARGET_LAYER ? device->target : t.texture,
         t.mode == KVG__FINE_TARGET_LAYER ? t.texture : device->atlas_empty,
         device->coarse_scratch,
-        k, b->coarse_passes_n, g.wide_width, (unsigned)g.tiles_n, t.width, t.height, t.mode, t.layer, unorm, b->luma
+        k, b->fine_passes_n, g.wide_width, (unsigned)g.tiles_n, t.width, t.height, t.mode, t.layer, unorm, b->luma
     ));
     KVG__COARSE_TRY(koi_draw(
         kvg__coarse_copy_vs,
@@ -40279,9 +43380,6 @@ static void kvg__device_release(kvg__device * const device)
         (koi_dptr(void) *)&b->uploads[2],
         (koi_dptr(void) *)&b->uploads[3],
         (koi_dptr(void) *)&b->uploads[4],
-        (koi_dptr(void) *)&b->uploads[5],
-        (koi_dptr(void) *)&b->uploads[6],
-        (koi_dptr(void) *)&b->path_monoids,
         (koi_dptr(void) *)&b->path_reduced,
         (koi_dptr(void) *)&b->coverage_monoids,
         (koi_dptr(void) *)&b->coverage_reduced,
@@ -40293,11 +43391,12 @@ static void kvg__device_release(kvg__device * const device)
         (koi_dptr(void) *)&b->layer_block_min,
         (koi_dptr(void) *)&b->layer_links,
         (koi_dptr(void) *)&b->layer_clips,
-        (koi_dptr(void) *)&b->draw_clip_indices,
+        (koi_dptr(void) *)&b->strip_pool,
+        (koi_dptr(void) *)&b->strip_monoid_pool,
+        (koi_dptr(void) *)&b->segsort_pool,
+        (koi_dptr(void) *)&b->segsort_swap_pool,
         (koi_dptr(void) *)&b->bump,
-        (koi_dptr(void) *)&b->segments,
-        (koi_dptr(void) *)&b->path_entries,
-        (koi_dptr(void) *)&b->fill_starts,
+        (koi_dptr(void) *)&b->bump_staged,
         (koi_dptr(void) *)&b->lines,
         (koi_dptr(void) *)&b->coverage_bboxes,
         (koi_dptr(void) *)&b->tile_dispatch,
@@ -40307,10 +43406,6 @@ static void kvg__device_release(kvg__device * const device)
         (koi_dptr(void) *)&b->draw_tiles,
         (koi_dptr(void) *)&b->draw_tile_offsets,
         (koi_dptr(void) *)&b->draw_tiles_reduced,
-        (koi_dptr(void) *)&b->segsort_keys,
-        (koi_dptr(void) *)&b->segsort_values,
-        (koi_dptr(void) *)&b->segsort_keys_swap,
-        (koi_dptr(void) *)&b->segsort_values_swap,
         (koi_dptr(void) *)&b->segsort_counts,
         (koi_dptr(void) *)&b->segsort_bin_offsets,
         (koi_dptr(void) *)&b->segsort_bin_indices,
@@ -40323,19 +43418,14 @@ static void kvg__device_release(kvg__device * const device)
         (koi_dptr(void) *)&b->sort_offsets,
         (koi_dptr(void) *)&b->sort_reduced,
         (koi_dptr(void) *)&b->dispatch,
-        (koi_dptr(void) *)&b->strip_sizes,
         (koi_dptr(void) *)&b->location_flags,
         (koi_dptr(void) *)&b->location_indices,
         (koi_dptr(void) *)&b->location_indices_reduced,
-        (koi_dptr(void) *)&b->location_tiles,
-        (koi_dptr(void) *)&b->strip_inputs,
         (koi_dptr(void) *)&b->strip_areas,
-        (koi_dptr(void) *)&b->strip_monoids,
         (koi_dptr(void) *)&b->strip_reduced,
         (koi_dptr(void) *)&b->strip_spans,
-        (koi_dptr(void) *)&b->strip_counts,
-        (koi_dptr(void) *)&b->strip_offsets,
         (koi_dptr(void) *)&b->strip_offsets_reduced,
+        (koi_dptr(void) *)&b->strip_spans_n,
         (koi_dptr(void) *)&b->strips,
         (koi_dptr(void) *)&b->schedule_firsts,
         (koi_dptr(void) *)&b->draw_args,
@@ -40352,7 +43442,10 @@ static void kvg__device_release(kvg__device * const device)
         (koi_dptr(void) *)&b->hit_draws,
         (koi_dptr(void) *)&b->hit_chain,
         (koi_dptr(void) *)&b->hit_probes,
-        (koi_dptr(void) *)&b->hit_out,
+        (koi_dptr(void) *)&b->hit_out[0],
+        (koi_dptr(void) *)&b->hit_out[1],
+        (koi_dptr(void) *)&b->hit_out[2],
+        (koi_dptr(void) *)&b->hit_out[3],
     };
     for (kvg_size i = 0; i < sizeof(buffers) / sizeof(buffers[0]); i++)
     {
@@ -40372,6 +43465,10 @@ static void kvg__device_release(kvg__device * const device)
     b->coverage_data = KVG_NULL;
     b->schedule_draws = KVG_NULL;
     b->coarse_passes = KVG_NULL;
+    b->path_monoids = KVG_NULL;
+    b->path_entries = KVG_NULL;
+    b->fill_starts = KVG_NULL;
+    b->segments = KVG_NULL;
     device->active = kvg_false;
     device->stats = (kvg_frame_stats){0};
     *b = (kvg__frame_buffers){0};
@@ -40412,9 +43509,10 @@ static void kvg__device_release(kvg__device * const device)
 static kvg_result kvg__api_write_frame(kvg_api * const api)
 {
     const kvg_result built = kvg__scheduler_build(
-        &api->encoder.scheduler, &api->encoder.allocator, (kvg_u32)api->encoder.draw_tags.len, api->device.force_coarse
+        &api->encoder, &api->encoder.scheduler, &api->encoder.allocator, (kvg_u32)api->encoder.draw_tags.len, api->device.force_coarse
     );
     if (built != kvg_ok) return built;
+    KVG_TRY(kvg__effect_params_send(&api->device, api));
     return kvg__device_write_frame(&api->device, &api->encoder, &api->gradients, api->viewport, api->winds, api->capture_words, api->filter_layers, api->luma);
 }
 
@@ -40425,19 +43523,23 @@ static kvg_result kvg__api_write_frame(kvg_api * const api)
 static kvg_result kvg__paint_decode_launch(const kvg__device * const device)
 {
     const kvg__frame_buffers * const b = &device->buffers;
+    koi_dptr(void) const scene = (koi_dptr(void))b->uploads[kvg__upload_group_scene];
     const kvg_u32 draws_n = b->info.draws_n;
     if (draws_n == 0u) return kvg_ok;
     const kvg_u32 groups = koi_algo_groups_for(draws_n, KVG__PAINT_WG);
     if (groups > KOI_ALGO_MAX_GROUPS) return kvg_error;
     const koi_result result = koi_launch(
         kvg__paint_decode_draws, koi_dim3_make(groups, 1, 1),
-        b->draw_tags, b->draw_monoids, b->draw_paints, b->brush_data, b->brush_transforms, device->paints, draws_n
+        b->draw_tags, b->draw_monoids, b->draw_paints, b->brush_data, scene,
+        kvg__gpu_view_words(scene, b->brush_transforms), kvg__gpu_view_words(scene, b->brush_projections), device->paints, draws_n,
+        b->info.brush_projections_n
     );
     return result == KOI_SUCCESS ? kvg_ok : kvg_error;
 }
 
 static kvg_result kvg__device_run(kvg__device * const device)
 {
+    KVG_TRY(kvg__device_strip_pool(device));
     const kvg__frame_buffers * const b = &device->buffers;
     KVG_TRY(kvg__path_tag_scan_launch(b->path_tags, b->path_reduced, b->path_monoids, b->info.path_tags_n));
     KVG_TRY(kvg__coverage_tag_scan_launch(b->coverage_tags, b->coverage_reduced, b->coverage_monoids, b->info.draws_n));
@@ -41015,6 +44117,7 @@ KVG__DEFINE_SEGMENTS_COPY_RANGE(kvg__path_tags, kvg__path_tag)
 KVG__DEFINE_SEGMENTS_COPY_RANGE(kvg__coverage_tags, kvg__coverage_tag)
 KVG__DEFINE_SEGMENTS_COPY_RANGE(kvg__points, kvg_point)
 KVG__DEFINE_SEGMENTS_COPY_RANGE(kvg__transforms, kvg_transform)
+KVG__DEFINE_SEGMENTS_COPY_RANGE(kvg__projections, kvg__projection)
 KVG__DEFINE_SEGMENTS_COPY_RANGE(kvg__styles, kvg__style)
 KVG__DEFINE_SEGMENTS_COPY_RANGE(kvg__draw_tags, kvg__draw_tag)
 KVG__DEFINE_SEGMENTS_COPY_RANGE(kvg__brush_data, koi_u32_4)
@@ -41095,6 +44198,17 @@ static void kvg__cpu_submit(kvg_api * const api)
     kvg__style * fills;
     kvg__style * strokes;
     KVG__CPU_CARRIED(cpu, kvg__transforms, &e->transforms, kvg_transform, c.transforms, now.transforms, b->transforms, b->transforms_n, carried_transform);
+    if (e->projected != KVG_NULL && e->projected->transforms.len == e->transforms.len && e->transforms.len > 0u)
+    {
+        kvg_u32 projections_n;
+        kvg_bool carried_projection;
+        KVG__CPU_CARRIED(cpu, kvg__projections, &e->projected->transforms, kvg__projection, c.transforms, now.transforms, b->projections, projections_n, carried_projection);
+        if (b->projections == KVG_NULL)
+        {
+            cpu->failed = kvg_true;
+            return;
+        }
+    }
     KVG__CPU_CARRIED(cpu, kvg__styles, &e->fill_styles, kvg__style, c.fills, now.fills, fills, fills_n, carried_fill);
     KVG__CPU_CARRIED(cpu, kvg__styles, &e->stroke_styles, kvg__style, c.strokes, now.strokes, strokes, strokes_n, carried_stroke);
     b->styles = KVG__CPU_NEW(cpu, kvg__style, fills_n + strokes_n);
@@ -41411,19 +44525,27 @@ static kvg_u32 kvg__cpu_flatten_path(
     const kvg_bool fill = entry.fill != KVG__NOT_FOUND;
     const kvg_bool stroke = entry.stroke != KVG__NOT_FOUND;
     const kvg_transform fill_transform = kvg__path_transform(entry, b->transforms);
+    const unsigned projections_n = b->projections != KVG_NULL ? b->transforms_n : 0u;
+    const kvg__projection fill_projection = kvg__transform_projection(b->projections, projections_n, entry.transform_index);
+    kvg__projection stroke_projection = fill_projection;
     kvg_transform stroke_transform = kvg__transform_identity();
     kvg__style style = {0};
     if (stroke)
     {
         const kvg__coverage_monoid scm = kvg__entry_monoid(b->coverage_words, cm, entry.stroke);
+        stroke_projection = kvg__transform_projection(b->projections, projections_n, scm.transform_index);
         stroke_transform = kvg__entry_transform(scm, b->transforms);
         style = b->styles[b->stroke_base + scm.stroke_style_index - 1u];
     }
     const kvg_u32 first_offset = kvg__path_tag_prefix_tag_monoid(words, pm, tag_first).segment_offset;
 
-    // the stroke's ends at each segment's start
+    // the stroke's ends at each segment's start (and under a projection
+    // their landings, mapped once, in the scratch's second half)
+    kvg__segment * const mapped = segments + b->tags_n;
     if (stroke)
     {
+        kvg__line_sink sink = kvg__line_sink_make(0u, entry.stroke);
+        kvg__line_sink_project(&sink, stroke_projection);
         const float half = 0.5f * style.line_width;
         kvg_u32 offset = first_offset;
         for (kvg_u32 t = tag_first; t < tag_end; t++)
@@ -41435,13 +44557,22 @@ static kvg_u32 kvg__cpu_flatten_path(
             const koi_f32_2 n = kvg__stroke_normal(kvg__tangent_or_x(kvg__segment_start_tangent(points, offset, seg)), half);
             segments[t].stroke_front = kvg__transform_apply(stroke_transform, koi_f32_2_add(p0, n));
             segments[t].stroke_back = kvg__transform_apply(stroke_transform, koi_f32_2_sub(p0, n));
+            if (sink.w_min > 0.0f)
+            {
+                mapped[t].stroke_front = kvg__map(&sink, segments[t].stroke_front).m;
+                mapped[t].stroke_back = kvg__map(&sink, segments[t].stroke_back).m;
+            }
             offset += seg + ((tag & kvg__path_tag_subpath_end) != 0u ? 1u : 0u);
         }
     }
 
     kvg__bump bump = {0};
     kvg__subpath subpath = {0};
-    koi_f32_2 subpath_start = koi_f32_2_make(0.0f, 0.0f);
+    kvg__line_sink fill_sink = kvg__line_sink_make(capacity, entry.fill);
+    kvg__line_sink_project(&fill_sink, fill_projection);
+    // (a fill's segment starts where the last ended: its end, mapped once)
+    kvg__mapped subpath_start = kvg__mapped_make(koi_f32_2_make(0.0f, 0.0f), koi_f32_2_make(0.0f, 0.0f));
+    kvg__mapped last_end = subpath_start;
     kvg_u32 offset = first_offset;
     for (kvg_u32 t = tag_first; t < tag_end && bump.failed == 0u; t++)
     {
@@ -41455,17 +44586,18 @@ static kvg_u32 kvg__cpu_flatten_path(
             subpath.start_tag = t;
             subpath.start_offset = offset;
             subpath.is_closed = (tag & kvg__path_tag_subpath_closed) != 0u;
-            if (fill) subpath_start = kvg__transform_apply(fill_transform, kvg__point_load(points, offset));
+            if (fill) subpath_start = kvg__map(&fill_sink, kvg__transform_apply(fill_transform, kvg__point_load(points, offset)));
         }
         const kvg__cubic cubic = kvg__segment_cubic(points, offset, seg);
         if (fill)
         {
-            kvg__line_sink sink = kvg__line_sink_make(capacity, entry.fill);
-            const koi_f32_2 start = kvg__transform_apply(fill_transform, cubic.p0);
-            const koi_f32_2 end = subpath.is_end && subpath.is_closed ? subpath_start : kvg__transform_apply(fill_transform, cubic.p3);
+            kvg__line_sink sink = fill_sink;
+            const kvg__mapped start = subpath.is_start ? subpath_start : last_end;
+            const kvg__mapped end = subpath.is_end && subpath.is_closed ? subpath_start : kvg__map(&sink, kvg__transform_apply(fill_transform, cubic.p3));
+            last_end = end;
             if (seg == kvg__path_tag_line_to)
             {
-                kvg__line_write(lines, &sink, kvg__lines_alloc((_Atomic unsigned *)&bump, &sink, 1u), start, end);
+                kvg__line_write(lines, (_Atomic unsigned *)&bump, &sink, kvg__lines_alloc((_Atomic unsigned *)&bump, &sink, 1u), start, end);
             }
             else
             {
@@ -41473,14 +44605,15 @@ static kvg_u32 kvg__cpu_flatten_path(
             }
             if (subpath.is_end && !subpath.is_closed && !kvg__f2_equal(cubic.p3, kvg__point_load(points, subpath.start_offset)))
             {
-                kvg__line_write(lines, &sink, kvg__lines_alloc((_Atomic unsigned *)&bump, &sink, 1u), end, subpath_start);
+                kvg__line_write(lines, (_Atomic unsigned *)&bump, &sink, kvg__lines_alloc((_Atomic unsigned *)&bump, &sink, 1u), end, subpath_start);
             }
         }
         if (stroke)
         {
             kvg__line_sink sink = kvg__line_sink_make(capacity, entry.stroke);
+            kvg__line_sink_project(&sink, stroke_projection);
             kvg__stroke_segment(
-                lines, (_Atomic unsigned *)&bump, &sink, words, points, segments, t, seg, offset, subpath, cubic, style, stroke_transform
+                lines, (_Atomic unsigned *)&bump, &sink, words, points, segments, mapped, t, seg, offset, subpath, cubic, style, stroke_transform
             );
         }
         offset += seg + (subpath.is_end ? 1u : 0u);
@@ -41501,7 +44634,8 @@ static void kvg__cpu_batch_draws(kvg__cpu_scratch * const s, const kvg__cpu_batc
     kvg__path_monoid * const pm = (kvg__path_monoid *)kvg__scratch_temp(s, (kvg_size)tag_words_n * sizeof(kvg__path_monoid));
     kvg__coverage_monoid * const cm = (kvg__coverage_monoid *)kvg__scratch_temp(s, (kvg_size)coverage_words_n * sizeof(kvg__coverage_monoid));
     kvg__path_entry * const entries = (kvg__path_entry *)kvg__scratch_temp(s, (kvg_size)paths_n * sizeof(kvg__path_entry));
-    kvg__segment * const segments = (kvg__segment *)kvg__scratch_temp(s, (kvg_size)tags_n * sizeof(kvg__segment));
+    // (under projections, their landings after them)
+    kvg__segment * const segments = (kvg__segment *)kvg__scratch_temp(s, (kvg_size)tags_n * (b->projections != KVG_NULL ? 2u : 1u) * sizeof(kvg__segment));
     kvg_u32 * const path_first = (kvg_u32 *)kvg__scratch_temp(s, ((kvg_size)paths_n + 1u) * sizeof(kvg_u32));
     if (s->overflow) return;
 
@@ -41531,14 +44665,14 @@ static void kvg__cpu_batch_draws(kvg__cpu_scratch * const s, const kvg__cpu_batc
         if (kind == kvg__coverage_tag_none) continue;
         kvg__bbox clip = kvg__target_bbox(b->info, kvg__draw_tag_target_kind(b->draw_tags[d]));
         if ((b->draw_tags[d] & kvg__draw_tag_kind_mask) != kvg__draw_tag_capture) clip = kvg__bbox_intersect(clip, b->trims[d]);
-        if (kind == kvg__coverage_tag_masks)
+        if (kind == kvg__coverage_tag_masks || kind == kvg__coverage_tag_winds)
         {
             // a strip an instance (in the frame's instances: alpha's offset)
             const kvg_u32 offset = kvg__coverage_tag_prefix_tag_monoid(b->coverage_words, cm, d).data_offset;
             const koi_u32_4 run = b->data[offset + 1u];
             for (kvg_u32 i = 0; i < run.y; i++)
             {
-                const kvg_u32 at = run.x + 2u * i;
+                const kvg_u32 at = run.x + KVG__RUN_STRIDE(run.z) * i;
                 const kvg__bbox px = kvg__analytic_pixels(b->instances, at - b->instances_base, clip);
                 if (px.x0 >= px.x1 || px.y0 >= px.y1) continue;
                 kvg__strip * const rect = kvg__scratch_strip(s);
@@ -41733,6 +44867,18 @@ static kvg_result kvg__cpu_write_draws(kvg_api * const api, kvg__cpu_frame * con
     if (f->span_draws == KVG_NULL || f->span_textures == KVG_NULL) return kvg_alloc;
     kvg__span_draws_copy_range(&e->scheduler.span_draws, 0u, f->spans_n, f->span_draws);
     kvg__span_textures_copy_range(&e->scheduler.span_textures, 0u, f->spans_n, (koi_texture **)f->span_textures);
+    if (api->backend == kvg_backend_hybrid)
+    {
+        // (the spans' pairs: the CPU's pixels for fine here, the device's texture for its draws)
+        f->span_device = KVG__CPU_NEW(cpu, koi_texture *, f->spans_n);
+        if (f->span_device == KVG_NULL && f->spans_n > 0u) return kvg_alloc;
+        for (kvg_u32 i = 0; i < f->spans_n; i++)
+        {
+            const kvg__hybrid_texture * const both = (const kvg__hybrid_texture *)(const void *)f->span_textures[i];
+            f->span_device[i] = both != KVG_NULL ? both->texture : KVG_NULL;
+            f->span_textures[i] = both != KVG_NULL ? both->cpu : KVG_NULL;
+        }
+    }
 
     // the ramps as floats (decoded as the GPU samples them), the wind
     // bundle's curves and rows as they are
@@ -41774,9 +44920,15 @@ static kvg_result kvg__cpu_paints(kvg_api * const api, kvg__cpu_frame * const f)
     kvg__draw_paints_copy_range(&e->draw_paints, 0u, e->draw_paints.len, draw_paints);
     kvg__brush_data_copy_range(&e->brush_data, 0u, e->brush_data.len, brush_data);
     kvg__transforms_copy_range(&e->brush_transforms, 0u, e->brush_transforms.len, brush_transforms);
+    const kvg_size brush_projections_n = e->projected != KVG_NULL ? e->projected->brushes.len : 0u;
+    kvg__projection * const brush_projections = brush_projections_n > 0u ? KVG__CPU_NEW(cpu, kvg__projection, brush_projections_n) : KVG_NULL;
+    if (brush_projections_n > 0u && brush_projections == KVG_NULL) return kvg_alloc;
+    if (brush_projections_n > 0u) kvg__projections_copy_range(&e->projected->brushes, 0u, brush_projections_n, brush_projections);
     for (kvg_u32 d = 0; d < draws_n; d++)
     {
-        const kvg__paint p = kvg__paint_decode(f->draw_tags, f->draw_monoids, draw_paints, brush_data, brush_transforms, d);
+        const kvg__paint p = kvg__paint_decode(
+            f->draw_tags, f->draw_monoids, draw_paints, brush_data, brush_transforms, brush_projections, (kvg_u32)brush_projections_n, d
+        );
         f->paints[d * KVG__PAINT_TEXELS] = p.t0;
         f->paints[d * KVG__PAINT_TEXELS + 1u] = p.t1;
         f->paints[d * KVG__PAINT_TEXELS + 2u] = p.t2;
@@ -42235,7 +45387,7 @@ static void kvg__cpu_fine_strips(
     if ((t0.x & KVG__PAINT_KIND_MASK) == KVG__PAINT_IMAGE)
     {
         const kvg_cpu_texture * const external = kvg__cpu_span_texture(f, draw);
-        if (external != KVG_NULL)
+        if (external != KVG_NULL && external->pixels != KVG_NULL)
         {
             textures.atlas = external->pixels;
             textures.atlas_width = (int)external->width;
@@ -42326,7 +45478,7 @@ static void kvg__cpu_fine_strips(
                 if (ar[r] == 0.0f) continue;
                 const float py = (float)(y0 + r) + 0.5f;
                 const koi_f32_4 c = solid ? solid_color : kvg__cpu_paint_eval(
-                    tex, t0.x, payload, koi_f32_2_make(g0.x * pxf + g0.y * py + g0.z, g1.x * pxf + g1.y * py + g1.z)
+                    tex, t0.x, payload, kvg__paint_point(t0.x, g0, g1, pxf, py)
                 );
                 kvg__cpu_set_pixel(d, r, kvg__fine_blend(c, ar[r], kvg__cpu_pixel(d, r), mix, 0u, f->luma));
             }
@@ -42829,7 +45981,7 @@ static kvg_result kvg__cpu_render_stream(kvg_api * const api, kvg__cpu_frame * c
         f->surface = kvg__cpu_surface_of(cpu, target);
         kvg_result r = kvg__cpu_coarse(api, f);
         if (r == kvg_ok) kvg__cpu_stage(api, "coarse");
-        if (r == kvg_ok) r = kvg__cpu_fine(api, f);
+        if (r == kvg_ok) r = api->backend == kvg_backend_hybrid ? kvg__hybrid_run(api, f) : kvg__cpu_fine(api, f);
         if (r != kvg_ok) return r;
         kvg__cpu_stage(api, "fine");
         first = end;
@@ -42923,6 +46075,12 @@ static void kvg__cpu_filter_x(void * const job, const kvg_u32 band)
                 const float gx = (a[2] + 2.0f * a[5] + a[8]) - (a[0] + 2.0f * a[3] + a[6]);
                 const float gy = (a[6] + 2.0f * a[7] + a[8]) - (a[0] + 2.0f * a[1] + a[2]);
                 kvg__cpu_filter_store(out, kvg__light_pixel(gx, gy, kvg__cpu_filter_read(j, x, y), x, y, j->light));
+                continue;
+            }
+            if (step->kind == kvg_filter_effect)
+            {
+                // (the CPU runs no effects: the layer as it is)
+                kvg__cpu_filter_store(out, kvg__cpu_filter_read(j, x, y));
                 continue;
             }
             if (step->kind == kvg_filter_blur)
@@ -43059,8 +46217,10 @@ static kvg_result kvg__cpu_render_filters(kvg_api * const api)
 {
     kvg__cpu * const cpu = &api->cpu;
     if (api->filter_layers_n == 0) return kvg_ok;
+    const kvg_bool hybrid = api->backend == kvg_backend_hybrid;
+    if (hybrid) KVG_TRY(kvg__hybrid_filters_begin(api));
     const kvg_size layer_floats = (kvg_size)cpu->width * cpu->height * 4u;
-    for (kvg_u32 i = 0; i < 2u; i++)
+    for (kvg_u32 i = 0; i < 2u && !hybrid; i++)
     {
         if (api->filter_slices[i] == 0) continue;
         float * const pixels = KVG__CPU_NEW(cpu, float, layer_floats * api->filter_slices[i]);
@@ -43069,9 +46229,9 @@ static kvg_result kvg__cpu_render_filters(kvg_api * const api)
         cpu->filters[i].pixels = pixels;
         cpu->filters[i].layers = api->filter_slices[i];
     }
-    float * const scratch = KVG__CPU_NEW(cpu, float, layer_floats);
-    float * const scratch2 = KVG__CPU_NEW(cpu, float, layer_floats);
-    if (scratch == KVG_NULL || scratch2 == KVG_NULL) return kvg_alloc;
+    float * const scratch = hybrid ? KVG_NULL : KVG__CPU_NEW(cpu, float, layer_floats);
+    float * const scratch2 = hybrid ? KVG_NULL : KVG__CPU_NEW(cpu, float, layer_floats);
+    if (!hybrid && (scratch == KVG_NULL || scratch2 == KVG_NULL)) return kvg_alloc;
     for (kvg_u32 depth = KVG__MAX_FILTER_DEPTH; depth >= 1u; depth--)
     {
         if (api->target_encoders[1u + depth].draw_tags.len > 0)
@@ -43089,7 +46249,9 @@ static kvg_result kvg__cpu_render_filters(kvg_api * const api)
         }
         for (kvg_u32 i = 0; i < api->filter_layers_n; i++)
         {
-            if (api->filter_layers[i].depth == depth && !api->filter_layers[i].backdrop) KVG_TRY(kvg__cpu_filter(api, &api->filter_layers[i], scratch, scratch2));
+            if (api->filter_layers[i].depth != depth || api->filter_layers[i].backdrop) continue;
+            if (hybrid) KVG_TRY(kvg__hybrid_filter(api, &api->filter_layers[i]));
+            else KVG_TRY(kvg__cpu_filter(api, &api->filter_layers[i], scratch, scratch2));
         }
     }
     return kvg_ok;
@@ -43158,10 +46320,10 @@ static void kvg__cpu_hits(kvg_api * const api)
 {
     const kvg__cpu_frame * const f = &api->cpu.frame;
     const kvg_encoder * const e = &api->encoder;
-    api->hit_frame = api->frames;
-    api->hit_results_n = api->hit_probes_n;
-    for (kvg_u32 p = 0; p < api->hit_probes_n; p++) api->hit_results[p] = (kvg__hit_result){ .probe = api->hit_probes[p].id };
-    if (api->hit_probes_n == 0u || e->hit_draws.len == 0 || e->draw_tags.len == 0 || f->draw_strips == KVG_NULL) return;
+    // (frames without probes aren't queued)
+    if (api->hit_probes_n == 0u) return;
+    kvg__hit_frame * const q = kvg__hit_frame_queue(api, api->frames, api->hit_probes, api->hit_probes_n);
+    if (e->hit_draws.len == 0 || e->draw_tags.len == 0 || f->draw_strips == KVG_NULL) return;
     const float threshold = api->hit_threshold;
     for (hwds_size i = 0; i < e->hit_draws.len; i++)
     {
@@ -43187,45 +46349,53 @@ static void kvg__cpu_hits(kvg_api * const api)
                     if (k > 0.0f && k >= threshold) best = distance;
                 }
             }
-            if (best <= probe->slop) kvg__hit_result_add(&api->hit_results[p], h.id, best, h.draw);
+            if (best <= probe->slop) kvg__hit_result_add(&q->results[p], h.id, best, h.draw);
         }
     }
 }
 
-// the GPU's hits, once read back: merged into each probe's result
-static void kvg__device_hits_collect(kvg_api * const api)
+// the GPU's hit tests read back, oldest first, queued with their hits
+// (wait_oldest: the oldest waited for, its slot needed)
+static void kvg__device_hits_collect(kvg_api * const api, const kvg_bool wait_oldest)
 {
-    if (api->hit_event == KVG_NULL) return;
-    const koi_result ready = koi_event_query(api->hit_event);
-    if (ready == KOI_NOT_READY) return;
-    koi_event_destroy(api->hit_event);
-    api->hit_event = KVG_NULL;
-    if (ready != KOI_SUCCESS) return;
-    api->hit_frame = api->hit_pending_frame;
-    api->hit_results_n = api->hit_pending_n;
-    for (kvg_u32 p = 0; p < api->hit_pending_n; p++) api->hit_results[p] = (kvg__hit_result){ .probe = api->hit_pending_probes[p] };
-    const kvg_u32 n = KVG_MIN(api->hit_staging.count[0], KVG__HIT_ENTRIES);
-    for (kvg_u32 i = 0; i < n; i++)
+    for (kvg_bool wait = wait_oldest; api->hit_slots_n > 0u; wait = kvg_false)
     {
-        const kvg_u32 * const e = &api->hit_staging.entries[i * 4u];
-        for (kvg_u32 p = 0; p < api->hit_results_n; p++)
+        kvg__hit_slot * const slot = &api->hit_slots[api->hit_slots_first];
+        const koi_result ready = wait ? koi_event_wait(slot->event) : koi_event_query(slot->event);
+        if (ready == KOI_NOT_READY) return;
+        koi_event_destroy(slot->event);
+        slot->event = KVG_NULL;
+        api->hit_slots_first = (api->hit_slots_first + 1u) % KVG__HIT_SLOTS;
+        api->hit_slots_n--;
+        if (ready != KOI_SUCCESS) continue;
+        kvg__hit_frame * const f = kvg__hit_frame_queue(api, slot->frame, slot->probes, slot->probes_n);
+        const kvg_u32 n = KVG_MIN(slot->staging.count[0], slot->entries_n);
+        for (kvg_u32 i = 0; i < n; i++)
         {
-            if (api->hit_results[p].probe != e[0]) continue;
-            kvg__hit_result_add(&api->hit_results[p], e[1], koi_u32_as_f32(e[3]), e[2]);
-            break;
+            const kvg_u32 * const e = &slot->staging.entries[i * 4u];
+            for (kvg_u32 p = 0; p < f->results_n; p++)
+            {
+                if (f->results[p].probe != e[0]) continue;
+                kvg__hit_result_add(&f->results[p], e[1], koi_u32_as_f32(e[3]), e[2]);
+                break;
+            }
         }
     }
 }
 
 // The frame's hit testing, after its main stream: the tagged draws and the
-// probes up, the kernel, and its hits read back (one frame in flight).
+// probes up, the kernel into a slot of the ring, its hits read back (every
+// frame with probes; the ring full, the oldest waited for).
 static kvg_result kvg__device_hits(kvg_api * const api)
 {
     kvg__device * const device = &api->device;
     kvg__frame_buffers * const b = &device->buffers;
     const kvg_encoder * const e = &api->encoder;
-    kvg__device_hits_collect(api);
-    if (api->hit_event != KVG_NULL || api->hit_probes_n == 0u) return kvg_ok;
+    kvg__device_hits_collect(api, kvg_false);
+    if (api->hit_probes_n == 0u) return kvg_ok;
+    if (api->hit_slots_n == KVG__HIT_SLOTS) kvg__device_hits_collect(api, kvg_true);
+    const kvg_u32 at = (api->hit_slots_first + api->hit_slots_n) % KVG__HIT_SLOTS;
+    kvg__hit_slot * const slot = &api->hit_slots[at];
     const kvg_u32 draws_n = (kvg_u32)e->hit_draws.len;
     const kvg_u32 probes_n = api->hit_probes_n;
     kvg_u32 * const draws = (kvg_u32 *)mems_allocator_alloc(&api->frame_allocator, KVG_ALIGNOF(kvg_u32), KVG_MAX(draws_n, 1u) * 4u * sizeof(kvg_u32));
@@ -43245,16 +46415,19 @@ static kvg_result kvg__device_hits(kvg_api * const api)
     {
         const kvg_hit_probe * const q = &api->hit_probes[p];
         probes[p] = koi_f32_4_make(q->point.x, q->point.y, q->slop, koi_u32_as_f32(q->id));
-        api->hit_pending_probes[p] = q->id;
+        slot->probes[p] = *q;
     }
-    api->hit_pending_n = probes_n;
-    api->hit_pending_frame = api->frames;
+    slot->probes_n = probes_n;
+    slot->frame = api->frames;
     const kvg_size out_bytes = sizeof(kvg__hit_staging);
+    // (each probe hits each tagged draw once at most: only those read back)
+    slot->entries_n = (kvg_u32)KVG_MIN((kvg_u64)draws_n * probes_n, (kvg_u64)KVG__HIT_ENTRIES);
+    const kvg_size read_bytes = sizeof(slot->staging.count) + (kvg_size)slot->entries_n * 4u * sizeof(kvg_u32);
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->hit_draws, KVG_MAX(draws_n, 1u) * 4u * sizeof(kvg_u32), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->hit_chain, KVG_MAX(e->hit_chain.len, 1u) * sizeof(kvg_u32), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->hit_probes, probes_n * sizeof(koi_f32_4), KVG_NULL));
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->hit_out, out_bytes, KVG_NULL));
-    KVG_TRY(kvg__fill_words_launch((koi_dptr(void))b->hit_out, 0u, sizeof(kvg_u32) * 4u));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->hit_out[at], out_bytes, KVG_NULL));
+    KVG_TRY(kvg__fill_words_launch((koi_dptr(void))b->hit_out[at], 0u, sizeof(kvg_u32) * 4u));
     if (draws_n > 0u && e->draw_tags.len > 0)
     {
         KVG_TRY(kvg__gpu_buffer_write(b->hit_draws, 0, draws, draws_n * 4u * sizeof(kvg_u32)));
@@ -43266,10 +46439,13 @@ static kvg_result kvg__device_hits(kvg_api * const api)
             (koi_dptr(void))b->bump, b->strips, device->alphas, device->coverage,
             device->masks != KVG_NULL ? device->masks : device->masks_empty, device->wind_curves, device->wind_rows,
             (koi_dptr(const unsigned))b->hit_draws, (koi_dptr(const unsigned))b->hit_chain, (koi_dptr(const koi_f32_4))b->hit_probes,
-            (koi_dptr(void))b->hit_out, b->hit_out, draws_n, probes_n, device->width, device->height, api->hit_threshold
+            (koi_dptr(void))b->hit_out[at], draws_n, probes_n, device->width, device->height, api->hit_threshold
         ) != KOI_SUCCESS) return kvg_error;
     }
-    return koi_memcpy_async(&api->hit_staging, b->hit_out, out_bytes, &api->hit_event) == KOI_SUCCESS ? kvg_ok : kvg_error;
+    // (hit_out[at] untouched till it's collected: read back as it is then)
+    if (koi_memcpy_async(&slot->staging, b->hit_out[at], read_bytes, &slot->event) != KOI_SUCCESS) return kvg_error;
+    api->hit_slots_n++;
+    return kvg_ok;
 }
 
 // the encoder's frame written, run (rerun: until it fits) and drawn
@@ -43376,7 +46552,9 @@ static kvg_result kvg__api_render(kvg_api * const api)
 
     if (device->overflow_policy == kvg_overflow_policy_next_frame && device->bump_event == KVG_NULL)
     {
-        if (koi_memcpy_async(&device->bump_read, b->bump, sizeof(device->bump_read), &device->bump_event) != KOI_SUCCESS)
+        // (copied, in order, where the next frames don't reset it)
+        if (koi_memcpy(b->bump_staged, b->bump, sizeof(kvg__bump)) != KOI_SUCCESS ||
+            koi_memcpy_async(&device->bump_read, b->bump_staged, sizeof(device->bump_read), &device->bump_event) != KOI_SUCCESS)
         {
             return kvg_error;
         }
@@ -43401,6 +46579,49 @@ static float kvg__encode_levels(const koi_format format)
 
 static kvg_result kvg__device_encode(kvg_api * api, koi_texture * texture, kvg_u32 layer, kvg_encoding encoding);
 
+// kvg_encode's on the CPU: a band of KVG__CPU_ENCODE_ROWS rows a job
+#define KVG__CPU_ENCODE_ROWS 32u
+
+typedef struct kvg__cpu_encode_job
+{
+    const kvg__cpu * cpu;
+    kvg_u8 * base;
+    kvg_size stride, texel;
+    kvg_pixel_format format;
+    kvg_encoding encoding;
+    kvg_u32 vx, vy, w, h;
+} kvg__cpu_encode_job;
+
+static void kvg__cpu_encode_rows(void * const data, const kvg_u32 band)
+{
+    const kvg__cpu_encode_job * const j = (const kvg__cpu_encode_job *)data;
+    const kvg__cpu * const cpu = j->cpu;
+    const kvg_bool bytes = j->format == kvg_pixel_format_rgba8 || j->format == kvg_pixel_format_rgba8_srgb;
+    // an rgba8_srgb destination encodes as it's written, as an _SRGB texture does
+    const kvg_bool store_srgb = j->format == kvg_pixel_format_rgba8_srgb;
+    const kvg_u32 y0 = band * KVG__CPU_ENCODE_ROWS, y1 = KVG_MIN(y0 + KVG__CPU_ENCODE_ROWS, j->h);
+    for (kvg_u32 y = y0; y < y1; y++)
+    {
+        for (kvg_u32 x = 0; x < j->w; x++)
+        {
+            const float * const s = &cpu->target[((kvg_size)(j->vy + y) * cpu->width + j->vx + x) * 4u];
+            koi_f32_4 c = kvg__encode_pixel(koi_f32_4_make(s[0], s[1], s[2], s[3]), j->encoding, x, y, bytes ? 255.0f : 0.0f, store_srgb ? 1u : 0u);
+            if (store_srgb)
+            {
+                c = koi_f32_4_make(kvg__encode_channel(c.x, kvg_encoding_srgb), kvg__encode_channel(c.y, kvg_encoding_srgb), kvg__encode_channel(c.z, kvg_encoding_srgb), c.w);
+            }
+            const float v[4] = { c.x, c.y, c.z, c.w };
+            kvg_u8 * const at = j->base + (kvg_size)y * j->stride + (kvg_size)x * j->texel;
+            if (bytes)
+            {
+                for (int k = 0; k < 4; k++) at[k] = (kvg_u8)(fminf(fmaxf(v[k], 0.0f), 1.0f) * 255.0f + 0.5f);
+            }
+            else if (j->format == kvg_pixel_format_rgba16f) kvg__float_to_halves(v, (kvg_u16 *)at);
+            else KVG_MEMCPY(at, v, sizeof(v));
+        }
+    }
+}
+
 KVG_EXPORT kvg_result kvg_encode(const kvg_texture * const target, const kvg_encoding encoding)
 {
     kvg_api * const api = kvg_get_api();
@@ -43422,35 +46643,80 @@ KVG_EXPORT kvg_result kvg_encode(const kvg_texture * const target, const kvg_enc
         const kvg_size layer_stride = out->layer_stride != 0u ? out->layer_stride : stride * out->height;
         const kvg_u32 w = KVG_MIN(out->width, (kvg_u32)api->viewport.width);
         const kvg_u32 h = KVG_MIN(out->height, (kvg_u32)api->viewport.height);
-        kvg_u8 * const base = (kvg_u8 *)out->pixels + (kvg_size)target->layer * layer_stride;
-        for (kvg_u32 y = 0; y < h; y++)
-        {
-            for (kvg_u32 x = 0; x < w; x++)
-            {
-                const float * const s = &cpu->target[((kvg_size)(vy + y) * cpu->width + vx + x) * 4u];
-                // an rgba8_srgb destination encodes as it's written, as an _SRGB texture does
-                const kvg_bool store_srgb = out->format == kvg_pixel_format_rgba8_srgb;
-                koi_f32_4 c = kvg__encode_pixel(koi_f32_4_make(s[0], s[1], s[2], s[3]), encoding, x, y, bytes ? 255.0f : 0.0f, store_srgb ? 1u : 0u);
-                if (store_srgb)
-                {
-                    c = koi_f32_4_make(kvg__encode_channel(c.x, kvg_encoding_srgb), kvg__encode_channel(c.y, kvg_encoding_srgb), kvg__encode_channel(c.z, kvg_encoding_srgb), c.w);
-                }
-                const float v[4] = { c.x, c.y, c.z, c.w };
-                kvg_u8 * const at = base + (kvg_size)y * stride + (kvg_size)x * texel;
-                if (bytes)
-                {
-                    for (int k = 0; k < 4; k++) at[k] = (kvg_u8)(fminf(fmaxf(v[k], 0.0f), 1.0f) * 255.0f + 0.5f);
-                }
-                else if (out->format == kvg_pixel_format_rgba16f) kvg__float_to_halves(v, (kvg_u16 *)at);
-                else KVG_MEMCPY(at, v, sizeof(v));
-            }
-        }
+        // (in bands of rows, on the CPU's jobs)
+        kvg__cpu_encode_job job = {
+            .cpu = cpu, .base = (kvg_u8 *)out->pixels + (kvg_size)target->layer * layer_stride, .stride = stride, .texel = texel,
+            .format = out->format, .encoding = encoding, .vx = vx, .vy = vy, .w = w, .h = h,
+        };
+        kvg__cpu_run(cpu, kvg__cpu_encode_rows, &job, (h + KVG__CPU_ENCODE_ROWS - 1u) / KVG__CPU_ENCODE_ROWS);
         return kvg_ok;
     }
 
     KVG_ENSURE_GUARD(api, kvg_error, target->texture != KVG_NULL && api->device.active);
     KVG_TRY_GUARD(api, kvg__device_encode(api, target->texture, target->layer, encoding));
     KVG_ENSURE_GUARD(api, kvg_error, koi_submit() == KOI_SUCCESS);
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_load(const kvg_texture * const source, const kvg_encoding encoding, const kvg_bool flip_y)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ENSURE_GUARD(api, kvg_error, source != KVG_NULL && encoding <= kvg_encoding_pq);
+    KVG_ENSURE_GUARD(api, kvg_error, kvg__api_get_state() == kvg__api_state_init);
+    const kvg_u32 vx = (kvg_u32)api->viewport.x;
+    const kvg_u32 vy = (kvg_u32)api->viewport.y;
+    api->clear_pending = kvg_false;
+    if (kvg__cpu_front(api)) api->cpu.clear_pending = kvg_false;
+    if (api->backend == kvg_backend_cpu)
+    {
+        const kvg_cpu_texture * const in = source->cpu;
+        KVG_ENSURE_GUARD(api, kvg_error, in != KVG_NULL && in->pixels != KVG_NULL && in->format <= kvg_pixel_format_rgba8_srgb);
+        kvg__cpu * const cpu = &api->cpu;
+        const kvg_bool bytes = in->format == kvg_pixel_format_rgba8 || in->format == kvg_pixel_format_rgba8_srgb;
+        const kvg_size texel = bytes ? 4u : in->format == kvg_pixel_format_rgba16f ? 8u : 16u;
+        const kvg_size stride = in->stride != 0u ? in->stride : (kvg_size)in->width * texel;
+        const kvg_u32 w = KVG_MIN(in->width, KVG_MIN((kvg_u32)api->viewport.width, cpu->width - vx));
+        const kvg_u32 h = KVG_MIN(in->height, KVG_MIN((kvg_u32)api->viewport.height, cpu->height - vy));
+        for (kvg_u32 y = 0; y < h; y++)
+        {
+            const kvg_u8 * const row = (const kvg_u8 *)in->pixels + (kvg_size)(flip_y ? in->height - 1u - y : y) * stride;
+            float * const out = &cpu->target[((kvg_size)(vy + y) * cpu->width + vx) * 4u];
+            for (kvg_u32 x = 0; x < w; x++)
+            {
+                for (kvg_u32 k = 0; k < 4u; k++)
+                {
+                    float v;
+                    if (bytes) v = (float)row[(kvg_size)x * 4u + k] / 255.0f;
+                    else if (in->format == kvg_pixel_format_rgba16f) v = kvg__half_to_float(((const kvg_u16 *)row)[(kvg_size)x * 4u + k]);
+                    else v = ((const float *)row)[(kvg_size)x * 4u + k];
+                    out[(kvg_size)x * 4u + k] = k == 3u ? v : kvg__decode_channel(v, encoding);
+                }
+            }
+        }
+        return kvg_ok;
+    }
+
+    KVG_ENSURE_GUARD(api, kvg_error, source->texture != KVG_NULL && api->device.active);
+    kvg__device * const device = &api->device;
+    KVG_TRY_GUARD(api, kvg__device_target_reserve(device, &api->options));
+    const koi_texture_desc d = koi_texture_get_desc(source->texture);
+    const kvg_u32 w = KVG_MIN((kvg_u32)d.width, KVG_MIN((kvg_u32)api->viewport.width, device->width - vx));
+    const kvg_u32 h = KVG_MIN((kvg_u32)d.height, KVG_MIN((kvg_u32)api->viewport.height, device->height - vy));
+    if (w == 0u || h == 0u) return kvg_ok;
+    // (an _SRGB source decodes itself)
+    const kvg_bool decoded = d.format == KOI_FORMAT_RGBA8_UNORM_SRGB || d.format == KOI_FORMAT_BGRA8_UNORM_SRGB;
+    const koi_result drawn = koi_draw(
+        kvg__encode_vs, kvg__load_fs,
+        koi_draw_config(
+            .color = {{ device->target }},
+            .vertex_count = 3,
+            .viewport = { (float)vx, (float)vy, (float)w, (float)h, 0.0f, 1.0f }
+        ),
+        (),
+        (source->texture, (int)vx, (int)vy, (int)d.height, flip_y ? 1u : 0u, decoded && encoding == kvg_encoding_srgb ? (unsigned)kvg_encoding_linear : (unsigned)encoding)
+    );
+    KVG_ENSURE_GUARD(api, kvg_error, drawn == KOI_SUCCESS);
     return kvg_ok;
 }
 
@@ -43487,6 +46753,1233 @@ static kvg_result kvg__encode_native_begin(kvg_api * const api, const kvg_encodi
     KVG_ENSURE_GUARD(api, kvg_error, kvg__api_get_state() == kvg__api_state_init && api->backend != kvg_backend_cpu && api->device.active);
     KVG_ENSURE_GUARD(api, kvg_error, koi_submit() == KOI_SUCCESS);
     if (wait) KVG_ENSURE_GUARD(api, kvg_error, koi_device_synchronize() == KOI_SUCCESS);
+    return kvg_ok;
+}
+
+/************** HYBRID BACKEND ***************/
+
+// The CPU's front end runs the frame as the CPU backend does, to each wide
+// tile's commands (coarse). The atlases' and filtered layers' streams are
+// drawn on the CPU too, and what they changed is uploaded. The main
+// target's commands become the device's draws: a scheduler walks each wide
+// tile's, its layers' pixels in slots (wide tiles) of two textures, a depth
+// in one and the next in the other, so a draw never reads what it draws
+// into. Its ops (KVG__HYBRID_*) go in rounds: an op reading a slot comes in
+// a round after the slot's writes (or the same, when the slot's texture is
+// drawn earlier in a round: slots 0, slots 1, the target). Each round draws
+// into each texture its replacing ops' instances, then its blending ones',
+// one draw a texture bound (the atlas or a span's). A clip's (and a mask
+// clip's) coverage is the CPU's, in a mask level: a wide tile of floats in
+// a texture of its own. A frame with a backdrop's capture is the CPU's,
+// uploaded.
+
+#define KVG__HYBRID_SLOT_COLUMNS 8u
+#define KVG__HYBRID_TEXTURE_WIDTH (KVG__HYBRID_SLOT_COLUMNS * KVG__WIDE_TILE_WIDTH)
+#define KVG__HYBRID_TARGET 2u
+#define KVG__HYBRID_CHUNK 2048u
+// keys: its kind (bit 0, 1: blending) and its span's texture (1 + span; 0: the atlas)
+#define KVG__HYBRID_KEY_BLEND 1u
+#define KVG__HYBRID_MAX_SPAN_KEYS 0x3ffu
+
+// what's drawn at a place (a slot, or a wide tile's target pixels): rounds + 1
+typedef struct kvg__hybrid_track
+{
+    kvg_u32 floor;
+    kvg_u32 written;
+    kvg_u32 key;
+    kvg_u32 read;
+} kvg__hybrid_track;
+
+typedef struct kvg__hybrid_chunk
+{
+    struct kvg__hybrid_chunk * next;
+    kvg_u32 n;
+    kvg_u64 keys[KVG__HYBRID_CHUNK];
+    kvg__hybrid_instance items[KVG__HYBRID_CHUNK];
+} kvg__hybrid_chunk;
+
+// a wide tile's open layer: where its pixels are
+typedef struct kvg__hybrid_level
+{
+    kvg_u32 texture;
+    kvg_u32 slot;
+} kvg__hybrid_level;
+
+// the clips a draw's in: a mask level (the CPU's coverage, or
+// KVG__HYBRID_NO_MASK), and a clip of one coverage record here (its strip's
+// alpha and pixel rect: evaluated where it's drawn)
+typedef struct kvg__hybrid_mask
+{
+    kvg_u32 level;
+    kvg_bool record;
+    kvg_u32 alpha;
+    koi_f32_4 rect;
+} kvg__hybrid_mask;
+
+#define KVG__HYBRID_UNMASKED ((kvg__hybrid_mask){ .level = KVG__HYBRID_NO_MASK })
+
+typedef struct kvg__hybrid_sched
+{
+    kvg_api * api;
+    const kvg__cpu_frame * f;
+    kvg__hybrid_track * tracks[2];
+    kvg_u32 * queue[2];
+    kvg_u32 queue_head[2];
+    kvg_u32 queue_n[2];
+    kvg_u32 slots_n[2];
+    kvg_u32 slots_max;
+    kvg__hybrid_track target;
+    // the mask levels: each a wide tile's floats (KVG__TILE_HEIGHT rows)
+    float ** levels;
+    kvg_u32 levels_n;
+    kvg_u32 levels_capacity;
+    kvg__hybrid_chunk * first;
+    kvg__hybrid_chunk * last;
+    kvg_u32 levels_uploaded;
+    kvg_u32 seq;
+    kvg_u32 rounds;
+    kvg_bool failed;
+    // this pass's last draw, and its capture's copies (into the filtered
+    // layer's slice: each a wide tile's part, from where its layer opened)
+    kvg_u32 limit;
+    // what's drawn into as the target (the device's, or the filtered layers')
+    koi_texture * target_texture;
+    kvg__hybrid_instance * copies;
+    kvg_u32 * copies_from;
+    kvg_u32 copies_n;
+    // this wide tile's
+    kvg_u32 x0, y0, w, h;
+} kvg__hybrid_sched;
+
+// a wide tile paused at a capture: its next command, its open layers and mask clips
+typedef struct kvg__hybrid_tile_state
+{
+    kvg_u32 next;
+    kvg_u32 depth;
+    kvg__hybrid_level * levels;
+    kvg_u32 masks_n;
+    kvg_u32 mask_depths[KVG__MASK_DEPTH];
+    kvg__hybrid_mask mask_levels[KVG__MASK_DEPTH];
+} kvg__hybrid_tile_state;
+
+static kvg_u32 kvg__hybrid_slot_xy(const kvg_u32 slot)
+{
+    return ((slot % KVG__HYBRID_SLOT_COLUMNS) * KVG__WIDE_TILE_WIDTH) | (((slot / KVG__HYBRID_SLOT_COLUMNS) * KVG__TILE_HEIGHT) << 16u);
+}
+
+// a level's pixel x (scene) where it's kept: the target's own, a slot's
+static kvg_u32 kvg__hybrid_at(const kvg__hybrid_sched * const s, const kvg__hybrid_level l, const kvg_u32 x)
+{
+    if (l.texture == KVG__HYBRID_TARGET) return x | (s->y0 << 16u);
+    return kvg__hybrid_slot_xy(l.slot) + (x - s->x0);
+}
+
+static kvg__hybrid_track * kvg__hybrid_track_of(kvg__hybrid_sched * const s, const kvg__hybrid_level l)
+{
+    return l.texture == KVG__HYBRID_TARGET ? &s->target : &s->tracks[l.texture][l.slot];
+}
+
+// a slot of texture t for a write in round `round` or after: the longest free,
+// unless it's free only later and another can be made
+static kvg_u32 kvg__hybrid_slot(kvg__hybrid_sched * const s, const kvg_u32 t, const kvg_u32 round)
+{
+    if (s->queue_n[t] > 0u)
+    {
+        const kvg_u32 slot = s->queue[t][s->queue_head[t]];
+        if (s->tracks[t][slot].floor <= round || s->slots_n[t] == s->slots_max)
+        {
+            s->queue_head[t] = (s->queue_head[t] + 1u) % s->slots_max;
+            s->queue_n[t]--;
+            return slot;
+        }
+    }
+    if (s->slots_n[t] == s->slots_max)
+    {
+        s->failed = kvg_true;
+        return 0u;
+    }
+    const kvg_u32 slot = s->slots_n[t]++;
+    s->tracks[t][slot] = (kvg__hybrid_track){0};
+    return slot;
+}
+
+static void kvg__hybrid_slot_free(kvg__hybrid_sched * const s, const kvg_u32 t, const kvg_u32 slot)
+{
+    kvg__hybrid_track * const k = &s->tracks[t][slot];
+    *k = (kvg__hybrid_track){ .floor = KVG_MAX(KVG_MAX(k->written, k->read), k->floor) };
+    s->queue[t][(s->queue_head[t] + s->queue_n[t]) % s->slots_max] = slot;
+    s->queue_n[t]++;
+}
+
+// the round of an op drawing into `into` (texture `dt`) with key `key`,
+// after what wrote `from` (and `also`; texture `st`, or none)
+static kvg_u32 kvg__hybrid_round(
+    kvg__hybrid_track * const into, const kvg_u32 dt, const kvg_u32 key,
+    kvg__hybrid_track * const from, kvg__hybrid_track * const also, const kvg_u32 st
+)
+{
+    kvg_u32 r = into->floor;
+    if (into->written > 0u) r = KVG_MAX(r, into->written - 1u);
+    // (what read it first: a slot's readers can be drawn after it in a round)
+    if (into->read > 0u) r = KVG_MAX(r, into->read - 1u + (dt == KVG__HYBRID_TARGET ? 0u : 1u));
+    kvg__hybrid_track * const sources[2] = { from, also };
+    for (kvg_u32 i = 0; i < 2u; i++)
+    {
+        if (sources[i] == KVG_NULL || sources[i]->written == 0u) continue;
+        // (a texture drawn earlier in the round can be read in it)
+        r = KVG_MAX(r, sources[i]->written - 1u + (st < dt ? 0u : 1u));
+    }
+    if (into->written == r + 1u && into->key != key) r++;
+    into->written = r + 1u;
+    into->key = key;
+    for (kvg_u32 i = 0; i < 2u; i++)
+    {
+        if (sources[i] != KVG_NULL) sources[i]->read = KVG_MAX(sources[i]->read, r + 1u);
+    }
+    return r;
+}
+
+static void kvg__hybrid_emit(
+    kvg__hybrid_sched * const s, const kvg_u32 round, const kvg_u32 texture, const kvg_u32 key, const kvg__hybrid_instance inst
+)
+{
+    if (s->failed) return;
+    if (round >= (1u << 18u) || key > ((KVG__HYBRID_MAX_SPAN_KEYS << 1u) | 1u))
+    {
+        s->failed = kvg_true;
+        return;
+    }
+    if (s->last == KVG_NULL || s->last->n == KVG__HYBRID_CHUNK)
+    {
+        kvg__hybrid_chunk * const c = KVG__CPU_NEW(&s->api->cpu, kvg__hybrid_chunk, 1u);
+        if (c == KVG_NULL)
+        {
+            s->failed = kvg_true;
+            return;
+        }
+        c->next = KVG_NULL;
+        c->n = 0u;
+        if (s->last != KVG_NULL) s->last->next = c;
+        else s->first = c;
+        s->last = c;
+    }
+    const kvg_u32 i = s->last->n++;
+    s->last->items[i] = inst;
+    // (in order: round, texture, key, then as made)
+    s->last->keys[i] = ((kvg_u64)((round << 13u) | (texture << 11u) | key) << 32u) | s->seq++;
+    s->rounds = KVG_MAX(s->rounds, round + 1u);
+}
+
+static kvg_u32 kvg__hybrid_source_bit(const kvg_u32 into, const kvg_u32 from)
+{
+    return from == (into + 2u) % 3u ? KVG__HYBRID_SOURCE_B : 0u;
+}
+
+static kvg_u32 kvg__hybrid_word(const kvg_u32 width, const kvg_u32 dense, const kvg_u32 rows, const kvg_u32 op)
+{
+    return width | (dense << KVG__HYBRID_DENSE_SHIFT) | (rows << KVG__HYBRID_ROWS_SHIFT) | (op << KVG__HYBRID_OP_SHIFT);
+}
+
+// a new mask level for this wide tile: the coverage of a clip (its
+// command's strips; or none: 1) times the level it's in (or none), times
+// rows inside rows [ry0, ry1) and columns [cx0, cx1)
+static kvg_u32 kvg__hybrid_mask_level(
+    kvg__hybrid_sched * const s, const kvg__cpu_command * const clip, const kvg__hybrid_mask around,
+    const kvg_i32 cx0, const kvg_i32 cx1, const kvg_i32 ry0, const kvg_i32 ry1
+)
+{
+    if (s->levels_n == s->levels_capacity)
+    {
+        const kvg_u32 capacity = KVG_MAX(s->levels_capacity * 2u, 64u);
+        float ** const levels = KVG__CPU_NEW(&s->api->cpu, float *, capacity);
+        if (levels == KVG_NULL)
+        {
+            s->failed = kvg_true;
+            return KVG__HYBRID_NO_MASK;
+        }
+        if (s->levels_n > 0u) KVG_MEMCPY(levels, s->levels, s->levels_n * sizeof(float *));
+        s->levels = levels;
+        s->levels_capacity = capacity;
+    }
+    float * const level = KVG__CPU_NEW(&s->api->cpu, float, KVG__WIDE_TILE_WIDTH * KVG__TILE_HEIGHT);
+    if (level == KVG_NULL)
+    {
+        s->failed = kvg_true;
+        return KVG__HYBRID_NO_MASK;
+    }
+    const float * const outer = around.level != KVG__HYBRID_NO_MASK ? s->levels[around.level] : KVG_NULL;
+    for (kvg_u32 x = 0; x < KVG__WIDE_TILE_WIDTH; x++)
+    {
+        float k[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+        if (clip != KVG_NULL && x < s->w)
+        {
+            const kvg__f4 c = kvg__cpu_clip_coverage(s->f, *clip, s->x0 + x, s->y0, s->h);
+            KVG_MEMCPY(k, &c, sizeof(k));
+        }
+        const kvg_i32 column = (kvg_i32)(s->x0 + x);
+        for (kvg_u32 r = 0; r < KVG__TILE_HEIGHT; r++)
+        {
+            const kvg_i32 row = (kvg_i32)(s->y0 + r);
+            float v = column >= cx0 && column < cx1 && row >= ry0 && row < ry1 ? k[r] : 0.0f;
+            if (outer != KVG_NULL) v *= outer[r * KVG__WIDE_TILE_WIDTH + x];
+            if (around.record && v > 0.0f)
+            {
+                const float px = (float)column, py = (float)row;
+                const kvg_bool in = px >= around.rect.x && py >= around.rect.y && px < around.rect.z && py < around.rect.w;
+                v *= in ? kvg__cpu_analytic_coverage(&s->f->textures, around.alpha, koi_f32_2_make(px + 0.5f, py + 0.5f)) : 0.0f;
+            }
+            level[r * KVG__WIDE_TILE_WIDTH + x] = v;
+        }
+    }
+    s->levels[s->levels_n] = level;
+    return s->levels_n++;
+}
+
+static kvg_u32 kvg__hybrid_level_at(const kvg_u32 level, const kvg_u32 dx)
+{
+    return level == KVG__HYBRID_NO_MASK ? KVG__HYBRID_NO_MASK : kvg__hybrid_slot_xy(level) + dx;
+}
+
+// a strip's coverage record as the device's texture has it (a mask run's
+// instances after the records)
+static kvg_u32 kvg__hybrid_record(const kvg__cpu_frame * const f, const kvg_u32 alpha)
+{
+    if ((alpha & KVG__STRIP_ALPHA_INSTANCE) == 0u) return alpha;
+    return (alpha & ~KVG__STRIP_ALPHA_OFFSET) | ((alpha & KVG__STRIP_ALPHA_OFFSET) + f->mask_instances_base);
+}
+
+// a clip's command here as a coverage record (one rect strip: the GPU
+// evaluates it), into m; else false
+static kvg_bool kvg__hybrid_clip_record(const kvg__cpu_frame * const f, const kvg__cpu_command * const c, kvg__hybrid_mask * const m)
+{
+    if (c->count != 1u) return kvg_false;
+    const kvg__strip strip = f->strips[c->first];
+    if ((strip.widths & KVG__STRIP_RECT) == 0u) return kvg_false;
+    const float x = (float)(strip.xy & 0xffffu), y = (float)(strip.xy >> 16u);
+    m->record = kvg_true;
+    m->alpha = strip.alpha;
+    m->rect = koi_f32_4_make(x, y, x + (float)(strip.widths & 0xffffu), y + (float)((strip.widths >> 16u) & 0x7fffu));
+    return kvg_true;
+}
+
+// a fast clip's rect inside a mask's record's (a record reaches its strip's pixels alone)
+static koi_f32_4 kvg__hybrid_clip_in(const koi_f32_4 clip, const kvg__hybrid_mask m)
+{
+    if (!m.record) return clip;
+    return koi_f32_4_make(fmaxf(clip.x, m.rect.x), fmaxf(clip.y, m.rect.y), fminf(clip.z, m.rect.z), fminf(clip.w, m.rect.w));
+}
+
+// a draw's span key: 0 with the atlas, else 1 + its span
+static kvg_u32 kvg__hybrid_span_key(const kvg__cpu_frame * const f, const kvg_u32 draw)
+{
+    if ((f->paints[(kvg_size)draw * KVG__PAINT_TEXELS].x & KVG__PAINT_KIND_MASK) != KVG__PAINT_IMAGE) return 0u;
+    kvg_u32 lo = 0u, hi = f->spans_n;
+    while (lo < hi)
+    {
+        const kvg_u32 mid = lo + (hi - lo) / 2u;
+        if (f->span_draws[mid] <= draw) lo = mid + 1u;
+        else hi = mid;
+    }
+    return lo == 0u || f->span_device[lo - 1u] == KVG_NULL ? 0u : lo;
+}
+
+// a draw's strips in this wide tile filled into level l (the mask level
+// `mask` on them)
+static void kvg__hybrid_fill(kvg__hybrid_sched * const s, const kvg__cpu_command c, const kvg__hybrid_level l, const kvg__hybrid_mask mask)
+{
+    const kvg__cpu_frame * const f = s->f;
+    const kvg_u32 key = KVG__HYBRID_KEY_BLEND | (kvg__hybrid_span_key(f, c.draw) << 1u);
+    const kvg_u32 round = kvg__hybrid_round(kvg__hybrid_track_of(s, l), l.texture, key, KVG_NULL, KVG_NULL, 0u);
+    const koi_f32_4 clip = kvg__hybrid_clip_in(f->fast_clips[c.draw], mask);
+    const kvg_u32 record = mask.record ? kvg__hybrid_record(f, mask.alpha) + 1u : 0u;
+    const kvg_u32 tile_rows = (1u << s->h) - 1u;
+    for (kvg_u32 i = c.first; i < c.first + c.count; i++)
+    {
+        const kvg__strip strip = f->strips[i];
+        const kvg_u32 sx = strip.xy & 0xffffu;
+        const kvg_u32 sy = strip.xy >> 16u;
+        kvg__hybrid_instance inst;
+        kvg_u32 xa, xb, rows, word;
+        if ((strip.widths & KVG__STRIP_RECT) != 0u)
+        {
+            const kvg_u32 rh = (strip.widths >> 16u) & 0x7fffu;
+            xa = KVG_MAX(sx, s->x0);
+            xb = KVG_MIN(sx + (strip.widths & 0xffffu), s->x0 + s->w);
+            rows = 0u;
+            for (kvg_u32 r = 0; r < s->h; r++)
+            {
+                if (s->y0 + r >= sy && s->y0 + r < sy + rh) rows |= 1u << r;
+            }
+            word = kvg__hybrid_word(0u, 0u, 0u, KVG__HYBRID_FILL) | KVG__HYBRID_RECT;
+            inst.a.z = kvg__hybrid_record(f, strip.alpha);
+        }
+        else
+        {
+            const kvg_u32 dense = kvg__strip_dense(strip);
+            xa = KVG_MAX(sx, s->x0);
+            xb = KVG_MIN(sx + dense + kvg__strip_solid(strip), s->x0 + s->w);
+            rows = kvg__strip_rows(strip) & tile_rows;
+            const kvg_u32 skip = xa - sx;
+            word = kvg__hybrid_word(0u, dense > skip ? dense - skip : 0u, 0u, KVG__HYBRID_FILL);
+            inst.a.z = strip.alpha + skip;
+        }
+        if (xa >= xb || rows == 0u) continue;
+        inst.a.x = kvg__hybrid_at(s, l, xa);
+        inst.a.y = word | (xb - xa) | (rows << KVG__HYBRID_ROWS_SHIFT);
+        inst.a.w = c.draw;
+        inst.b = koi_u32_4_make(xa | (s->y0 << 16u), 0u, kvg__hybrid_level_at(mask.level, xa - s->x0), record);
+        inst.clip = clip;
+        kvg__hybrid_emit(s, round, l.texture, key, inst);
+    }
+}
+
+// a whole slot cleared (its round on: the slot's new contents)
+static void kvg__hybrid_clear(kvg__hybrid_sched * const s, const kvg__hybrid_level l)
+{
+    const kvg_u32 round = kvg__hybrid_round(kvg__hybrid_track_of(s, l), l.texture, 0u, KVG_NULL, KVG_NULL, 0u);
+    const kvg__hybrid_instance inst = {
+        .a = koi_u32_4_make(kvg__hybrid_slot_xy(l.slot), kvg__hybrid_word(KVG__WIDE_TILE_WIDTH, 0u, 0xfu, KVG__HYBRID_CLEAR), 0u, 0u),
+        .b = koi_u32_4_make(s->x0 | (s->y0 << 16u), 0u, KVG__HYBRID_NO_MASK, 0u),
+        .clip = KVG__FAST_CLIP_NONE,
+    };
+    kvg__hybrid_emit(s, round, l.texture, 0u, inst);
+}
+
+// columns [xa, xb) and rows `rows` of `from` copied into slot `into`
+static void kvg__hybrid_copy(
+    kvg__hybrid_sched * const s, const kvg__hybrid_level into, const kvg__hybrid_level from, const kvg_u32 xa, const kvg_u32 xb, const kvg_u32 rows
+)
+{
+    const kvg_u32 round = kvg__hybrid_round(kvg__hybrid_track_of(s, into), into.texture, 0u, kvg__hybrid_track_of(s, from), KVG_NULL, from.texture);
+    const kvg__hybrid_instance inst = {
+        .a = koi_u32_4_make(
+            kvg__hybrid_at(s, into, xa),
+            kvg__hybrid_word(xb - xa, 0u, rows, KVG__HYBRID_COPY) | kvg__hybrid_source_bit(into.texture, from.texture),
+            0u, 0u
+        ),
+        .b = koi_u32_4_make(xa | (s->y0 << 16u), kvg__hybrid_at(s, from, xa), KVG__HYBRID_NO_MASK, 0u),
+        .clip = KVG__FAST_CLIP_NONE,
+    };
+    kvg__hybrid_emit(s, round, into.texture, 0u, inst);
+}
+
+// layer `child` onto `into` (draw `draw`'s blend; implicit: a mix draw's),
+// over columns [xa, xb) and rows `rows`, by mask level `mask` and the fast
+// clip `clip`; then its slot is free
+static void kvg__hybrid_composite(
+    kvg__hybrid_sched * const s, const kvg__hybrid_level child, const kvg__hybrid_level into, const kvg_u32 draw, const kvg_bool implicit,
+    kvg_u32 xa, kvg_u32 xb, kvg_u32 rows, const kvg__hybrid_mask mask, const koi_f32_4 clip_rect
+)
+{
+    const kvg__cpu_frame * const f = s->f;
+    // (in a record's clip: its rect's pixels alone)
+    const koi_f32_4 clip = kvg__hybrid_clip_in(clip_rect, mask);
+    if (mask.record)
+    {
+        xa = KVG_MAX(xa, (kvg_u32)KVG_MAX(mask.rect.x, 0.0f));
+        xb = KVG_MIN(xb, (kvg_u32)KVG_MAX(mask.rect.z, 0.0f));
+        for (kvg_u32 r = 0; r < 4u; r++)
+        {
+            const float row = (float)(s->y0 + r);
+            if (row < mask.rect.y || row >= mask.rect.w) rows &= ~(1u << r);
+        }
+    }
+    const koi_u32_4 t0 = f->paints[(kvg_size)draw * KVG__PAINT_TEXELS];
+    const kvg_u32 mix = (t0.x & KVG__PAINT_MIX_MASK) >> KVG__PAINT_MIX_SHIFT;
+    const kvg_u32 compose = implicit ? kvg_compose_src_over : (t0.x & KVG__PAINT_COMPOSE_MASK) >> KVG__PAINT_COMPOSE_SHIFT;
+    const kvg_bool over = mix == kvg_mix_normal && compose == kvg_compose_src_over;
+    if (xa < xb && rows != 0u)
+    {
+        kvg__hybrid_instance inst = {
+            .a = koi_u32_4_make(
+                kvg__hybrid_at(s, into, xa), kvg__hybrid_word(xb - xa, 0u, rows, over ? KVG__HYBRID_OVER : KVG__HYBRID_COMPOSE) |
+                    kvg__hybrid_source_bit(into.texture, child.texture) | (implicit ? KVG__HYBRID_IMPLICIT : 0u),
+                kvg__hybrid_at(s, child, xa), draw
+            ),
+            .b = koi_u32_4_make(xa | (s->y0 << 16u), 0u, kvg__hybrid_level_at(mask.level, xa - s->x0), mask.record ? kvg__hybrid_record(f, mask.alpha) + 1u : 0u),
+            .clip = clip,
+        };
+        if (over)
+        {
+            const kvg_u32 round = kvg__hybrid_round(
+                kvg__hybrid_track_of(s, into), into.texture, KVG__HYBRID_KEY_BLEND, kvg__hybrid_track_of(s, child), KVG_NULL, child.texture
+            );
+            kvg__hybrid_emit(s, round, into.texture, KVG__HYBRID_KEY_BLEND, inst);
+        }
+        else
+        {
+            // what's under it, copied beside it (it doesn't change while the layer's open)
+            const kvg_u32 floor = kvg__hybrid_track_of(s, into)->written;
+            const kvg__hybrid_level backdrop = { child.texture, kvg__hybrid_slot(s, child.texture, floor) };
+            if (s->failed) return;
+            kvg__hybrid_copy(s, backdrop, into, xa, xb, rows);
+            inst.b.y = kvg__hybrid_at(s, backdrop, xa);
+            const kvg_u32 round = kvg__hybrid_round(
+                kvg__hybrid_track_of(s, into), into.texture, 0u, kvg__hybrid_track_of(s, child), kvg__hybrid_track_of(s, backdrop), child.texture
+            );
+            kvg__hybrid_emit(s, round, into.texture, 0u, inst);
+            kvg__hybrid_slot_free(s, backdrop.texture, backdrop.slot);
+        }
+    }
+    kvg__hybrid_slot_free(s, child.texture, child.slot);
+}
+
+// a new layer's slot under level `depth` (its texture: the other one's)
+static kvg__hybrid_level kvg__hybrid_open(kvg__hybrid_sched * const s, const kvg__hybrid_level parent, const kvg_u32 depth)
+{
+    const kvg_u32 t = depth & 1u;
+    const kvg__hybrid_level l = { t, kvg__hybrid_slot(s, t, kvg__hybrid_track_of(s, parent)->written) };
+    if (!s->failed) kvg__hybrid_clear(s, l);
+    (void)parent;
+    return l;
+}
+
+#define KVG__HYBRID_MAX_DEPTH 64u
+
+// one wide tile's commands into ops, those up to the pass's last draw
+// (state: where a pause left it, or KVG_NULL: the whole tile)
+static void kvg__hybrid_tile(kvg__hybrid_sched * const s, const kvg_u32 wide, kvg__hybrid_tile_state * const state)
+{
+    const kvg__cpu_frame * const f = s->f;
+    s->x0 = (wide % f->wide_columns) * KVG__WIDE_TILE_WIDTH;
+    s->y0 = (wide / f->wide_columns) * KVG__TILE_HEIGHT;
+    s->w = KVG_MIN(KVG__WIDE_TILE_WIDTH, f->surface.width - s->x0);
+    s->h = KVG_MIN(KVG__TILE_HEIGHT, f->surface.height - s->y0);
+    s->target = (kvg__hybrid_track){0};
+    const kvg__cpu_command * const commands = f->commands + f->wide_offsets[wide];
+    const kvg_u32 commands_n = f->wide_offsets[wide + 1u] - f->wide_offsets[wide];
+    const kvg_u32 tile_rows = (1u << s->h) - 1u;
+
+    kvg__hybrid_level levels[KVG__HYBRID_MAX_DEPTH + 1u];
+    kvg_u32 depth = 0u;
+    levels[0] = (kvg__hybrid_level){ KVG__HYBRID_TARGET, 0u };
+    // the mask clips: each one's layer depth and mask
+    kvg_u32 masks_n = 0u;
+    kvg_u32 mask_depths[KVG__MASK_DEPTH];
+    kvg__hybrid_mask mask_levels[KVG__MASK_DEPTH];
+    kvg_u32 n = 0u;
+    if (state != KVG_NULL)
+    {
+        n = state->next;
+        depth = state->depth;
+        if (depth > 0u) KVG_MEMCPY(levels, state->levels, (depth + 1u) * sizeof(kvg__hybrid_level));
+        masks_n = state->masks_n;
+        KVG_MEMCPY(mask_depths, state->mask_depths, sizeof(mask_depths));
+        KVG_MEMCPY(mask_levels, state->mask_levels, sizeof(mask_levels));
+    }
+
+    for (; n < commands_n && commands[n].draw <= s->limit && !s->failed; n++)
+    {
+        const kvg__cpu_command c = commands[n];
+        const kvg__hybrid_mask mask = masks_n > 0u && mask_depths[masks_n - 1u] == depth ? mask_levels[masks_n - 1u] : KVG__HYBRID_UNMASKED;
+        const koi_u32_4 t0 = f->paints[(kvg_size)c.draw * KVG__PAINT_TEXELS];
+        if (c.kind == kvg__cpu_command_capture)
+        {
+            // the pixels under its layer, in its rect, copied into its slice
+            // once the pass is drawn (a capture's layer is open where its rect is)
+            if (depth == 0u) continue;
+            const kvg__filter_layer * const fl = &s->api->filter_layers[t0.y];
+            const kvg_u32 xa = (kvg_u32)KVG_MAX((kvg_i32)s->x0, fl->x0);
+            const kvg_u32 xb = (kvg_u32)KVG_MAX((kvg_i32)xa, KVG_MIN((kvg_i32)(s->x0 + s->w), fl->x1));
+            kvg_u32 rows = 0u;
+            for (kvg_u32 r = 0; r < s->h; r++)
+            {
+                if ((kvg_i32)(s->y0 + r) >= fl->y0 && (kvg_i32)(s->y0 + r) < fl->y1) rows |= 1u << r;
+            }
+            if (xa >= xb || rows == 0u) continue;
+            const kvg__hybrid_level under = levels[depth - 1u];
+            s->copies[s->copies_n] = (kvg__hybrid_instance){
+                .a = koi_u32_4_make(xa | (s->y0 << 16u), kvg__hybrid_word(xb - xa, 0u, rows, KVG__HYBRID_COPY), 0u, 0u),
+                .b = koi_u32_4_make(xa | (s->y0 << 16u), kvg__hybrid_at(s, under, xa), KVG__HYBRID_NO_MASK, 0u),
+                .clip = KVG__FAST_CLIP_NONE,
+            };
+            s->copies_from[s->copies_n++] = under.texture;
+            continue;
+        }
+        const kvg_bool mask_clip = c.kind != kvg__cpu_command_strips && (t0.x & KVG__PAINT_LAYER_MASK) != 0u;
+        if (mask_clip && c.kind == kvg__cpu_command_begin)
+        {
+            // (one record, in no other: the GPU's; else the CPU's coverage)
+            kvg__hybrid_mask level = { .level = mask.level };
+            if (mask.record || !kvg__hybrid_clip_record(f, &c, &level))
+            {
+                level = (kvg__hybrid_mask){ .level = kvg__hybrid_mask_level(s, &c, mask, -0x7fffffff, 0x7fffffff, -0x7fffffff, 0x7fffffff) };
+            }
+            if (masks_n < KVG__MASK_DEPTH)
+            {
+                mask_depths[masks_n] = depth;
+                mask_levels[masks_n++] = level;
+            }
+            continue;
+        }
+        if (mask_clip)
+        {
+            if (masks_n > 0u) masks_n--;
+            continue;
+        }
+        if (c.kind == kvg__cpu_command_begin)
+        {
+            if (depth == KVG__HYBRID_MAX_DEPTH)
+            {
+                s->failed = kvg_true;
+                return;
+            }
+            levels[depth + 1u] = kvg__hybrid_open(s, levels[depth], depth);
+            depth++;
+            continue;
+        }
+        if (c.kind == kvg__cpu_command_end)
+        {
+            if (depth == 0u) continue;
+            const kvg__hybrid_level child = levels[depth--];
+            const kvg__bbox bounds = f->bounds[c.draw];
+            const kvg__hybrid_mask around = masks_n > 0u && mask_depths[masks_n - 1u] == depth ? mask_levels[masks_n - 1u] : KVG__HYBRID_UNMASKED;
+            const kvg_u32 xa = (kvg_u32)KVG_MAX((kvg_i32)s->x0, bounds.x0);
+            const kvg_u32 xb = (kvg_u32)KVG_MAX((kvg_i32)xa, KVG_MIN((kvg_i32)(s->x0 + s->w), bounds.x1));
+            kvg_u32 rows = 0u;
+            for (kvg_u32 r = 0; r < s->h; r++)
+            {
+                if ((kvg_i32)(s->y0 + r) >= bounds.y0 && (kvg_i32)(s->y0 + r) < bounds.y1) rows |= 1u << r;
+            }
+            // its clip's coverage (and the mask around it) as a level
+            const kvg_bool clip = (t0.x & KVG__PAINT_LAYER_CLIP) != 0u;
+            kvg__hybrid_mask level = around;
+            if (clip)
+            {
+                level = (kvg__hybrid_mask){ .level = around.level };
+                if (around.record || !kvg__hybrid_clip_record(f, &c, &level))
+                {
+                    level = (kvg__hybrid_mask){ .level = kvg__hybrid_mask_level(s, &c, around, -0x7fffffff, 0x7fffffff, -0x7fffffff, 0x7fffffff) };
+                }
+            }
+            kvg__hybrid_composite(s, child, levels[depth], c.draw, kvg_false, xa, xb, rows & tile_rows, level, f->fast_clips[c.draw]);
+            continue;
+        }
+        const kvg_u32 mix = (t0.x & KVG__PAINT_MIX_MASK) >> KVG__PAINT_MIX_SHIFT;
+        if (mix == kvg_mix_normal)
+        {
+            kvg__hybrid_fill(s, c, levels[depth], mask);
+            continue;
+        }
+        // a mix draw: a layer of its own, over its strips' columns here
+        kvg_u32 xa = s->x0 + s->w, xb = s->x0;
+        for (kvg_u32 i = c.first; i < c.first + c.count; i++)
+        {
+            const kvg__strip strip = f->strips[i];
+            const kvg_u32 sx = strip.xy & 0xffffu;
+            const kvg_u32 sw = (strip.widths & KVG__STRIP_RECT) != 0u ? strip.widths & 0xffffu : kvg__strip_dense(strip) + kvg__strip_solid(strip);
+            xa = KVG_MIN(xa, KVG_MAX(sx, s->x0));
+            xb = KVG_MAX(xb, KVG_MIN(sx + sw, s->x0 + s->w));
+        }
+        if (xa >= xb) continue;
+        if (depth == KVG__HYBRID_MAX_DEPTH)
+        {
+            s->failed = kvg_true;
+            return;
+        }
+        const kvg__hybrid_level tmp = kvg__hybrid_open(s, levels[depth], depth);
+        if (s->failed) return;
+        kvg__hybrid_fill(s, c, tmp, mask);
+        kvg__hybrid_composite(s, tmp, levels[depth], c.draw, kvg_true, xa, xb, tile_rows, KVG__HYBRID_UNMASKED, KVG__FAST_CLIP_NONE);
+    }
+
+    if (state == KVG_NULL) return;
+    state->next = n;
+    state->depth = depth;
+    if (depth > 0u)
+    {
+        if (state->levels == KVG_NULL) state->levels = KVG__CPU_NEW(&s->api->cpu, kvg__hybrid_level, KVG__HYBRID_MAX_DEPTH + 1u);
+        if (state->levels == KVG_NULL)
+        {
+            s->failed = kvg_true;
+            return;
+        }
+        KVG_MEMCPY(state->levels, levels, (depth + 1u) * sizeof(kvg__hybrid_level));
+    }
+    state->masks_n = masks_n;
+    KVG_MEMCPY(state->mask_depths, mask_depths, sizeof(mask_depths));
+    KVG_MEMCPY(state->mask_levels, mask_levels, sizeof(mask_levels));
+}
+
+// floats (4 a pixel, or 1) into texture t's layer: its format's texels
+static kvg_result kvg__hybrid_upload(
+    kvg_api * const api, koi_texture * const t, const kvg_u32 layer,
+    const kvg_u32 x, const kvg_u32 y, const kvg_u32 w, const kvg_u32 h,
+    const float * const src, const kvg_size stride, const kvg_u32 channels
+)
+{
+    if (w == 0u || h == 0u) return kvg_ok;
+    const koi_format format = koi_texture_get_desc(t).format;
+    const kvg_size texel = format == KOI_FORMAT_R8_UNORM ? 1u : format == KOI_FORMAT_RGBA16_FLOAT ? 8u : format == KOI_FORMAT_RGBA32_FLOAT ? 16u : 4u;
+    kvg_u8 * const out = KVG__CPU_NEW(&api->cpu, kvg_u8, (kvg_size)w * h * texel);
+    if (out == KVG_NULL) return kvg_alloc;
+    for (kvg_u32 r = 0; r < h; r++)
+    {
+        for (kvg_u32 c = 0; c < w; c++)
+        {
+            const float * const p = &src[(kvg_size)(y + r) * stride + (kvg_size)(x + c) * channels];
+            kvg_u8 * const at = out + ((kvg_size)r * w + c) * texel;
+            if (format == KOI_FORMAT_R8_UNORM)
+            {
+                at[0] = (kvg_u8)(fminf(fmaxf(p[channels - 1u], 0.0f), 1.0f) * 255.0f + 0.5f);
+                continue;
+            }
+            float v[4] = { p[0], channels > 1u ? p[1] : p[0], channels > 1u ? p[2] : p[0], channels > 1u ? p[3] : p[0] };
+            if (format == KOI_FORMAT_RGBA16_FLOAT) kvg__float_to_halves(v, (kvg_u16 *)at);
+            else if (format == KOI_FORMAT_RGBA32_FLOAT) KVG_MEMCPY(at, v, sizeof(v));
+            else
+            {
+                const kvg_bool srgb = format == KOI_FORMAT_RGBA8_UNORM_SRGB;
+                for (int k = 0; k < 4; k++)
+                {
+                    float e = fminf(fmaxf(v[k], 0.0f), 1.0f);
+                    if (srgb && k < 3) e = kvg__encode_channel(e, kvg_encoding_srgb);
+                    at[k] = (kvg_u8)(e * 255.0f + 0.5f);
+                }
+            }
+        }
+    }
+    return koi_texture_write_extent(t, 0, layer, koi_texture_extent(.x = x, .y = y, .width = w, .height = h), out, 0) == KOI_SUCCESS ? kvg_ok : kvg_error;
+}
+
+// the pixels a frame's strips reach (on its surface)
+static kvg__bbox kvg__hybrid_strips_box(const kvg__cpu_frame * const f)
+{
+    kvg__bbox b = { 0x7fffffff, 0x7fffffff, 0, 0 };
+    for (kvg_u32 i = f->draw_strips[f->first_draw]; i < f->draw_strips[f->end_draw]; i++)
+    {
+        const kvg__strip strip = f->strips[i];
+        const kvg_i32 x = (kvg_i32)(strip.xy & 0xffffu);
+        const kvg_i32 y = (kvg_i32)(strip.xy >> 16u);
+        kvg_i32 w = (kvg_i32)(kvg__strip_dense(strip) + kvg__strip_solid(strip));
+        kvg_i32 h = (kvg_i32)KVG__TILE_HEIGHT;
+        if ((strip.widths & KVG__STRIP_RECT) != 0u)
+        {
+            w = (kvg_i32)(strip.widths & 0xffffu);
+            h = (kvg_i32)((strip.widths >> 16u) & 0x7fffu);
+        }
+        b.x0 = KVG_MIN(b.x0, x);
+        b.y0 = KVG_MIN(b.y0, y);
+        b.x1 = KVG_MAX(b.x1, x + w);
+        b.y1 = KVG_MAX(b.y1, y + h);
+    }
+    b.x0 = KVG_MAX(b.x0, 0);
+    b.y0 = KVG_MAX(b.y0, 0);
+    b.x1 = KVG_MIN(b.x1, (kvg_i32)f->surface.width);
+    b.y1 = KVG_MIN(b.y1, (kvg_i32)f->surface.height);
+    if (b.x0 >= b.x1 || b.y0 >= b.y1) b = (kvg__bbox){0};
+    return b;
+}
+
+// a run on a target the CPU draws (an atlas, a filtered layer's slices):
+// drawn, and what it reached uploaded to the device's texture
+static kvg_result kvg__hybrid_cpu_run(kvg_api * const api, kvg__cpu_frame * const f)
+{
+    KVG_TRY(kvg__cpu_fine(api, f));
+    kvg__device * const device = &api->device;
+    const kvg__bbox b = kvg__hybrid_strips_box(f);
+    if (b.x1 == 0) return kvg_ok;
+    const kvg_u32 x = (kvg_u32)b.x0, y = (kvg_u32)b.y0, w = (kvg_u32)(b.x1 - b.x0), h = (kvg_u32)(b.y1 - b.y0);
+    const kvg__cpu_surface sf = f->surface;
+    if (f->target_kind == kvg_target_mask_atlas)
+    {
+        KVG_TRY(kvg__device_masks_reserve(device, &api->options));
+        return kvg__hybrid_upload(api, device->masks, 0u, x, y, w, h, sf.data, sf.stride, 1u);
+    }
+    if (f->target_kind == kvg_target_image_atlas)
+    {
+        const kvg_u32 layer = f->draw_tags[f->first_draw] >> kvg__draw_tag_target_layer_shift;
+        if ((layer & KVG__COLOR_ATLAS_LAYER) != 0u)
+        {
+            KVG_TRY(kvg__device_colors_reserve(device, &api->options));
+            return kvg__hybrid_upload(api, device->colors, 0u, x, y, w, h, sf.data, sf.stride, 4u);
+        }
+        KVG_TRY(kvg__device_atlas_reserve(device, &api->options));
+        return kvg__hybrid_upload(api, device->atlas, layer, x, y, w, h, sf.data, sf.stride, 4u);
+    }
+    // (a filtered layer's slices: uploaded once they're filtered)
+    return kvg_ok;
+}
+
+// the frame's tables the draws read: alpha columns, paints, coverage
+// records, ramps, wind curves
+static kvg_result kvg__hybrid_upload_frame(kvg_api * const api, const kvg__cpu_frame * const f)
+{
+    kvg__device * const device = &api->device;
+    const kvg_u32 texels = f->alphas_n / 4u;
+    KVG_TRY(kvg__device_alphas_reserve(device, (kvg_size)f->alphas_n + 4u));
+    if (texels > 0u) KVG_TRY(kvg__device_row_write(device->alphas, KVG__ALPHAS_TEXTURE_WIDTH, f->alphas, texels, sizeof(koi_u32_4)));
+    if ((f->alphas_n & 3u) != 0u)
+    {
+        kvg_u32 tail[4] = { 0u, 0u, 0u, 0u };
+        KVG_MEMCPY(tail, f->alphas + (kvg_size)texels * 4u, (f->alphas_n & 3u) * sizeof(kvg_u32));
+        KVG_TRY(kvg__device_row_write_at(device->alphas, KVG__ALPHAS_TEXTURE_WIDTH, texels, tail, 1u, sizeof(koi_u32_4)));
+    }
+    KVG_TRY(kvg__device_paints_reserve(device, f->draws_n));
+    KVG_TRY(kvg__device_row_write(device->paints, KVG__PAINT_TEXTURE_WIDTH, f->paints, (kvg_size)f->draws_n * KVG__PAINT_TEXELS, sizeof(koi_u32_4)));
+    const kvg_size coverage_n = (kvg_size)api->encoder.coverage_data.len + api->encoder.mask_instances.len;
+    KVG_TRY(kvg__device_row_texture(
+        &device->coverage, &device->coverage_rows, KVG__COVERAGE_TEXTURE_WIDTH,
+        (kvg_u32)((coverage_n + KVG__COVERAGE_TEXTURE_WIDTH - 1u) / KVG__COVERAGE_TEXTURE_WIDTH), KOI_FORMAT_RGBA32_UINT, 0u
+    ));
+    if (coverage_n > 0u) KVG_TRY(kvg__device_row_write(device->coverage, KVG__COVERAGE_TEXTURE_WIDTH, f->coverage_data, coverage_n, sizeof(koi_u32_4)));
+
+    kvg__gradient_cache * const gradients = &api->gradients;
+    const kvg_u32 ramp_texels = (kvg_u32)(gradients->colors.len / gradients->texel_bytes);
+    kvg_bool remade;
+    KVG_TRY(kvg__device_ramp_reserve(device, (ramp_texels + KVG__RAMP_WIDTH - 1u) / KVG__RAMP_WIDTH, &remade));
+    const kvg_size dirty_from = remade ? 0 : gradients->colors_dirty_from;
+    if (dirty_from < gradients->colors.len)
+    {
+        KVG_TRY(kvg__device_ramp_upload(device, gradients->colors.items, ramp_texels, (kvg_u32)(dirty_from / gradients->texel_bytes), gradients->texel_bytes));
+    }
+    gradients->colors_dirty_from = KVG__CLEAN;
+    if (api->encoder.wind_n > 0u) KVG_TRY(kvg__device_upload_winds(device, api->winds));
+    // (what draws bind until there are some)
+    if (device->wind_curves == KVG_NULL || device->wind_rows == KVG_NULL) KVG_TRY(kvg__device_winds_reserve(device, 1u, 1u));
+    KVG_TRY(kvg__device_masks_empty_reserve(device));
+    KVG_TRY(kvg__device_atlas_empty_reserve(device, &api->options));
+    return kvg_ok;
+}
+
+// texture t (rows of the slots' width, f16 or r32f) with room for rows
+// rows: made, or made larger (what it held drawn into the new one)
+static kvg_result kvg__hybrid_texture_reserve(koi_texture ** const t, kvg_u32 * const have, const kvg_u32 rows, const koi_format format, kvg_bool * const remade)
+{
+    *remade = kvg_false;
+    if (*t != KVG_NULL && *have >= rows) return kvg_ok;
+    koi_limits limits;
+    if (koi_context_get_limits(KVG_NULL, &limits) != KOI_SUCCESS) return kvg_error;
+    kvg_u32 n = 64u;
+    while (n < rows) n <<= 1u;
+    if (n > limits.max_texture_2d) return kvg_alloc;
+    koi_texture * made = KVG_NULL;
+    if (koi_texture_create(
+        koi_texture_desc(.format = format, .width = KVG__HYBRID_TEXTURE_WIDTH, .height = n, .usage = KOI_TEXTURE_USAGE_SAMPLED | KOI_TEXTURE_USAGE_RENDER_TARGET),
+        &made
+    ) != KOI_SUCCESS) return kvg_error;
+    if (*t != KVG_NULL && format != KOI_FORMAT_R32_FLOAT)
+    {
+        const koi_result drawn = koi_draw(
+            kvg__encode_vs, kvg__encode_fs,
+            koi_draw_config(.color = {{ made }}, .vertex_count = 3, .viewport = { 0.0f, 0.0f, (float)KVG__HYBRID_TEXTURE_WIDTH, (float)*have, 0.0f, 1.0f }),
+            (),
+            (*t, 0, 0, (unsigned)kvg_encoding_linear, 0.0f, 0u)
+        );
+        if (drawn != KOI_SUCCESS) return kvg_error;
+    }
+    if (*t != KVG_NULL) koi_texture_destroy(*t);
+    *t = made;
+    *have = n;
+    *remade = kvg_true;
+    return kvg_ok;
+}
+
+static int kvg__hybrid_key_cmp(const void * const a, const void * const b)
+{
+    const kvg_u64 x = *(const kvg_u64 *)a, y = *(const kvg_u64 *)b;
+    return x < y ? -1 : x > y ? 1 : 0;
+}
+
+// what's scheduled drawn: the mask levels made since the last flush
+// uploaded, the instances in order uploaded after the frame's others, then
+// a draw for each round's texture's run of one key; the rounds start again
+static kvg_result kvg__hybrid_flush(kvg_api * const api, const kvg__cpu_frame * const f, kvg__hybrid_sched * const s)
+{
+    kvg__device * const device = &api->device;
+    kvg__hybrid * const h = &api->hybrid;
+    kvg_u32 n = 0u;
+    for (const kvg__hybrid_chunk * c = s->first; c != KVG_NULL; c = c->next) n += c->n;
+
+    // room for the slots (what they hold kept) and the levels
+    const kvg_u32 slot_rows = (KVG_MAX(s->slots_n[0], s->slots_n[1]) + KVG__HYBRID_SLOT_COLUMNS - 1u) / KVG__HYBRID_SLOT_COLUMNS * KVG__TILE_HEIGHT;
+    for (kvg_u32 t = 0; t < 2u; t++)
+    {
+        kvg_u32 have = h->slot_rows;
+        kvg_bool remade;
+        KVG_TRY(kvg__hybrid_texture_reserve(&h->slots[t], &have, KVG_MAX(slot_rows, 1u), KOI_FORMAT_RGBA16_FLOAT, &remade));
+        if (t == 1u) h->slot_rows = have;
+    }
+    const kvg_u32 level_rows = (s->levels_n + KVG__HYBRID_SLOT_COLUMNS - 1u) / KVG__HYBRID_SLOT_COLUMNS * KVG__TILE_HEIGHT;
+    kvg_bool levels_remade;
+    KVG_TRY(kvg__hybrid_texture_reserve(&h->levels, &h->level_rows, KVG_MAX(level_rows, 1u), KOI_FORMAT_R32_FLOAT, &levels_remade));
+    if (levels_remade) s->levels_uploaded = 0u;
+    for (kvg_u32 i = s->levels_uploaded; i < s->levels_n; i++)
+    {
+        const kvg_u32 xy = kvg__hybrid_slot_xy(i);
+        if (koi_texture_write_extent(
+            h->levels, 0, 0, koi_texture_extent(.x = xy & 0xffffu, .y = xy >> 16u, .width = KVG__WIDE_TILE_WIDTH, .height = KVG__TILE_HEIGHT), s->levels[i], 0
+        ) != KOI_SUCCESS) return kvg_error;
+    }
+    s->levels_uploaded = s->levels_n;
+    if (n == 0u) return kvg_ok;
+
+    // the instances in order (keys sorted with their index)
+    kvg_u64 * const keys = KVG__CPU_NEW(&api->cpu, kvg_u64, n);
+    kvg__hybrid_instance * const items = KVG__CPU_NEW(&api->cpu, kvg__hybrid_instance, n);
+    kvg__hybrid_instance * const sorted = KVG__CPU_NEW(&api->cpu, kvg__hybrid_instance, n);
+    kvg_u32 * const at = KVG__CPU_NEW(&api->cpu, kvg_u32, n);
+    if (keys == KVG_NULL || items == KVG_NULL || sorted == KVG_NULL || at == KVG_NULL) return kvg_alloc;
+    kvg_u32 i = 0u;
+    const kvg_u32 seq0 = s->first != KVG_NULL ? (kvg_u32)(s->first->keys[0] & 0xffffffffu) : 0u;
+    for (const kvg__hybrid_chunk * c = s->first; c != KVG_NULL; c = c->next)
+    {
+        for (kvg_u32 j = 0; j < c->n; j++, i++)
+        {
+            items[i] = c->items[j];
+            at[(kvg_u32)(c->keys[j] & 0xffffffffu) - seq0] = i;
+            keys[i] = c->keys[j];
+        }
+    }
+    KVG_QSORT(keys, n, sizeof(kvg_u64), kvg__hybrid_key_cmp);
+    for (i = 0; i < n; i++) sorted[i] = items[at[(kvg_u32)(keys[i] & 0xffffffffu) - seq0]];
+
+    // (after the frame's earlier flushes': room made with the device idle)
+    kvg_size first = h->instances_used;
+    if (h->instances_capacity < first + n)
+    {
+        if (koi_device_synchronize() != KOI_SUCCESS) return kvg_error;
+        if (h->instances_capacity > 0u) koi_free(h->instances);
+        h->instances_capacity = 0u;
+        kvg_size capacity = 1024u;
+        while (capacity < 2u * n) capacity *= 2u;
+        if (koi_malloc(&h->instances, capacity * sizeof(kvg__hybrid_instance)) != KOI_SUCCESS) return kvg_error;
+        h->instances_capacity = capacity;
+        first = 0u;
+    }
+    if (koi_memcpy(h->instances + first, sorted, (kvg_size)n * sizeof(kvg__hybrid_instance)) != KOI_SUCCESS) return kvg_error;
+    h->instances_used = first + n;
+
+    koi_texture * const textures[3] = { h->slots[0], h->slots[1], s->target_texture };
+    const kvg_u32 heights[3] = { h->slot_rows, h->slot_rows, device->height };
+    koi_texture * const atlas = device->atlas != KVG_NULL ? device->atlas : device->atlas_empty;
+    koi_texture * const masks = device->masks != KVG_NULL ? device->masks : device->masks_empty;
+    for (i = 0; i < n; )
+    {
+        const kvg_u32 group = (kvg_u32)(keys[i] >> 32u);
+        kvg_u32 end = i + 1u;
+        while (end < n && (kvg_u32)(keys[end] >> 32u) == group) end++;
+        const kvg_u32 t = (group >> 11u) & 3u;
+        const kvg_u32 key = group & 0x7ffu;
+        const kvg_u32 span = key >> 1u;
+        koi_texture * const images = span == 0u ? atlas : f->span_device[span - 1u];
+        koi_color_target color = { textures[t], .blend = (key & KVG__HYBRID_KEY_BLEND) != 0u ? &koi_blend_premultiplied : KVG_NULL };
+        const koi_result drawn = koi_draw(
+            kvg__hybrid_vs,
+            kvg__hybrid_fs,
+            koi_draw_config(
+                .color = { color },
+                .vertex_count = 4,
+                .instance_count = end - i,
+                .primitive = KOI_PRIMITIVE_TRIANGLE_STRIP
+            ),
+            (h->instances + first + i, device->paints, t == KVG__HYBRID_TARGET ? device->width : KVG__HYBRID_TEXTURE_WIDTH, heights[t]),
+            (
+                device->alphas, device->coverage, device->paints, device->ramp, images, masks,
+                device->wind_curves, device->wind_rows,
+                textures[(t + 1u) % 3u], textures[(t + 2u) % 3u], h->levels, api->luma
+            )
+        );
+        if (drawn != KOI_SUCCESS) return kvg_error;
+        i = end;
+    }
+
+    // the next pass's rounds from 0 (what's open is drawn: the slots' places stay)
+    s->first = s->last = KVG_NULL;
+    s->rounds = 0u;
+    for (kvg_u32 t = 0; t < 2u; t++)
+    {
+        for (kvg_u32 k = 0; k < s->slots_n[t]; k++) s->tracks[t][k] = (kvg__hybrid_track){0};
+    }
+    return kvg_ok;
+}
+
+// a texture of the target's size, f16, drawn into and sampled (made once)
+static kvg_result kvg__hybrid_scratch(kvg_api * const api, koi_texture ** const t)
+{
+    if (*t != KVG_NULL) return kvg_ok;
+    return koi_texture_create(
+        koi_texture_desc(
+            .format = KOI_FORMAT_RGBA16_FLOAT, .width = api->device.width, .height = api->device.height,
+            .usage = KOI_TEXTURE_USAGE_SAMPLED | KOI_TEXTURE_USAGE_RENDER_TARGET
+        ),
+        t
+    ) == KOI_SUCCESS ? kvg_ok : kvg_error;
+}
+
+// a filtered layer's steps over its rect in its slice, as kvg__device_filter's
+// kernels but draws: each from the slice into scratch, then back
+static kvg_result kvg__hybrid_filter(kvg_api * const api, const kvg__filter_layer * const fl)
+{
+    kvg__device * const device = &api->device;
+    kvg__hybrid * const h = &api->hybrid;
+    if (fl->x0 >= fl->x1 || fl->y0 >= fl->y1 || fl->steps_n == 0u) return kvg_ok;
+    KVG_TRY(kvg__device_filters_reserve(device, fl->texture));
+    KVG_TRY(kvg__hybrid_scratch(api, &h->filter_scratch));
+    koi_texture * const slices = device->filters[fl->texture];
+    koi_texture * const scratch = h->filter_scratch;
+    const koi_viewport v = { (float)fl->x0, (float)fl->y0, (float)(fl->x1 - fl->x0), (float)(fl->y1 - fl->y0), 0.0f, 1.0f };
+    const int x0 = fl->x0, y0 = fl->y0, x1 = fl->x1, y1 = fl->y1;
+#define KVG__HYBRID_PASS(fs, into, into_layer, ...) \
+    do { if (koi_draw(kvg__encode_vs, fs, koi_draw_config(.color = {{ into, .layer = (into_layer) }}, .vertex_count = 3, .viewport = v), (), (__VA_ARGS__)) != KOI_SUCCESS) return kvg_error; } while (0)
+    for (kvg_u32 i = 0; i < fl->steps_n; i++)
+    {
+        const kvg__filter_step * const step = &fl->steps[i];
+        // (a stddev that blurs nothing: one tap)
+        const float sx = step->radius_x > 0 ? step->sigma_x : 1.0f;
+        const float sy = step->radius_y > 0 ? step->sigma_y : 1.0f;
+        const kvg__color_rows pre = kvg__color_rows_of(&step->pre, step->has_pre);
+        const kvg__color_rows post = kvg__color_rows_of(&step->post, step->has_post);
+        if (step->kind == kvg_filter_dilate || step->kind == kvg_filter_erode)
+        {
+            const unsigned erode = step->kind == kvg_filter_erode ? 1u : 0u;
+            KVG__HYBRID_PASS(kvg__hybrid_morph_x_fs, scratch, 0u, slices, fl->slice, x0, y0, x1, y1, step->radius_x, erode, pre);
+            KVG__HYBRID_PASS(kvg__hybrid_morph_y_fs, slices, fl->slice, scratch, y0, y1, step->radius_y, erode, post);
+            continue;
+        }
+        if (step->kind == kvg_filter_convolve)
+        {
+            KVG__HYBRID_PASS(
+                kvg__hybrid_convolve_fs, scratch, 0u, slices, fl->slice, x0, y0, x1, y1,
+                (int)step->kernel_w, (int)step->kernel_h, step->kernel_scale, step->bias, step->preserve_alpha ? 1u : 0u, kvg__kernel_of(step), pre
+            );
+            KVG__HYBRID_PASS(kvg__hybrid_back_fs, slices, fl->slice, scratch, post);
+            continue;
+        }
+        if (step->kind == kvg_filter_diffuse_lighting || step->kind == kvg_filter_specular_lighting)
+        {
+            KVG__HYBRID_PASS(kvg__hybrid_light_fs, scratch, 0u, slices, fl->slice, x0, y0, x1, y1, kvg__light_params_of(step), pre);
+            KVG__HYBRID_PASS(kvg__hybrid_back_fs, slices, fl->slice, scratch, post);
+            continue;
+        }
+        if (step->kind == kvg_filter_effect)
+        {
+            // the layer into scratch (its source), then through the effect
+            if (device->effect_sampler == KVG_NULL && koi_sampler_create(
+                koi_sampler_desc(.mag_filter = KOI_FILTER_LINEAR, .min_filter = KOI_FILTER_LINEAR), &device->effect_sampler
+            ) != KOI_SUCCESS) return kvg_error;
+            KVG__HYBRID_PASS(kvg__hybrid_pre_fs, scratch, 0u, slices, fl->slice, x0, y0, x1, y1, pre);
+            koi_hook * const hooks[2] = { step->effect->hook, KVG_NULL };
+            if (koi_hook_set_texture(step->effect->hook, "source", scratch, device->effect_sampler) != KOI_SUCCESS ||
+                kvg__effect_params_send(device, api) != kvg_ok || kvg__effect_bind_params(device, step->effect) != kvg_ok) return kvg_error;
+            const koi_f32_2 to_uv = koi_f32_2_make(1.0f / (float)device->width, 1.0f / (float)device->height);
+            if (koi_draw(
+                kvg__encode_vs, kvg__hybrid_effect_fs,
+                koi_draw_config(.color = {{ slices, .layer = fl->slice }}, .vertex_count = 3, .viewport = v, .hooks = hooks),
+                (), (scratch, to_uv, (int)step->params_at, post)
+            ) != KOI_SUCCESS) return kvg_error;
+            continue;
+        }
+        if (step->kind == kvg_filter_blur)
+        {
+            KVG__HYBRID_PASS(kvg__hybrid_blur_x_fs, scratch, 0u, slices, fl->slice, x0, y0, x1, y1, sx, step->radius_x, pre);
+            KVG__HYBRID_PASS(kvg__hybrid_blur_y_fs, slices, fl->slice, scratch, y0, y1, sy, step->radius_y, post);
+            continue;
+        }
+        // a drop shadow
+        KVG_TRY(kvg__hybrid_scratch(api, &h->filter_scratch2));
+        const kvg_color c = step->color;
+        const koi_f32_4 color = koi_f32_4_make(c.s.r * c.s.a, c.s.g * c.s.a, c.s.b * c.s.a, c.s.a);
+        KVG__HYBRID_PASS(kvg__hybrid_pre_fs, h->filter_scratch2, 0u, slices, fl->slice, x0, y0, x1, y1, pre);
+        KVG__HYBRID_PASS(kvg__hybrid_shadow_x_fs, scratch, 0u, slices, fl->slice, x0, y0, x1, y1, sx, step->radius_x, step->dx, step->dy, pre);
+        KVG__HYBRID_PASS(kvg__hybrid_shadow_y_fs, slices, fl->slice, scratch, h->filter_scratch2, y0, y1, sy, step->radius_y, color, post);
+    }
+#undef KVG__HYBRID_PASS
+    return kvg_ok;
+}
+
+// a capture: its copies into its slice (from each place a copy reads), then
+// its steps: blurs (with their color filters) as draws, others as the koi
+// backend's kernels
+static kvg_result kvg__hybrid_capture(kvg_api * const api, kvg__hybrid_sched * const s, const kvg__filter_layer * const fl)
+{
+    kvg__device * const device = &api->device;
+    kvg__hybrid * const h = &api->hybrid;
+    koi_texture * const slices = device->filters[fl->texture];
+    koi_texture * const textures[3] = { h->slots[0], h->slots[1], s->target_texture };
+    if (s->copies_n > 0u)
+    {
+        kvg__hybrid_instance * const copies = KVG__CPU_NEW(&api->cpu, kvg__hybrid_instance, s->copies_n);
+        if (copies == KVG_NULL) return kvg_alloc;
+        for (kvg_u32 from = 0; from < 3u; from++)
+        {
+            kvg_u32 n = 0u;
+            for (kvg_u32 i = 0; i < s->copies_n; i++)
+            {
+                if (s->copies_from[i] == from) copies[n++] = s->copies[i];
+            }
+            if (n == 0u) continue;
+            kvg_size first = h->instances_used;
+            if (h->instances_capacity < first + n)
+            {
+                if (koi_device_synchronize() != KOI_SUCCESS) return kvg_error;
+                if (h->instances_capacity > 0u) koi_free(h->instances);
+                h->instances_capacity = 0u;
+                kvg_size capacity = 1024u;
+                while (capacity < 2u * n) capacity *= 2u;
+                if (koi_malloc(&h->instances, capacity * sizeof(kvg__hybrid_instance)) != KOI_SUCCESS) return kvg_error;
+                h->instances_capacity = capacity;
+                first = 0u;
+            }
+            if (koi_memcpy(h->instances + first, copies, (kvg_size)n * sizeof(kvg__hybrid_instance)) != KOI_SUCCESS) return kvg_error;
+            h->instances_used = first + n;
+            const koi_result drawn = koi_draw(
+                kvg__hybrid_vs, kvg__hybrid_fs,
+                koi_draw_config(.color = {{ slices, .layer = fl->slice }}, .vertex_count = 4, .instance_count = n, .primitive = KOI_PRIMITIVE_TRIANGLE_STRIP),
+                (h->instances + first, device->paints, device->width, device->height),
+                (
+                    device->alphas, device->coverage, device->paints, device->ramp, device->atlas != KVG_NULL ? device->atlas : device->atlas_empty,
+                    device->masks != KVG_NULL ? device->masks : device->masks_empty, device->wind_curves, device->wind_rows,
+                    textures[from], textures[from == 0u ? 1u : 0u], h->levels, api->luma
+                )
+            );
+            if (drawn != KOI_SUCCESS) return kvg_error;
+        }
+    }
+    s->copies_n = 0u;
+    return kvg__hybrid_filter(api, fl);
+}
+
+// a run's wide tiles' commands scheduled and drawn on the device into
+// `into` (the target's size), in passes split at the backdrops' captures
+// (each tile paused at one, its layers left in their slots): each pass
+// drawn, then its capture copied and filtered
+static kvg_result kvg__hybrid_main(kvg_api * const api, kvg__cpu_frame * const f, koi_texture * const into)
+{
+    kvg__cpu * const cpu = &api->cpu;
+    kvg__device * const device = &api->device;
+    f->textures = cpu->textures;
+    f->textures.paints = f->paints;
+    f->textures.coverage = f->coverage_data;
+    f->textures.mask_instances_base = f->mask_instances_base;
+    f->luma = api->luma;
+
+    kvg__hybrid_sched s = { .api = api, .f = f, .limit = 0xffffffffu, .target_texture = into };
+    {
+        koi_limits limits;
+        if (koi_context_get_limits(KVG_NULL, &limits) != KOI_SUCCESS) return kvg_error;
+        s.slots_max = (limits.max_texture_2d / KVG__TILE_HEIGHT) * KVG__HYBRID_SLOT_COLUMNS;
+    }
+    for (kvg_u32 t = 0; t < 2u; t++)
+    {
+        s.tracks[t] = KVG__CPU_NEW(cpu, kvg__hybrid_track, s.slots_max);
+        s.queue[t] = KVG__CPU_NEW(cpu, kvg_u32, s.slots_max);
+        if (s.tracks[t] == KVG_NULL || s.queue[t] == KVG_NULL) return kvg_alloc;
+    }
+    const kvg_u32 wides_n = f->wide_columns * f->wide_rows;
+    kvg_bool captures = kvg_false;
+    for (kvg_u32 d = f->first_draw; d < f->end_draw && !captures; d++) captures = kvg__cpu_paint_kind(f, d) == KVG__PAINT_CAPTURE;
+    kvg__hybrid_tile_state * states = KVG_NULL;
+    if (captures)
+    {
+        states = KVG__CPU_NEW(cpu, kvg__hybrid_tile_state, wides_n);
+        s.copies = KVG__CPU_NEW(cpu, kvg__hybrid_instance, wides_n);
+        s.copies_from = KVG__CPU_NEW(cpu, kvg_u32, wides_n);
+        if (states == KVG_NULL || s.copies == KVG_NULL || s.copies_from == KVG_NULL) return kvg_alloc;
+        KVG_MEMSET(states, 0, wides_n * sizeof(kvg__hybrid_tile_state));
+    }
+
+    if (into == device->target)
+    {
+        if (api->clear_pending)
+        {
+            api->clear_pending = kvg_false;
+            KVG_TRY(kvg__device_clear(device, api->viewport, &api->clear_value));
+        }
+        cpu->clear_pending = kvg_false;
+    }
+    KVG_TRY(kvg__hybrid_upload_frame(api, f));
+    kvg_u32 d = f->first_draw;
+    for (;;)
+    {
+        // up to the next capture (or the end)
+        while (d < f->end_draw && kvg__cpu_paint_kind(f, d) != KVG__PAINT_CAPTURE) d++;
+        s.limit = d < f->end_draw ? d : 0xffffffffu;
+        for (kvg_u32 wide = 0; wide < wides_n && !s.failed; wide++)
+        {
+            if (f->wide_offsets[wide + 1u] > f->wide_offsets[wide]) kvg__hybrid_tile(&s, wide, states != KVG_NULL ? &states[wide] : KVG_NULL);
+        }
+        if (s.failed) return kvg_alloc;
+        KVG_TRY(kvg__hybrid_flush(api, f, &s));
+        if (d >= f->end_draw) break;
+        KVG_TRY(kvg__hybrid_capture(api, &s, &api->filter_layers[f->paints[(kvg_size)d * KVG__PAINT_TEXELS].y]));
+        d++;
+    }
+    return kvg_ok;
+}
+
+// a run of the stream's draws onto one target: the main one, or a filtered
+// layer's slice (drawn into a texture of the target's size, then copied
+// in: a slot can't be one of an array's layers), on the device; an atlas on
+// the CPU
+static kvg_result kvg__hybrid_run(kvg_api * const api, kvg__cpu_frame * const f)
+{
+    kvg__device * const device = &api->device;
+    if (f->target_kind == kvg_target_main) return kvg__hybrid_main(api, f, device->target);
+    if (f->target_kind != KVG__TARGET_FILTER) return kvg__hybrid_cpu_run(api, f);
+    const kvg_u32 layer = f->draw_tags[f->first_draw] >> kvg__draw_tag_target_layer_shift;
+    const kvg_u32 texture = (layer & KVG__FILTER_TEXTURE_BIT) != 0u ? 1u : 0u;
+    KVG_TRY(kvg__device_filters_reserve(device, texture));
+    KVG_TRY(kvg__hybrid_scratch(api, &api->hybrid.filter_target));
+    if (koi_texture_clear(api->hybrid.filter_target, KVG_NULL) != KOI_SUCCESS) return kvg_error;
+    KVG_TRY(kvg__hybrid_main(api, f, api->hybrid.filter_target));
+    const kvg__bbox b = kvg__hybrid_strips_box(f);
+    if (b.x1 == 0) return kvg_ok;
+    const koi_result drawn = koi_draw(
+        kvg__encode_vs, kvg__encode_fs,
+        koi_draw_config(
+            .color = {{ device->filters[texture], .layer = layer & ~KVG__FILTER_TEXTURE_BIT }},
+            .vertex_count = 3,
+            .viewport = { (float)b.x0, (float)b.y0, (float)(b.x1 - b.x0), (float)(b.y1 - b.y0), 0.0f, 1.0f }
+        ),
+        (),
+        (api->hybrid.filter_target, 0, 0, (unsigned)kvg_encoding_linear, 0.0f, 0u)
+    );
+    return drawn == KOI_SUCCESS ? kvg_ok : kvg_error;
+}
+
+// the filtered layers' slices cleared (what their streams and captures
+// don't reach stays transparent)
+static kvg_result kvg__hybrid_filters_begin(kvg_api * const api)
+{
+    for (kvg_u32 i = 0; i < api->filter_layers_n; i++)
+    {
+        const kvg__filter_layer * const fl = &api->filter_layers[i];
+        if (fl->x0 >= fl->x1 || fl->y0 >= fl->y1) continue;
+        KVG_TRY(kvg__device_filters_reserve(&api->device, fl->texture));
+        // (its rect in its layer: a clear of an array is its first layer's on some GLs)
+        const koi_result drawn = koi_draw(
+            kvg__encode_vs, kvg__clear_fs,
+            koi_draw_config(
+                .color = {{ api->device.filters[fl->texture], .layer = fl->slice }},
+                .vertex_count = 3,
+                .viewport = { (float)fl->x0, (float)fl->y0, (float)(fl->x1 - fl->x0), (float)(fl->y1 - fl->y0), 0.0f, 1.0f }
+            ),
+            (),
+            (koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f))
+        );
+        if (drawn != KOI_SUCCESS) return kvg_error;
+    }
+    return kvg_ok;
+}
+
+// kvg__cpu_render's, with the main target on the device
+static kvg_result kvg__hybrid_render(kvg_api * const api)
+{
+    kvg__cpu * const cpu = &api->cpu;
+    if (!api->device.active) return kvg_error;
+    KVG_TRY(kvg__device_target_reserve(&api->device, &api->options));
+    // (the frame's instances one after another: none drawn over before its draw ran)
+    api->hybrid.instances_used = 0u;
+    const kvg_result r = kvg__cpu_render(api);
+    if (r != kvg_ok) return r;
+    // (an empty frame's clear)
+    if (api->clear_pending)
+    {
+        api->clear_pending = kvg_false;
+        cpu->clear_pending = kvg_false;
+        KVG_TRY(kvg__device_clear(&api->device, api->viewport, &api->clear_value));
+    }
     return kvg_ok;
 }
 
