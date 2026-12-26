@@ -1669,6 +1669,33 @@ typedef struct kvg_shading
     kvg_bool is_opaque;
 } kvg_shading;
 
+// A coverage shader: a shape of the program's own, its code (as a shader's)
+// defining
+//
+//   float kvg_shading_coverage(koi_f32_2 p, koi_f32_2 dx, koi_f32_2 dy, int at)
+//
+// returning how much of the target pixel centered at p (in the draw's user
+// space; dx and dy as a shading's) it covers, 0 to 1. A kvg_coverage draws
+// it over its rect, with the fill (any brush), or clips by it; the rect
+// bounds it, and the shader runs for each of its pixels (nothing inside is
+// known to be covered or not before). At most KVG_MAX_SHADERS of these live
+// at once too (apart from paints'); uniforms as a shader's. The CPU backend
+// draws nothing with them (and clips by them all away). Not in scenes.
+KVG_EXPORT kvg_result kvg_create_coverage_shader(const char * source, kvg_shader ** shader, kvg_effect_error * error);
+
+// A coverage shader's use: the rect (user space) that holds what it covers,
+// params its parameters for this use (as a kvg_shading's).
+typedef struct kvg_coverage
+{
+    const kvg_shader * shader;
+    float x, y, width, height;
+    const float * params;
+    kvg_u32 params_n;
+} kvg_coverage;
+KVG_EXPORT kvg_result kvg_draw_coverage(const kvg_coverage * coverage);
+// a clip by it (popped by kvg_pop_clip), as kvg_clip_wind's
+KVG_EXPORT kvg_result kvg_clip_coverage(const kvg_coverage * coverage);
+
 // Filters the innermost layer's backdrop (the filters as
 // kvg_set_layer_filters'). Its root is the innermost layer pushed around it
 // (a path, blur, mask or wind clip is one too), else the target; rect clips
@@ -2320,6 +2347,11 @@ typedef struct kvg__hybrid_instance
 // a rect in perspective: its header maps target pixels onto its unit square
 // over w, its params (g, h, i) w's (g x + h y + i, positive in front)
 #define KVG__ANALYTIC_PROJECTIVE (1u << 6u)
+// a rect of a coverage shader's: its slot's hook decides, its header maps
+// target pixels to its user space over w, its params (g, h, i) w's as a
+// projective rect's, its header's last word its use's params' index
+#define KVG__ANALYTIC_SHADER (1u << 7u)
+#define KVG__ANALYTIC_SLOT_SHIFT 10u
 // the tile of an analytic entry's bounds (its line field)
 #define KVG__TILE_ANALYTIC 0xffffffffu
 
@@ -10308,6 +10340,20 @@ KVG_EXPORT kvg_result kvg_create_image_brush(
 }
 
 static kvg_u32 kvg__shader_slot(const kvg_shader * shader);
+static kvg_bool kvg__shader_is_coverage(const kvg_shader * shader);
+
+// a shader's use's parameters into the frame's (at: their first word, a
+// multiple of 4). Not in a scene: its draws outlive the frame's.
+static kvg_result kvg__api_shader_params(kvg_api * const api, const float * const params, const kvg_u32 params_n, kvg_u32 * const at)
+{
+    if (params_n > KVG_MAX_EFFECT_PARAMS || (params_n > 0u && params == KVG_NULL) || api->encoder.scene) return kvg_error;
+    const kvg_u32 room = (params_n + 3u) & ~3u;
+    if (api->effect_params_n + room > KVG_FRAME_EFFECT_PARAMS) return kvg_error;
+    *at = api->effect_params_n;
+    if (params_n > 0u) KVG_MEMCPY(api->effect_params + *at, params, params_n * sizeof(float));
+    api->effect_params_n += room;
+    return kvg_ok;
+}
 
 KVG_EXPORT kvg_result kvg_create_shading_brush(
     const kvg_shading * const shading,
@@ -10318,14 +10364,9 @@ KVG_EXPORT kvg_result kvg_create_shading_brush(
     KVG_GUARD(api);
     KVG_ASSERT(kvg__api_get_state() != kvg__api_state_init);
     KVG_ENSURE_GUARD(api, kvg_error, shading != KVG_NULL && shading->shader != KVG_NULL && brush != KVG_NULL);
-    KVG_ENSURE_GUARD(api, kvg_error, shading->params_n <= KVG_MAX_EFFECT_PARAMS && (shading->params_n == 0u || shading->params != KVG_NULL));
-    // (its parameters are the frame's: a scene's draws outlive it)
-    KVG_ENSURE_GUARD(api, kvg_error, !api->encoder.scene);
-    const kvg_u32 room = (shading->params_n + 3u) & ~3u;
-    KVG_ENSURE_GUARD(api, kvg_error, api->effect_params_n + room <= KVG_FRAME_EFFECT_PARAMS);
-    const kvg_u32 at = api->effect_params_n;
-    if (shading->params_n > 0u) KVG_MEMCPY(api->effect_params + at, shading->params, shading->params_n * sizeof(float));
-    api->effect_params_n += room;
+    KVG_ENSURE_GUARD(api, kvg_error, !kvg__shader_is_coverage(shading->shader));
+    kvg_u32 at;
+    KVG_TRY_GUARD(api, kvg__api_shader_params(api, shading->params, shading->params_n, &at));
 
     kvg_transform transform = (kvg_transform)KVG_IDENTITY;
     kvg__brush_space(&transform, shading->transform);
@@ -13864,6 +13905,7 @@ typedef struct kvg__analytic_head
     koi_f32_4 m;
     unsigned flags;
     unsigned kind;
+    unsigned at;
     koi_f32_2 local;
 } kvg__analytic_head;
 
@@ -13872,6 +13914,7 @@ __host__ __device__ static kvg__analytic_head kvg__analytic_head_of(const koi_u3
     kvg__analytic_head a;
     a.m = kvg__u32_4_as_f32_4(w1);
     a.flags = w2.z;
+    a.at = w2.w;
     a.kind = w2.z & kvg__coverage_tag_kind_mask;
     a.local = koi_f32_2_make(
         a.m.x * p.x + a.m.z * p.y + koi_u32_as_f32(w2.x),
@@ -13990,6 +14033,53 @@ __host__ __device__ static kvg__wind_instance kvg__wind_instance_at(
     return i;
 }
 
+// A coverage shader's hook points (kvg_create_coverage_shader), a slot
+// each, as a shader's: p the pixel's center in the draw's user space, dx and
+// dy its change a target pixel over. The default: nothing covered.
+__hook__ koi_hook_buffers(params) koi_hook_uniforms(256)
+float kvg__coverage_0(koi_f32_2 p, koi_f32_2 dx, koi_f32_2 dy, int at)
+{
+    return 0.0f;
+}
+
+__hook__ koi_hook_buffers(params) koi_hook_uniforms(256)
+float kvg__coverage_1(koi_f32_2 p, koi_f32_2 dx, koi_f32_2 dy, int at)
+{
+    return 0.0f;
+}
+
+__hook__ koi_hook_buffers(params) koi_hook_uniforms(256)
+float kvg__coverage_2(koi_f32_2 p, koi_f32_2 dx, koi_f32_2 dy, int at)
+{
+    return 0.0f;
+}
+
+__hook__ koi_hook_buffers(params) koi_hook_uniforms(256)
+float kvg__coverage_3(koi_f32_2 p, koi_f32_2 dx, koi_f32_2 dy, int at)
+{
+    return 0.0f;
+}
+
+// a coverage shader's rect at target point p: p in its user space (over
+// w), its change a pixel over, and its slot's shader's coverage there
+__device__ static float kvg__coverage_shader_eval(const kvg__analytic_head a, const koi_u32_4 params, const koi_f32_2 p)
+{
+    const koi_f32_4 q = kvg__u32_4_as_f32_4(params);
+    const float w = q.x * p.x + q.y * p.y + q.z;
+    if (!(w > 0.0f)) return 0.0f;
+    const koi_f32_2 u = koi_f32_2_make(a.local.x / w, a.local.y / w);
+    const koi_f32_2 dx = koi_f32_2_make((a.m.x - u.x * q.x) / w, (a.m.y - u.y * q.x) / w);
+    const koi_f32_2 dy = koi_f32_2_make((a.m.z - u.x * q.y) / w, (a.m.w - u.y * q.y) / w);
+    const unsigned slot = (a.flags >> KVG__ANALYTIC_SLOT_SHIFT) & 3u;
+    const int at = (int)a.at;
+    float c;
+    if (slot == 0u) c = kvg__coverage_0(u, dx, dy, at);
+    else if (slot == 1u) c = kvg__coverage_1(u, dx, dy, at);
+    else if (slot == 2u) c = kvg__coverage_2(u, dx, dy, at);
+    else c = kvg__coverage_3(u, dx, dy, at);
+    return fminf(fmaxf(c, 0.0f), 1.0f);
+}
+
 __device__ static float kvg__analytic_coverage(
     koi_utexture2d coverage,
     const unsigned offset,
@@ -14028,9 +14118,9 @@ __device__ static float kvg__analytic_coverage(
     float c = 0.0f;
     if (a.kind == kvg__coverage_tag_rectangle)
     {
-        c = (a.flags & KVG__ANALYTIC_PROJECTIVE) != 0u ?
-            kvg__projected_rect_coverage(a.m, a.local, kvg__coverage_word(coverage, params), p) :
-            kvg__rect_coverage(kvg__coverage_word(coverage, params), p);
+        const koi_u32_4 r = kvg__coverage_word(coverage, params);
+        if ((a.flags & KVG__ANALYTIC_SHADER) != 0u) c = kvg__coverage_shader_eval(a, r, p);
+        else c = (a.flags & KVG__ANALYTIC_PROJECTIVE) != 0u ? kvg__projected_rect_coverage(a.m, a.local, r, p) : kvg__rect_coverage(r, p);
     }
     else if (a.kind == kvg__coverage_tag_blur)
     {
@@ -14087,7 +14177,8 @@ static float kvg__cpu_analytic_coverage(const kvg__cpu_textures * const t, const
     const kvg__analytic_head a = kvg__analytic_head_of(kvg__cpu_coverage_word(t, offset + 1u), kvg__cpu_coverage_word(t, offset + 2u), p);
     const unsigned params = offset + KVG__ANALYTIC_HEADER;
     float c = 0.0f;
-    if (a.kind == kvg__coverage_tag_rectangle)
+    // (a coverage shader's: nothing, the CPU runs no shaders)
+    if (a.kind == kvg__coverage_tag_rectangle && (a.flags & KVG__ANALYTIC_SHADER) == 0u)
     {
         c = (a.flags & KVG__ANALYTIC_PROJECTIVE) != 0u ?
             kvg__projected_rect_coverage(a.m, a.local, kvg__cpu_coverage_word(t, params), p) :
@@ -14923,6 +15014,119 @@ KVG_EXPORT kvg_result kvg_draw_wind(const kvg_wind * const wind)
     return kvg__api_wind(api, wind, kvg_false);
 }
 
+// A coverage shader's rect: a rect record (KVG__ANALYTIC_SHADER) whose
+// header maps target pixels to the draw's user space, over w in
+// perspective (w 1 at a point in front, so positive there), 1 else.
+static kvg_result kvg__api_coverage(kvg_api * const api, const kvg_coverage * const coverage, const kvg_bool clip)
+{
+    KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
+    KVG_ENSURE_GUARD(api, kvg_error, coverage != KVG_NULL && coverage->shader != KVG_NULL && kvg__shader_is_coverage(coverage->shader));
+    const kvg__scope * const scope = kvg__api_get_current_scope();
+    if (!clip && (!kvg__scope_has_fill(scope) || !(scope->object_opacity > 0.0f))) return kvg_ok;
+    kvg_u32 at;
+    KVG_TRY_GUARD(api, kvg__api_shader_params(api, coverage->params, coverage->params_n, &at));
+
+    kvg_transform transform, brush_transform;
+    kvg__api_draw_transforms(api, &transform, &brush_transform);
+    kvg_bounds rect;
+    kvg_bounds_init(
+        &rect, fminf(coverage->x, coverage->x + coverage->width), fminf(coverage->y, coverage->y + coverage->height),
+        fmaxf(coverage->x, coverage->x + coverage->width), fmaxf(coverage->y, coverage->y + coverage->height)
+    );
+    if (!(rect.min.x < rect.max.x) || !(rect.min.y < rect.max.y)) return clip ? kvg__api_empty_clip(api) : kvg_ok;
+
+    const kvg_bool projected = kvg__api_projected(api);
+    kvg_bounds bounds = rect;
+    kvg_transform header;
+    float w[3] = { 0.0f, 0.0f, 1.0f };
+    if (projected)
+    {
+        // user space onto the target: h after the transform
+        const kvg__projection p = kvg__encoder_projection(&api->encoder);
+        const kvg_transform * const t = &transform;
+        const float r[9] = {
+            t->c[0], t->c[2], t->c[4],
+            t->c[1], t->c[3], t->c[5],
+            0.0f, 0.0f, 1.0f,
+        };
+        kvg__projection user = p;
+        for (kvg_u32 i = 0; i < 3u; i++)
+        {
+            for (kvg_u32 j = 0; j < 3u; j++)
+            {
+                user.h[i * 3u + j] = p.h[i * 3u] * r[j] + p.h[i * 3u + 1u] * r[3u + j] + p.h[i * 3u + 2u] * r[6u + j];
+            }
+        }
+        bounds = kvg__projected_bounds(&user, rect);
+        if (!(bounds.min.x < bounds.max.x) || !(bounds.min.y < bounds.max.y)) return clip ? kvg__api_empty_clip(api) : kvg_ok;
+        kvg_bounds_inflate_in_place(&bounds, (kvg_point){ 1.0f, 1.0f });
+        float m[9];
+        kvg__h_inverse(user.h, m);
+        // (w 1 at the first of its center and corners in front)
+        float k = 0.0f;
+        for (kvg_u32 i = 0; i < 5u && !(k > 0.0f) && !(k < 0.0f); i++)
+        {
+            const float x = i == 0u ? 0.5f * (rect.min.x + rect.max.x) : (i & 1u) != 0u ? rect.min.x : rect.max.x;
+            const float y = i == 0u ? 0.5f * (rect.min.y + rect.max.y) : i < 3u ? rect.min.y : rect.max.y;
+            const float wc = user.h[6] * x + user.h[7] * y + user.h[8];
+            if (!(wc > p.w_min)) continue;
+            const float tx = (user.h[0] * x + user.h[1] * y + user.h[2]) / wc;
+            const float ty = (user.h[3] * x + user.h[4] * y + user.h[5]) / wc;
+            k = m[6] * tx + m[7] * ty + m[8];
+        }
+        if (k == 0.0f) return clip ? kvg__api_empty_clip(api) : kvg_ok;
+        for (kvg_u32 i = 0; i < 9u; i++) m[i] /= k;
+        header = (kvg_transform){ .c = { m[0], m[3], m[1], m[4], m[2], m[5] } };
+        w[0] = m[6];
+        w[1] = m[7];
+        w[2] = m[8];
+    }
+    else
+    {
+        kvg_bounds_transform_in_place(&bounds, &transform);
+        if (!(bounds.min.x < bounds.max.x) || !(bounds.min.y < bounds.max.y)) return clip ? kvg__api_empty_clip(api) : kvg_ok;
+        header = transform;
+        kvg_transform_inverse(&header);
+    }
+
+    koi_u32_4 record[KVG__ANALYTIC_HEADER + 1u];
+    kvg__analytic_header(
+        record, &bounds, &header,
+        kvg__coverage_tag_rectangle | KVG__ANALYTIC_SHADER | (kvg__shader_slot(coverage->shader) << KVG__ANALYTIC_SLOT_SHIFT)
+    );
+    record[2].w = at;
+    record[KVG__ANALYTIC_HEADER] = kvg__f32_4_bits(w[0], w[1], w[2], 0.0f);
+    const kvg_size draws = api->encoder.draw_tags.len;
+    KVG_TRY_GUARD(api, kvg__encoder_push_analytic(
+        &api->encoder, kvg__coverage_tag_rectangle, record, KVG__ANALYTIC_HEADER + 1u,
+        scope->brushes[0], &brush_transform, scope->object_mix, scope->object_opacity, clip
+    ));
+    // (its box on the plane, for the scheduler)
+    if (projected && api->encoder.draw_tags.len > draws)
+    {
+        kvg_bounds plane = rect;
+        kvg_bounds_transform_in_place(&plane, &transform);
+        KVG_TRY_GUARD(api, kvg__encoder_plane_box(&api->encoder, scope->projection, plane));
+    }
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_draw_coverage(const kvg_coverage * const coverage)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    return kvg__api_coverage(api, coverage, kvg_false);
+}
+
+KVG_EXPORT kvg_result kvg_clip_coverage(const kvg_coverage * const coverage)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
+    KVG_TRY(kvg__api_push_scope_kind(api, kvg__scope_kind_clip));
+    return kvg__api_coverage(api, coverage, kvg_true);
+}
+
 // The shape's outline pieces, in contour order: a piece not starting where
 // the last ended starts the next contour.
 KVG_EXPORT kvg_result kvg_draw_path_from_wind(const kvg_wind * const wind)
@@ -15670,60 +15874,82 @@ KVG_EXPORT kvg_result kvg_set_effect_uniform(kvg_effect * const effect, const ch
     return koi_hook_set_uniform(effect->hook, name, values, (unsigned)n) == KOI_SUCCESS ? kvg_ok : kvg_error;
 }
 
-// a shader: its code, a hook for its slot's hook point (kvg__shading_0 ...)
+// a shader: its code, a hook for its slot's hook point (kvg__shading_0 ...,
+// or a coverage shader's kvg__coverage_0 ...)
 struct kvg_shader
 {
     koi_hook * hook;
     kvg_u32 slot;
+    kvg_bool coverage;
 };
 
-// the slots' shaders (hooks bind on koi's context: one set for the process)
+// the slots' shaders, paints' and coverage's (hooks bind on koi's context:
+// one set for the process)
 static kvg_shader * kvg__shaders[KVG_MAX_SHADERS];
+static kvg_shader * kvg__coverage_shaders[KVG_MAX_SHADERS];
 
 static kvg_u32 kvg__shader_slot(const kvg_shader * const shader)
 {
     return shader->slot;
 }
 
-static koi_result kvg__shader_hook(const kvg_u32 slot, const char * const source, koi_hook ** const hook, koi_hook_error * const why)
+static kvg_bool kvg__shader_is_coverage(const kvg_shader * const shader)
 {
-    switch (slot)
+    return shader->coverage;
+}
+
+static koi_result kvg__shader_hook(const kvg_bool coverage, const kvg_u32 slot, const char * const source, koi_hook ** const hook, koi_hook_error * const why)
+{
+    switch (slot + (coverage ? KVG_MAX_SHADERS : 0u))
     {
         case 0u: return koi_hook_create(kvg__shading_0, source, hook, why);
         case 1u: return koi_hook_create(kvg__shading_1, source, hook, why);
         case 2u: return koi_hook_create(kvg__shading_2, source, hook, why);
-        default: return koi_hook_create(kvg__shading_3, source, hook, why);
+        case 3u: return koi_hook_create(kvg__shading_3, source, hook, why);
+        case 4u: return koi_hook_create(kvg__coverage_0, source, hook, why);
+        case 5u: return koi_hook_create(kvg__coverage_1, source, hook, why);
+        case 6u: return koi_hook_create(kvg__coverage_2, source, hook, why);
+        default: return koi_hook_create(kvg__coverage_3, source, hook, why);
     }
 }
 
-static koi_result kvg__shader_bind(const kvg_u32 slot, koi_hook * const hook)
+static koi_result kvg__shader_bind(const kvg_bool coverage, const kvg_u32 slot, koi_hook * const hook)
 {
-    switch (slot)
+    switch (slot + (coverage ? KVG_MAX_SHADERS : 0u))
     {
         case 0u: return koi_hook_bind(kvg__shading_0, hook);
         case 1u: return koi_hook_bind(kvg__shading_1, hook);
         case 2u: return koi_hook_bind(kvg__shading_2, hook);
-        default: return koi_hook_bind(kvg__shading_3, hook);
+        case 3u: return koi_hook_bind(kvg__shading_3, hook);
+        case 4u: return koi_hook_bind(kvg__coverage_0, hook);
+        case 5u: return koi_hook_bind(kvg__coverage_1, hook);
+        case 6u: return koi_hook_bind(kvg__coverage_2, hook);
+        default: return koi_hook_bind(kvg__coverage_3, hook);
     }
 }
 
-KVG_EXPORT kvg_result kvg_create_shader(const char * const source, kvg_shader ** const shader, kvg_effect_error * const error)
+// the code, then its slot's hook point calling the function it defines
+static kvg_result kvg__shader_create(const char * const source, const kvg_bool coverage, kvg_shader ** const shader, kvg_effect_error * const error)
 {
     if (error != KVG_NULL) KVG_MEMSET(error, 0, sizeof(*error));
     if (source == KVG_NULL || shader == KVG_NULL) return kvg_error;
     *shader = KVG_NULL;
+    kvg_shader ** const slots = coverage ? kvg__coverage_shaders : kvg__shaders;
     kvg_u32 slot = 0u;
-    while (slot < KVG_MAX_SHADERS && kvg__shaders[slot] != KVG_NULL) slot++;
+    while (slot < KVG_MAX_SHADERS && slots[slot] != KVG_NULL) slot++;
     if (slot == KVG_MAX_SHADERS)
     {
-        if (error != KVG_NULL) snprintf(error->message, sizeof(error->message), "at most %d shaders at once", KVG_MAX_SHADERS);
+        if (error != KVG_NULL) snprintf(error->message, sizeof(error->message), "at most %d %sshaders at once", KVG_MAX_SHADERS, coverage ? "coverage " : "");
         return kvg_error;
     }
-    // the code, then its slot's hook point calling its kvg_shading_color
-    static const char tail[] = "\nkoi_f32_4 kvg__shading_%u(koi_f32_2 p, koi_f32_2 dx, koi_f32_2 dy, int at)\n"
+    static const char color_tail[] = "\nkoi_f32_4 kvg__shading_%u(koi_f32_2 p, koi_f32_2 dx, koi_f32_2 dy, int at)\n"
         "{\n    return kvg_shading_color(p, dx, dy, at);\n}\n";
+    static const char coverage_tail[] = "\nfloat kvg__coverage_%u(koi_f32_2 p, koi_f32_2 dx, koi_f32_2 dy, int at)\n"
+        "{\n    return kvg_shading_coverage(p, dx, dy, at);\n}\n";
+    const char * const tail = coverage ? coverage_tail : color_tail;
+    const kvg_size tail_n = (coverage ? sizeof(coverage_tail) : sizeof(color_tail)) + 16u;
     const kvg_size n = KVG_STRLEN(source);
-    char * const code = (char *)KVG_MALLOC(n + sizeof(tail) + 16u);
+    char * const code = (char *)KVG_MALLOC(n + tail_n);
     kvg_shader * const made = (kvg_shader *)KVG_MALLOC(sizeof(kvg_shader));
     if (code == KVG_NULL || made == KVG_NULL)
     {
@@ -15732,11 +15958,12 @@ KVG_EXPORT kvg_result kvg_create_shader(const char * const source, kvg_shader **
         return kvg_alloc;
     }
     KVG_MEMCPY(code, source, n);
-    snprintf(code + n, sizeof(tail) + 16u, tail, (unsigned)slot);
+    snprintf(code + n, tail_n, tail, (unsigned)slot);
     koi_hook_error why;
     KVG_MEMSET(&why, 0, sizeof(why));
     made->slot = slot;
-    const koi_result compiled = kvg__shader_hook(slot, code, &made->hook, &why);
+    made->coverage = coverage;
+    const koi_result compiled = kvg__shader_hook(coverage, slot, code, &made->hook, &why);
     KVG_FREE(code);
     if (compiled != KOI_SUCCESS)
     {
@@ -15751,17 +15978,27 @@ KVG_EXPORT kvg_result kvg_create_shader(const char * const source, kvg_shader **
         KVG_FREE(made);
         return kvg_error;
     }
-    kvg__shaders[slot] = made;
+    slots[slot] = made;
     *shader = made;
     return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_create_shader(const char * const source, kvg_shader ** const shader, kvg_effect_error * const error)
+{
+    return kvg__shader_create(source, kvg_false, shader, error);
+}
+
+KVG_EXPORT kvg_result kvg_create_coverage_shader(const char * const source, kvg_shader ** const shader, kvg_effect_error * const error)
+{
+    return kvg__shader_create(source, kvg_true, shader, error);
 }
 
 KVG_EXPORT void kvg_delete_shader(kvg_shader * const shader)
 {
     if (shader == KVG_NULL) return;
-    kvg__shader_bind(shader->slot, KVG_NULL);
+    kvg__shader_bind(shader->coverage, shader->slot, KVG_NULL);
     koi_hook_destroy(shader->hook);
-    kvg__shaders[shader->slot] = KVG_NULL;
+    (shader->coverage ? kvg__coverage_shaders : kvg__shaders)[shader->slot] = KVG_NULL;
     KVG_FREE(shader);
 }
 
@@ -42993,11 +43230,13 @@ static kvg_result kvg__shaders_bind_params(kvg__device * const device, kvg_api *
 {
     KVG_TRY(kvg__effect_params_send(device, api));
     const kvg_size bytes = device->effect_params != KVG_NULL ? (kvg_size)device->effect_params_n * sizeof(float) : 0u;
-    for (kvg_u32 i = 0; i < KVG_MAX_SHADERS; i++)
+    for (kvg_u32 i = 0; i < 2u * KVG_MAX_SHADERS; i++)
     {
-        koi_hook * const hook = kvg__shaders[i] != KVG_NULL ? kvg__shaders[i]->hook : KVG_NULL;
+        const kvg_bool coverage = i >= KVG_MAX_SHADERS;
+        const kvg_shader * const shader = (coverage ? kvg__coverage_shaders : kvg__shaders)[i % KVG_MAX_SHADERS];
+        koi_hook * const hook = shader != KVG_NULL ? shader->hook : KVG_NULL;
         if (hook != KVG_NULL && koi_hook_set_buffer(hook, "params", bytes > 0u ? device->effect_params : KVG_NULL, bytes) != KOI_SUCCESS) return kvg_error;
-        if (kvg__shader_bind(i, hook) != KOI_SUCCESS) return kvg_error;
+        if (kvg__shader_bind(coverage, i % KVG_MAX_SHADERS, hook) != KOI_SUCCESS) return kvg_error;
     }
     return kvg_ok;
 }
