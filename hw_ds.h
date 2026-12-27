@@ -363,6 +363,9 @@ EXAMPLES
 #   ifndef HWDS_MEMSET
 #       define HWDS_MEMSET(ptr, value, size) memset(ptr, value, size)
 #   endif
+#   ifndef HWDS_MEMCPY
+#       define HWDS_MEMCPY(dst, src, size) memcpy(dst, src, size)
+#   endif
 #   ifndef HWDS_ASSERT
 #       if defined(HWDS_NO_ASSERT) || defined(NDEBUG)
 #           define HWDS_ASSERT(condition) ((void)(condition))
@@ -378,6 +381,12 @@ EXAMPLES
 #       define HWDS_MEMSET(ptr, value, size) do { \
     for (hwds_size hwds__memset_i = 0; hwds__memset_i < size; hwds__memset_i++) \
         { ((int *)ptr)[hwds__memset_i] = value; } \
+} while (0)
+#   endif
+#   ifndef HWDS_MEMCPY
+#       define HWDS_MEMCPY(dst, src, size) do { \
+    for (hwds_size hwds__memcpy_i = 0; hwds__memcpy_i < (size); hwds__memcpy_i++) \
+        { ((hwds_u8 *)(dst))[hwds__memcpy_i] = ((const hwds_u8 *)(src))[hwds__memcpy_i]; } \
 } while (0)
 #   endif
 #   ifndef HWDS_ASSERT
@@ -1406,11 +1415,14 @@ typedef struct HWDS_NAME_(iter)
     hwds_size slot;
 } HWDS_NAME_(iter);
 
+// a list's items as contiguous runs, a segment's each: from index (its
+// first run from there in its segment) to the list's end
 typedef struct HWDS_NAME_(segment_iter)
 {
     const HWDS_NAME * list;
     hwds_size segment_capacity;
     hwds_size segment;
+    hwds_size slot; // where the next run starts in its segment
 } HWDS_NAME_(segment_iter);
 
 HWDS_INLINE hwds_u8 HWDS_NAME_(segment_for_slot)(const hwds_size slot)
@@ -1457,6 +1469,10 @@ HWDS_EXPORT hwds_u8 HWDS_NAME_(add_buffer_align)(
 
 HWDS_EXPORT HWDS_ITEM * HWDS_NAME_(append)(HWDS_NAME * list);
 HWDS_EXPORT hwds_bool HWDS_NAME_(append_many)(HWDS_NAME * list, hwds_size n, HWDS_NAME_(iter) * iter);
+// n items reserved at the end, their runs in runs
+HWDS_EXPORT hwds_bool HWDS_NAME_(append_runs)(HWDS_NAME * list, hwds_size n, HWDS_NAME_(segment_iter) * runs);
+// n items copied from items (contiguous)
+HWDS_EXPORT hwds_bool HWDS_NAME_(append_items)(HWDS_NAME * list, hwds_size n, const HWDS_ITEM * items);
 HWDS_EXPORT hwds_bool HWDS_NAME_(append_list)(HWDS_NAME * list, const HWDS_NAME * other);
 HWDS_EXPORT HWDS_ITEM * HWDS_NAME_(get)(const HWDS_NAME * list, hwds_size index);
 HWDS_EXPORT HWDS_ITEM * HWDS_NAME_(get_last)(const HWDS_NAME * list);
@@ -1468,6 +1484,7 @@ HWDS_EXPORT void HWDS_NAME_(iter_init_at)(HWDS_NAME_(iter) * iter, const HWDS_NA
 HWDS_EXPORT hwds_bool HWDS_NAME_(iter_next)(HWDS_NAME_(iter) * iter, HWDS_ITEM ** item);
 
 HWDS_EXPORT void HWDS_NAME_(segment_iter_init)(HWDS_NAME_(segment_iter) * iter, const HWDS_NAME * list);
+HWDS_EXPORT void HWDS_NAME_(segment_iter_init_at)(HWDS_NAME_(segment_iter) * iter, const HWDS_NAME * list, hwds_size index);
 HWDS_EXPORT hwds_bool HWDS_NAME_(segment_iter_next)(HWDS_NAME_(segment_iter) * iter, hwds_size * len, HWDS_ITEM ** items);
 
 
@@ -1492,6 +1509,10 @@ HWDS_EXPORT hwds_bool HWDS_NAME_(append_many_align_alloc)(HWDS_NAME * list, cons
 HWDS_EXPORT hwds_bool HWDS_NAME_(append_many_alloc)(HWDS_NAME * list, const mems_allocator * allocator, hwds_size n, HWDS_NAME_(iter) * iter);
 HWDS_EXPORT hwds_bool HWDS_NAME_(append_list_align_alloc)(HWDS_NAME * list, const mems_allocator * allocator, hwds_size alignment, const HWDS_NAME * other);
 HWDS_EXPORT hwds_bool HWDS_NAME_(append_list_alloc)(HWDS_NAME * list, const mems_allocator * allocator, const HWDS_NAME * other);
+HWDS_EXPORT hwds_bool HWDS_NAME_(append_runs_align_alloc)(HWDS_NAME * list, const mems_allocator * allocator, hwds_size alignment, hwds_size n, HWDS_NAME_(segment_iter) * runs);
+HWDS_EXPORT hwds_bool HWDS_NAME_(append_runs_alloc)(HWDS_NAME * list, const mems_allocator * allocator, hwds_size n, HWDS_NAME_(segment_iter) * runs);
+HWDS_EXPORT hwds_bool HWDS_NAME_(append_items_align_alloc)(HWDS_NAME * list, const mems_allocator * allocator, hwds_size alignment, hwds_size n, const HWDS_ITEM * items);
+HWDS_EXPORT hwds_bool HWDS_NAME_(append_items_alloc)(HWDS_NAME * list, const mems_allocator * allocator, hwds_size n, const HWDS_ITEM * items);
 
 #endif // HWDS_MEMS_ENABLED
 
@@ -1646,21 +1667,56 @@ HWDS_EXPORT hwds_bool HWDS_NAME_(append_list)(
     const HWDS_NAME * const other
 )
 {
-    HWDS_NAME_(iter) iter, other_iter;
-    if (!HWDS_NAME_(append_many)(list, other->len, &iter)) return hwds_false;
-    HWDS_NAME_(iter_init)(&other_iter, other);
-
-    HWDS_ITEM * el;
-    HWDS_ITEM * other_el;
-
-    for (hwds_size i = 0; i < other->len; i++)
+    // (other's runs read before list grows: other may be list)
+    const hwds_size n = other->len;
+    HWDS_NAME_(segment_iter) to, from;
+    if (!HWDS_NAME_(append_runs)(list, n, &to)) return hwds_false;
+    HWDS_NAME_(segment_iter_init)(&from, other);
+    hwds_size to_len = 0, from_len = 0, copied = 0;
+    HWDS_ITEM * to_items = HWDS_NULL;
+    HWDS_ITEM * from_items = HWDS_NULL;
+    while (copied < n)
     {
-        HWDS_ASSERT(HWDS_NAME_(iter_next)(&iter, &el));
-        HWDS_ASSERT(HWDS_NAME_(iter_next)(&other_iter, &other_el));
-
-        *el = *other_el;
+        if (to_len == 0 && !HWDS_NAME_(segment_iter_next)(&to, &to_len, &to_items)) break;
+        if (from_len == 0 && !HWDS_NAME_(segment_iter_next)(&from, &from_len, &from_items)) break;
+        const hwds_size k = HWDS_MIN(HWDS_MIN(to_len, from_len), n - copied);
+        HWDS_MEMCPY(to_items, from_items, k * sizeof(HWDS_ITEM));
+        to_items += k, to_len -= k;
+        from_items += k, from_len -= k;
+        copied += k;
     }
 
+    return hwds_true;
+}
+
+HWDS_EXPORT hwds_bool HWDS_NAME_(append_runs)(
+    HWDS_NAME * const list,
+    const hwds_size n,
+    HWDS_NAME_(segment_iter) * const runs
+)
+{
+    const hwds_size start = list->len;
+    if (n > 0 && list->used_segments <= HWDS_NAME_(segment_for_slot)(start + n - 1)) return hwds_false;
+    list->len += n;
+    HWDS_NAME_(segment_iter_init_at)(runs, list, start);
+    return hwds_true;
+}
+
+HWDS_EXPORT hwds_bool HWDS_NAME_(append_items)(
+    HWDS_NAME * const list,
+    const hwds_size n,
+    const HWDS_ITEM * items
+)
+{
+    HWDS_NAME_(segment_iter) runs;
+    if (!HWDS_NAME_(append_runs)(list, n, &runs)) return hwds_false;
+    hwds_size len;
+    HWDS_ITEM * to;
+    while (HWDS_NAME_(segment_iter_next)(&runs, &len, &to))
+    {
+        HWDS_MEMCPY(to, items, len * sizeof(HWDS_ITEM));
+        items += len;
+    }
     return hwds_true;
 }
 
@@ -1739,10 +1795,18 @@ HWDS_EXPORT hwds_bool HWDS_NAME_(iter_next)(HWDS_NAME_(iter) * const iter, HWDS_
 
 HWDS_EXPORT void HWDS_NAME_(segment_iter_init)(HWDS_NAME_(segment_iter) * const iter, const HWDS_NAME * const list)
 {
+    HWDS_NAME_(segment_iter_init_at)(iter, list, 0);
+}
+
+HWDS_EXPORT void HWDS_NAME_(segment_iter_init_at)(HWDS_NAME_(segment_iter) * const iter, const HWDS_NAME * const list, hwds_size index)
+{
+    index = HWDS_MIN(index, list->len);
+    const hwds_u8 segment = HWDS_NAME_(segment_for_slot)(index);
     *iter = (HWDS_NAME_(segment_iter)){
         .list = list,
-        .segment_capacity = HWDS_NAME_(capacity_for_segments)(1),
-        .segment = 0,
+        .segment_capacity = HWDS_NAME_(capacity_for_segment)(segment),
+        .segment = segment,
+        .slot = index - HWDS_NAME_(capacity_for_segments)(segment),
     };
 }
 
@@ -1750,14 +1814,15 @@ HWDS_EXPORT hwds_bool HWDS_NAME_(segment_iter_next)(HWDS_NAME_(segment_iter) * c
 {
     while (iter->segment < iter->list->used_segments)
     {
-        const hwds_size start = HWDS_NAME_(capacity_for_segments)(iter->segment);
+        const hwds_size start = HWDS_NAME_(capacity_for_segments)(iter->segment) + iter->slot;
         if (start >= iter->list->len) break;
 
-        *len = HWDS_MIN(iter->segment_capacity, iter->list->len - start);
-        *items = iter->list->segments[iter->segment];
+        *len = HWDS_MIN(iter->segment_capacity - iter->slot, iter->list->len - start);
+        *items = iter->list->segments[iter->segment] + iter->slot;
 
         iter->segment++;
         iter->segment_capacity = HWDS_NAME_(capacity_for_segment)(iter->segment);
+        iter->slot = 0;
         return hwds_true;
     }
 
@@ -1924,6 +1989,50 @@ HWDS_EXPORT hwds_bool HWDS_NAME_(append_list_alloc)(
         HWDS_ALIGNOF(HWDS_ITEM),
         other
     );
+}
+
+HWDS_EXPORT hwds_bool HWDS_NAME_(append_runs_align_alloc)(
+    HWDS_NAME * const list,
+    const mems_allocator * const allocator,
+    const hwds_size alignment,
+    const hwds_size n,
+    HWDS_NAME_(segment_iter) * const runs
+)
+{
+    if (!HWDS_NAME_(ensure_capacity_align_alloc)(list, allocator, alignment, list->len + n)) return hwds_false;
+    return HWDS_NAME_(append_runs)(list, n, runs);
+}
+
+HWDS_EXPORT hwds_bool HWDS_NAME_(append_runs_alloc)(
+    HWDS_NAME * const list,
+    const mems_allocator * const allocator,
+    const hwds_size n,
+    HWDS_NAME_(segment_iter) * const runs
+)
+{
+    return HWDS_NAME_(append_runs_align_alloc)(list, allocator, HWDS_ALIGNOF(HWDS_ITEM), n, runs);
+}
+
+HWDS_EXPORT hwds_bool HWDS_NAME_(append_items_align_alloc)(
+    HWDS_NAME * const list,
+    const mems_allocator * const allocator,
+    const hwds_size alignment,
+    const hwds_size n,
+    const HWDS_ITEM * const items
+)
+{
+    if (!HWDS_NAME_(ensure_capacity_align_alloc)(list, allocator, alignment, list->len + n)) return hwds_false;
+    return HWDS_NAME_(append_items)(list, n, items);
+}
+
+HWDS_EXPORT hwds_bool HWDS_NAME_(append_items_alloc)(
+    HWDS_NAME * const list,
+    const mems_allocator * const allocator,
+    const hwds_size n,
+    const HWDS_ITEM * const items
+)
+{
+    return HWDS_NAME_(append_items_align_alloc)(list, allocator, HWDS_ALIGNOF(HWDS_ITEM), n, items);
 }
 
 #endif // HWDS_MEMS_ENABLED
