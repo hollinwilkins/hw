@@ -29,6 +29,7 @@ function(hw_test name)
 endfunction()
 
 hw_test(layz_tests STRICT)
+hw_test(hw_ds_tests)
 hw_test(scripz_tests)
 hw_test(coroz_tests)
 hw_test(animz_tests)
