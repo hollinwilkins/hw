@@ -145,16 +145,21 @@ RADIX SORT
             SCAN_prefix_groups_n(NAME_radix_histograms_n(capacity))
         koi_result NAME_radix_sort(items, scratch, histograms, offsets,
                                    reduced, capacity, count, dispatch,
-                                   key_bits, param, sorted)
+                                   histograms_count, key_bits, param, sorted)
             sorts the first min(*count, capacity) items by key bits
             [0, key_bits), stably, ping-ponging between items and scratch
             (both capacity long); *sorted is the one that ends up sorted.
             count points to device memory, read when the kernels run, and
-            the item launches are sized by it through dispatch (one
-            koi_dispatch_indirect_args of scratch, in a buffer none of the
-            other arguments are in). Returns KOI_ERROR_LIMIT_EXCEEDED,
+            every launch is sized by it, through dispatch
+            (NAME_radix_dispatch_n koi_dispatch_indirect_args of scratch,
+            in a buffer none of the other arguments are in): the items',
+            and the scan of the 16 histograms a workgroup of them fills
+            (histograms_count, one unsigned of scratch in a buffer none of
+            the others are in, its count). Returns KOI_ERROR_LIMIT_EXCEEDED,
             launching nothing, when capacity needs more than
             KOI_ALGO_MAX_GROUPS workgroups.
+        unsigned NAME_radix_dispatch_n(void)
+            the sort's dispatch slots (4)
         void NAME_radix_sort_sequential(items, scratch, n, key_bits, param)
             the same sort as a host loop over host memory, into items
         kernels NAME_radix_setup, NAME_radix_histogram, NAME_radix_scatter
@@ -715,6 +720,8 @@ KOI_ALGO_EXPORT KOI_ALGO_MONOID KOI_ALGO_NAME_(prefix_sum_sequential)(
 KOI_ALGO_EXPORT unsigned KOI_ALGO_NAME_(radix_groups_n)(unsigned capacity);
 KOI_ALGO_EXPORT unsigned KOI_ALGO_NAME_(radix_histograms_n)(unsigned capacity);
 
+KOI_ALGO_EXPORT unsigned KOI_ALGO_NAME_(radix_dispatch_n)(void);
+
 KOI_ALGO_EXPORT koi_result KOI_ALGO_NAME_(radix_sort)(
     koi_dptr(KOI_ALGO_ITEM) items,
     koi_dptr(KOI_ALGO_ITEM) scratch,
@@ -724,6 +731,7 @@ KOI_ALGO_EXPORT koi_result KOI_ALGO_NAME_(radix_sort)(
     unsigned capacity,
     koi_dptr(unsigned) count,
     koi_dptr(koi_dispatch_indirect_args) dispatch,
+    koi_dptr(unsigned) histograms_count,
     unsigned key_bits,
     unsigned param,
     koi_dptr(KOI_ALGO_ITEM) * sorted
@@ -869,17 +877,28 @@ void KOI_ALGO_NAME_(radix_scatter)(
     }
 }
 
-// the workgroups for the items
+// the sort's dispatches: the items' workgroups (dispatch[0]), and its
+// histograms' scan, 16 per workgroup of the items: their count and the
+// scan's three dispatches (dispatch[1] to [3])
 __compute__ koi_workgroup_size(1, 1, 1)
 void KOI_ALGO_NAME_(radix_setup)(
     const unsigned * const count,
     unsigned * const dispatch,
+    unsigned * const histograms_count,
     const unsigned capacity
 )
 {
-    dispatch[0] = koi_algo_groups_for(KOI_ALGO_NAME_(radix_count)(count, capacity), KOI_ALGO_WORKGROUP_SIZE);
+    const unsigned groups = koi_algo_groups_for(KOI_ALGO_NAME_(radix_count)(count, capacity), KOI_ALGO_WORKGROUP_SIZE);
+    dispatch[0] = groups;
     dispatch[1] = 1u;
     dispatch[2] = 1u;
+    histograms_count[0] = groups * KOI_ALGO_RADIX_BINS;
+    KOI_ALGO_RADIX_SCAN_(prefix_write_dispatch)(groups * KOI_ALGO_RADIX_BINS, dispatch, 3u);
+}
+
+KOI_ALGO_EXPORT unsigned KOI_ALGO_NAME_(radix_dispatch_n)(void)
+{
+    return 4u;
 }
 
 KOI_ALGO_EXPORT unsigned KOI_ALGO_NAME_(radix_groups_n)(const unsigned capacity)
@@ -901,6 +920,7 @@ KOI_ALGO_EXPORT koi_result KOI_ALGO_NAME_(radix_sort)(
     const unsigned capacity,
     koi_dptr(unsigned) count,
     koi_dptr(koi_dispatch_indirect_args) dispatch,
+    koi_dptr(unsigned) histograms_count,
     const unsigned key_bits,
     const unsigned param,
     koi_dptr(KOI_ALGO_ITEM) * const sorted
@@ -915,7 +935,7 @@ KOI_ALGO_EXPORT koi_result KOI_ALGO_NAME_(radix_sort)(
 
     koi_result result = KOI_ALGO_LAUNCH(
         KOI_ALGO_NAME_(radix_setup), koi_dim3_make(1, 1, 1),
-        count, (koi_dptr(unsigned))dispatch, capacity
+        count, (koi_dptr(unsigned))dispatch, histograms_count, capacity
     );
     if (result != KOI_SUCCESS) return result;
 
@@ -929,9 +949,10 @@ KOI_ALGO_EXPORT koi_result KOI_ALGO_NAME_(radix_sort)(
         );
         if (result != KOI_SUCCESS) return result;
 
-        // the workgroups past the count write no histograms: the entries
-        // after the real ones are stale, which changes no real prefix
-        result = KOI_ALGO_RADIX_SCAN_(prefix_sum)(histograms, reduced, offsets, histograms_n);
+        // (the histograms the items fill, histograms_count of them)
+        result = KOI_ALGO_RADIX_SCAN_(prefix_sum_indirect_dispatched)(
+            histograms, reduced, offsets, histograms_n, histograms_count, dispatch + 1
+        );
         if (result != KOI_SUCCESS) return result;
 
         result = KOI_ALGO_LAUNCH_INDIRECT(
