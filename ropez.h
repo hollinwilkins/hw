@@ -62,6 +62,7 @@ OWNERSHIP
 */
 
 #include "hw_mems.h"
+#include "hw_ds.h"
 
 #ifndef ROPEZ_NO_CRT
 #   include <stddef.h>
@@ -312,6 +313,81 @@ ROPEZ_EXPORT ropez_result ropez_delta_compose(ropez_pool * pool, const ropez_del
 // out (as invert's).
 ROPEZ_EXPORT ropez_result ropez_delta_transform(
     ropez_pool * pool, const ropez_delta * b, const ropez_delta * a, ropez_bool a_first, ropez_delta * out
+);
+
+/* ---- spans ---- */
+
+// Ranges of the text with an id each (highlights, diagnostics, selections,
+// an editor's elements), kept in step with it by ropez_spans_apply. Text
+// inserted at a span's start goes before it, at its end after it, so spans
+// don't grow at their edges; a span whose text is deleted collapses where it
+// was; an empty span (a caret) moves past text inserted at it. Persistent, as
+// ropes: on hw_ds.h's summary B-tree, ordered by start.
+typedef struct ropez_span
+{
+    ropez_size start;
+    ropez_size end;
+    uint64_t id;
+} ropez_span;
+
+// (a span in the tree: its start from the one before's, and its length)
+typedef struct ropez__span_item
+{
+    ropez_size gap;
+    ropez_size len;
+    uint64_t id;
+} ropez__span_item;
+
+// (spans' summary: the last one's start, and the furthest end, both from the
+// start of the run before them)
+typedef struct ropez__span_summary
+{
+    ropez_size start;
+    ropez_size end;
+} ropez__span_summary;
+
+#define HWDS_BTREE_DECLARATION
+#define HWDS_NAME ropez__spans_tree
+#define HWDS_ITEM ropez__span_item
+#define HWDS_SUMMARY ropez__span_summary
+#include "hw_ds.h"
+
+typedef ropez__spans_tree_pool ropez_spans_pool;
+
+typedef struct ropez_spans
+{
+    ropez__spans_tree tree;
+} ropez_spans;
+
+ROPEZ_EXPORT ropez_result ropez_spans_pool_init(
+    ropez_spans_pool ** pool, ropez_size max_nodes, ropez_size buffer_len, void * buffer, ropez_size * required_size
+);
+ROPEZ_EXPORT ropez_result ropez_spans_pool_init_alloc(ropez_spans_pool ** pool, const mems_allocator * allocator);
+ROPEZ_EXPORT void ropez_spans_pool_deinit_alloc(ropez_spans_pool * pool, const mems_allocator * allocator);
+
+// spans (n, ordered by start)
+ROPEZ_EXPORT ropez_result ropez_spans_from(ropez_spans_pool * pool, const ropez_span * spans, ropez_size n, ropez_spans * out);
+ROPEZ_EXPORT ropez_spans ropez_spans_retain(ropez_spans spans);
+ROPEZ_EXPORT void ropez_spans_release(ropez_spans_pool * pool, ropez_spans spans);
+ROPEZ_EXPORT ropez_size ropez_spans_count(ropez_spans spans);
+// span i (by start)
+ROPEZ_EXPORT ropez_bool ropez_spans_get(ropez_spans spans, ropez_size i, ropez_span * out);
+// span added (after those starting where it does)
+ROPEZ_EXPORT ropez_result ropez_spans_insert(ropez_spans_pool * pool, ropez_spans spans, ropez_span span, ropez_spans * out);
+// span i removed
+ROPEZ_EXPORT ropez_result ropez_spans_remove(ropez_spans_pool * pool, ropez_spans spans, ropez_size i, ropez_spans * out);
+// the spans over [start, end) (an empty one at a position in it included),
+// in order: each to visit (return false to stop)
+typedef ropez_bool (*ropez_span_visit)(void * context, ropez_size index, const ropez_span * span);
+ROPEZ_EXPORT void ropez_spans_query(ropez_spans spans, ropez_size start, ropez_size end, ropez_span_visit visit, void * context);
+// the spans moved through delta (old text's offsets to the new's)
+ROPEZ_EXPORT ropez_result ropez_spans_apply(ropez_spans_pool * pool, ropez_spans spans, const ropez_delta * delta, ropez_spans * out);
+
+// The lines an edit changed: lines [first, first + old_lines) of the old
+// text became [first, first + new_lines) of the new (both 0 when it changed
+// nothing). For keeping per-line state (layouts, heights) in step.
+ROPEZ_EXPORT void ropez_delta_lines(
+    const ropez_delta * delta, ropez_rope old_text, ropez_rope new_text, ropez_size * first, ropez_size * old_lines, ropez_size * new_lines
 );
 
 /* ---- checks ---- */
@@ -1528,6 +1604,466 @@ ROPEZ_EXPORT ropez_result ropez_delta_transform(
     }
     if (r == ropez_ok && at < a_len) r = ropez_delta_copy(out, at, a_len);
     return r;
+}
+
+/* ---- spans ---- */
+
+static ropez__span_summary ropez__span_identity(void)
+{
+    return (ropez__span_summary){ 0, 0 };
+}
+
+static ropez__span_summary ropez__span_of(const ropez__span_item * const item)
+{
+    return (ropez__span_summary){ item->gap, item->gap + item->len };
+}
+
+static ropez__span_summary ropez__span_combine(const ropez__span_summary a, const ropez__span_summary b)
+{
+    const ropez_size end = a.start + b.end;
+    return (ropez__span_summary){ a.start + b.start, a.end > end ? a.end : end };
+}
+
+#define HWDS_BTREE_IMPLEMENTATION
+#define HWDS_NAME ropez__spans_tree
+#define HWDS_ITEM ropez__span_item
+#define HWDS_SUMMARY ropez__span_summary
+#define HWDS_SUMMARY_IDENTITY() ropez__span_identity()
+#define HWDS_SUMMARY_OF(item) ropez__span_of(item)
+#define HWDS_SUMMARY_COMBINE(a, b) ropez__span_combine(a, b)
+#include "hw_ds.h"
+
+ROPEZ_EXPORT ropez_result ropez_spans_pool_init(
+    ropez_spans_pool ** const pool, const ropez_size max_nodes, const ropez_size buffer_len, void * const buffer, ropez_size * const required_size
+)
+{
+    return ropez__spans_tree_pool_init(pool, max_nodes, buffer_len, buffer, required_size);
+}
+
+ROPEZ_EXPORT ropez_result ropez_spans_pool_init_alloc(ropez_spans_pool ** const pool, const mems_allocator * const allocator)
+{
+    return ropez__spans_tree_pool_init_alloc(pool, allocator);
+}
+
+ROPEZ_EXPORT void ropez_spans_pool_deinit_alloc(ropez_spans_pool * const pool, const mems_allocator * const allocator)
+{
+    ropez__spans_tree_pool_deinit_alloc(pool, allocator);
+}
+
+ROPEZ_EXPORT ropez_result ropez_spans_from(ropez_spans_pool * const pool, const ropez_span * const spans, const ropez_size n, ropez_spans * const out)
+{
+    if (out == NULL || (spans == NULL && n > 0)) return ropez_error;
+    // (in pieces, so no allocation: items made a chunk at a time)
+    ropez__spans_tree tree = { NULL };
+    ropez__span_item items[64];
+    ropez_size prev = 0;
+    for (ropez_size i = 0; i < n;)
+    {
+        ropez_size k = 0;
+        for (; k < 64u && i < n; k++, i++)
+        {
+            if (spans[i].start < prev || spans[i].end < spans[i].start)
+            {
+                ropez__spans_tree_release(pool, tree);
+                return ropez_error;
+            }
+            items[k] = (ropez__span_item){ spans[i].start - prev, spans[i].end - spans[i].start, spans[i].id };
+            prev = spans[i].start;
+        }
+        ropez__spans_tree next;
+        const ropez_result r = ropez__spans_tree_replace_items(pool, tree, ropez__spans_tree_count(tree), ropez__spans_tree_count(tree), items, k, &next);
+        ropez__spans_tree_release(pool, tree);
+        if (r != ropez_ok) return r;
+        tree = next;
+    }
+    out->tree = tree;
+    return ropez_ok;
+}
+
+ROPEZ_EXPORT ropez_spans ropez_spans_retain(const ropez_spans spans)
+{
+    ropez__spans_tree_retain(spans.tree);
+    return spans;
+}
+
+ROPEZ_EXPORT void ropez_spans_release(ropez_spans_pool * const pool, const ropez_spans spans)
+{
+    ropez__spans_tree_release(pool, spans.tree);
+}
+
+ROPEZ_EXPORT ropez_size ropez_spans_count(const ropez_spans spans)
+{
+    return ropez__spans_tree_count(spans.tree);
+}
+
+// span i's start (from its run's start: the sum of the gaps up to it)
+static ropez_size ropez__span_start(const ropez_spans spans, const ropez_size i)
+{
+    const ropez__span_summary before = ropez__spans_tree_prefix(spans.tree, i);
+    return before.start + ropez__spans_tree_get(spans.tree, i)->gap;
+}
+
+ROPEZ_EXPORT ropez_bool ropez_spans_get(const ropez_spans spans, const ropez_size i, ropez_span * const out)
+{
+    const ropez__span_item * const item = ropez__spans_tree_get(spans.tree, i);
+    if (item == NULL || out == NULL) return false;
+    const ropez_size start = ropez__span_start(spans, i);
+    *out = (ropez_span){ start, start + item->len, item->id };
+    return true;
+}
+
+typedef struct ropez__span_find
+{
+    ropez_size start;
+    // first past: start > it (else start >= it)
+    ropez_bool past;
+} ropez__span_find;
+
+static bool ropez__span_at_or_past(void * const context, const ropez__span_summary * const with)
+{
+    const ropez__span_find * const f = (const ropez__span_find *)context;
+    return f->past ? with->start > f->start : with->start >= f->start;
+}
+
+// the first span starting at or past (past: after) start
+static ropez_size ropez__span_index(const ropez_spans spans, const ropez_size start, const ropez_bool past)
+{
+    ropez__span_find f = { start, past };
+    return ropez__spans_tree_find(spans.tree, ropez__span_at_or_past, &f, NULL);
+}
+
+// items [i, j) replaced by the spans in out_spans (absolute, ordered, from
+// after span i - 1), and span j's gap made from the last of them
+static ropez_result ropez__spans_splice(
+    ropez_spans_pool * const pool, const ropez_spans spans, const ropez_size i, const ropez_size j, const ropez_span * const with, const ropez_size n,
+    const ropez_size prev_start, const ropez_bool next_moves, const ropez_size next_start, ropez_spans * const out
+)
+{
+    // (the spans, then span j again with its gap from the last)
+    ropez__span_item items[66];
+    ropez_size prev = prev_start;
+    ropez_size k = 0;
+    for (ropez_size x = 0; x < n; x++)
+    {
+        items[k++] = (ropez__span_item){ with[x].start - prev, with[x].end - with[x].start, with[x].id };
+        prev = with[x].start;
+    }
+    ropez_size end = j;
+    const ropez__span_item * const next = ropez__spans_tree_get(spans.tree, j);
+    if (next != NULL)
+    {
+        items[k++] = (ropez__span_item){ (next_moves ? next_start : next_start) - prev, next->len, next->id };
+        end = j + 1u;
+    }
+    ropez__spans_tree tree;
+    const ropez_result r = ropez__spans_tree_replace_items(pool, spans.tree, i, end, items, k, &tree);
+    if (r == ropez_ok) out->tree = tree;
+    return r;
+}
+
+ROPEZ_EXPORT ropez_result ropez_spans_insert(ropez_spans_pool * const pool, const ropez_spans spans, const ropez_span span, ropez_spans * const out)
+{
+    if (out == NULL || span.end < span.start) return ropez_error;
+    const ropez_size i = ropez__span_index(spans, span.start, true);
+    const ropez_size prev = i > 0 ? ropez__span_start(spans, i - 1u) : 0u;
+    const ropez_size next = i < ropez_spans_count(spans) ? ropez__span_start(spans, i) : 0u;
+    return ropez__spans_splice(pool, spans, i, i, &span, 1u, prev, false, next, out);
+}
+
+ROPEZ_EXPORT ropez_result ropez_spans_remove(ropez_spans_pool * const pool, const ropez_spans spans, const ropez_size i, ropez_spans * const out)
+{
+    if (out == NULL || i >= ropez_spans_count(spans)) return ropez_error;
+    const ropez_size prev = i > 0 ? ropez__span_start(spans, i - 1u) : 0u;
+    const ropez_size next = i + 1u < ropez_spans_count(spans) ? ropez__span_start(spans, i + 1u) : 0u;
+    return ropez__spans_splice(pool, spans, i, i + 1u, NULL, 0, prev, false, next, out);
+}
+
+// Spans under node (its run starting at base; index: its first span's) that
+// end at or past lo and start at or before hi, each to visit when keep says.
+typedef ropez_bool (*ropez__span_keep)(const ropez_span * span, ropez_size lo, ropez_size hi);
+
+static ropez_bool ropez__spans_walk(
+    const ropez__spans_tree_node * const node, const ropez_size base, ropez_size index, const ropez_size lo, const ropez_size hi,
+    const ropez__span_keep keep, const ropez_span_visit visit, void * const context
+)
+{
+    ropez_size at = base;
+    if (node->height == 0)
+    {
+        for (ropez_u32 k = 0; k < node->n; k++, index++)
+        {
+            const ropez__span_item * const item = &node->u.items[k];
+            at += item->gap;
+            if (at > hi) return false;
+            const ropez_span span = { at, at + item->len, item->id };
+            if (span.end >= lo && keep(&span, lo, hi) && !visit(context, index, &span)) return false;
+        }
+        return true;
+    }
+    for (ropez_u32 k = 0; k < node->n; k++)
+    {
+        const ropez__spans_tree_node * const child = node->u.children[k];
+        // (none in it ends at or past lo: skipped)
+        if (at + child->summary.end >= lo && !ropez__spans_walk(child, at, index, lo, hi, keep, visit, context)) return false;
+        at += child->summary.start;
+        index += child->count;
+        if (at > hi) return false;
+    }
+    return true;
+}
+
+// over [lo, hi): overlapping it, or empty inside it; an empty range: those
+// touching it
+static ropez_bool ropez__span_overlaps(const ropez_span * const s, const ropez_size lo, const ropez_size hi)
+{
+    if (lo == hi) return s->start <= lo && s->end >= lo;
+    if (s->start == s->end) return s->start >= lo && s->start < hi;
+    return s->start < hi && s->end > lo;
+}
+
+ROPEZ_EXPORT void ropez_spans_query(const ropez_spans spans, const ropez_size start, const ropez_size end, const ropez_span_visit visit, void * const context)
+{
+    if (spans.tree.root == NULL || visit == NULL || end < start) return;
+    ropez__spans_walk(spans.tree.root, 0, 0, start, end, ropez__span_overlaps, visit, context);
+}
+
+// One replacement's mapping: old [s, e) replaced by k bytes. A start goes
+// past text inserted at it, an end before it (as ropez_delta_map's biases).
+typedef struct ropez__replacement
+{
+    ropez_size s, e, k;
+} ropez__replacement;
+
+static ropez_size ropez__map_start(const ropez__replacement r, const ropez_size p)
+{
+    if (p < r.s) return p;
+    if (p <= r.e) return r.s + r.k;
+    return p - (r.e - r.s) + r.k;
+}
+
+static ropez_size ropez__map_end(const ropez__replacement r, const ropez_size p)
+{
+    if (p <= r.s) return p;
+    if (p < r.e) return r.s;
+    return p - (r.e - r.s) + r.k;
+}
+
+static ropez_span ropez__span_moved(const ropez__replacement r, const ropez_span s)
+{
+    ropez_span m = s;
+    m.start = ropez__map_start(r, s.start);
+    m.end = s.end == s.start ? m.start : ropez__map_end(r, s.end);
+    if (m.end < m.start) m.end = m.start;
+    return m;
+}
+
+// (spans starting before s and ending past it: their ends move)
+static ropez_bool ropez__span_straddles(const ropez_span * const sp, const ropez_size lo, const ropez_size hi)
+{
+    (void)hi;
+    return sp->start < lo && sp->end > lo;
+}
+
+typedef struct ropez__span_list
+{
+    ropez_span * spans;
+    ropez_size * indices;
+    ropez_size n, cap;
+    const mems_allocator * allocator;
+    ropez_bool failed;
+} ropez__span_list;
+
+static ropez_bool ropez__span_list_add(void * const context, const ropez_size index, const ropez_span * const span)
+{
+    ropez__span_list * const l = (ropez__span_list *)context;
+    if (l->n == l->cap)
+    {
+        const ropez_size cap = l->cap > 0 ? l->cap * 2u : 32u;
+        ropez_span * const spans = (ropez_span *)mems_allocator_realloc(l->allocator, l->spans, MEMS_ALIGNOF(ropez_span), cap * sizeof(ropez_span));
+        if (spans != NULL) l->spans = spans;
+        ropez_size * const indices = (ropez_size *)mems_allocator_realloc(l->allocator, l->indices, MEMS_ALIGNOF(ropez_size), cap * sizeof(ropez_size));
+        if (indices != NULL) l->indices = indices;
+        if (spans == NULL || indices == NULL)
+        {
+            l->failed = true;
+            return false;
+        }
+        l->cap = cap;
+    }
+    l->spans[l->n] = *span;
+    l->indices[l->n] = index;
+    l->n++;
+    return true;
+}
+
+// spans (owned reference, replaced) moved through one replacement
+static ropez_result ropez__spans_replace(ropez_spans_pool * const pool, ropez_spans * const spans, const ropez__replacement r, ropez__span_list * const l)
+{
+    const ropez_size count = ropez_spans_count(*spans);
+    // the spans starting in [s, e]: a block, and the one after it (its gap)
+    const ropez_size i0 = ropez__span_index(*spans, r.s, false);
+    const ropez_size i1 = ropez__span_index(*spans, r.e, true);
+    l->n = 0;
+    for (ropez_size i = i0; i < i1 && !l->failed; i++)
+    {
+        ropez_span sp;
+        ropez_spans_get(*spans, i, &sp);
+        ropez__span_list_add(l, i, &sp);
+    }
+    if (l->failed) return ropez_alloc;
+    ropez__span_item * const items = (ropez__span_item *)mems_allocator_alloc(
+        l->allocator, MEMS_ALIGNOF(ropez__span_item), (l->n + 1u) * sizeof(ropez__span_item)
+    );
+    if (items == NULL) return ropez_alloc;
+    ropez_size prev = i0 > 0 ? ropez__span_start(*spans, i0 - 1u) : 0u;
+    ropez_size k = 0;
+    for (ropez_size x = 0; x < l->n; x++)
+    {
+        const ropez_span m = ropez__span_moved(r, l->spans[x]);
+        items[k++] = (ropez__span_item){ m.start - prev, m.end - m.start, m.id };
+        prev = m.start;
+    }
+    ropez_size end = i1;
+    if (i1 < count)
+    {
+        ropez_span next;
+        ropez_spans_get(*spans, i1, &next);
+        const ropez_span m = ropez__span_moved(r, next);
+        items[k++] = (ropez__span_item){ m.start - prev, m.end - m.start, m.id };
+        end = i1 + 1u;
+    }
+    ropez_result result = ropez_ok;
+    if (k > 0 || end > i0)
+    {
+        ropez__spans_tree tree;
+        result = ropez__spans_tree_replace_items(pool, spans->tree, i0, end, items, k, &tree);
+        if (result == ropez_ok)
+        {
+            ropez__spans_tree_release(pool, spans->tree);
+            spans->tree = tree;
+        }
+    }
+    mems_allocator_free(l->allocator, items);
+    if (result != ropez_ok) return result;
+    // the spans before the block reaching into it: their ends (their
+    // starts, before s, stay; their indices are below i0)
+    l->n = 0;
+    if (spans->tree.root != NULL) ropez__spans_walk(spans->tree.root, 0, 0, r.s, r.s, ropez__span_straddles, ropez__span_list_add, l);
+    if (l->failed) return ropez_alloc;
+    for (ropez_size x = 0; x < l->n && result == ropez_ok; x++)
+    {
+        const ropez_size i = l->indices[x];
+        if (i >= i0) break;
+        const ropez_span m = ropez__span_moved(r, l->spans[x]);
+        ropez__span_item item = *ropez__spans_tree_get(spans->tree, i);
+        item.len = m.end - m.start;
+        ropez__spans_tree tree;
+        result = ropez__spans_tree_replace_items(pool, spans->tree, i, i + 1u, &item, 1u, &tree);
+        if (result == ropez_ok)
+        {
+            ropez__spans_tree_release(pool, spans->tree);
+            spans->tree = tree;
+        }
+    }
+    return result;
+}
+
+ROPEZ_EXPORT ropez_result ropez_spans_apply(ropez_spans_pool * const pool, const ropez_spans spans, const ropez_delta * const d, ropez_spans * const out)
+{
+    if (out == NULL || d == NULL || d->allocator == NULL) return ropez_error;
+    // the delta's replacements, applied right to left: each leaves the
+    // offsets left of it as they were, so it maps by itself
+    ropez_spans now = ropez_spans_retain(spans);
+    ropez__span_list l = { NULL, NULL, 0, 0, d->allocator, false };
+    ropez_result r = ropez_ok;
+    // (collected left to right in groups of 64, each group applied right to
+    // left: groups further right first)
+    ropez__replacement * all = NULL;
+    ropez_size all_n = 0, all_cap = 0;
+    ropez_size from = 0, inserted = 0;
+    for (ropez_size i = 0; i <= d->n && r == ropez_ok; i++)
+    {
+        const ropez_delta_el * const el = i < d->n ? &d->els[i] : NULL;
+        if (el != NULL && el->is_insert)
+        {
+            inserted += ropez_len(el->insert);
+            continue;
+        }
+        const ropez_size to = el != NULL ? el->start : d->base_len;
+        if (to > from || inserted > 0)
+        {
+            if (all_n == all_cap)
+            {
+                const ropez_size cap = all_cap > 0 ? all_cap * 2u : 16u;
+                ropez__replacement * const grown = (ropez__replacement *)mems_allocator_realloc(
+                    d->allocator, all, MEMS_ALIGNOF(ropez__replacement), cap * sizeof(ropez__replacement)
+                );
+                if (grown == NULL)
+                {
+                    r = ropez_alloc;
+                    break;
+                }
+                all = grown;
+                all_cap = cap;
+            }
+            all[all_n++] = (ropez__replacement){ from, to, inserted };
+        }
+        inserted = 0;
+        if (el == NULL) break;
+        from = el->end;
+    }
+    for (ropez_size i = all_n; i > 0 && r == ropez_ok; i--) r = ropez__spans_replace(pool, &now, all[i - 1u], &l);
+    if (all != NULL) mems_allocator_free(d->allocator, all);
+    if (l.spans != NULL) mems_allocator_free(d->allocator, l.spans);
+    if (l.indices != NULL) mems_allocator_free(d->allocator, l.indices);
+    if (r != ropez_ok)
+    {
+        ropez_spans_release(pool, now);
+        return r;
+    }
+    *out = now;
+    return ropez_ok;
+}
+
+void ropez_delta_lines(
+    const ropez_delta * const d, const ropez_rope old_text, const ropez_rope new_text, ropez_size * const first, ropez_size * const old_lines,
+    ropez_size * const new_lines
+)
+{
+    // the first and last old bytes not copied in place
+    ropez_size lo = d->base_len, hi = 0, from = 0;
+    ropez_bool any = false;
+    for (ropez_size i = 0; i <= d->n; i++)
+    {
+        const ropez_delta_el * const el = i < d->n ? &d->els[i] : NULL;
+        if (el != NULL && el->is_insert)
+        {
+            any = true;
+            if (from < lo) lo = from;
+            if (from > hi) hi = from;
+            continue;
+        }
+        const ropez_size to = el != NULL ? el->start : d->base_len;
+        if (to > from)
+        {
+            any = true;
+            if (from < lo) lo = from;
+            if (to > hi) hi = to;
+        }
+        if (el == NULL) break;
+        from = el->end;
+    }
+    if (!any)
+    {
+        *first = 0;
+        *old_lines = 0;
+        *new_lines = 0;
+        return;
+    }
+    const ropez_size line = ropez_line_of(old_text, lo);
+    *first = line;
+    *old_lines = ropez_line_of(old_text, hi) - line + 1u;
+    *new_lines = ropez_line_of(new_text, ropez_delta_map(d, hi, ropez_bias_after)) - line + 1u;
 }
 
 /* ---- checks ---- */

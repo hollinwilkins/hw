@@ -715,6 +715,162 @@ static void test_transform(void)
     TEST_ASSERT_EQUAL_UINT64(0, ropez_pool_nodes_used(pool));
 }
 
+/* ---- spans ---- */
+
+static ropez_spans_pool * spans_pool;
+
+static int span_order(const void * const a, const void * const b)
+{
+    const ropez_span * const x = a;
+    const ropez_span * const y = b;
+    if (x->start != y->start) return x->start < y->start ? -1 : 1;
+    return x->id < y->id ? -1 : x->id > y->id ? 1 : 0;
+}
+
+static void check_spans(const ropez_spans sp, const ropez_span * const want, const size_t n)
+{
+    TEST_ASSERT_TRUE(ropez__spans_tree_check(sp.tree));
+    TEST_ASSERT_EQUAL_UINT64(n, ropez_spans_count(sp));
+    for (size_t i = 0; i < n; i++)
+    {
+        ropez_span got;
+        TEST_ASSERT_TRUE(ropez_spans_get(sp, i, &got));
+        TEST_ASSERT_EQUAL_UINT64(want[i].start, got.start);
+        TEST_ASSERT_EQUAL_UINT64(want[i].end, got.end);
+        TEST_ASSERT_EQUAL_UINT64(want[i].id, got.id);
+    }
+}
+
+typedef struct query_result
+{
+    size_t n;
+    ropez_span spans[4096];
+} query_result;
+
+static ropez_bool collect(void * const context, const ropez_size index, const ropez_span * const span)
+{
+    (void)index;
+    query_result * const q = context;
+    q->spans[q->n++] = *span;
+    return true;
+}
+
+// built, read back, queried, inserted into and removed from, against a list
+static void test_spans_basics(void)
+{
+    enum { N = 1500 };
+    ropez_span * const list = malloc(sizeof(ropez_span) * (N + 200));
+    size_t n = 0;
+    for (size_t i = 0; i < N; i++)
+    {
+        const size_t start = rng() % 20000;
+        list[n++] = (ropez_span){ start, start + (rng() % 4 == 0 ? 0 : rng() % 300), i };
+    }
+    qsort(list, n, sizeof(ropez_span), span_order);
+    ropez_spans sp;
+    TEST_ASSERT_EQUAL(ropez_ok, ropez_spans_from(spans_pool, list, n, &sp));
+    check_spans(sp, list, n);
+    static query_result q;
+    for (int k = 0; k < 200; k++)
+    {
+        const size_t a = rng() % 21000;
+        const size_t b = rng() % 3 == 0 ? a : a + rng() % 800;
+        q.n = 0;
+        ropez_spans_query(sp, a, b, collect, &q);
+        size_t want = 0;
+        for (size_t i = 0; i < n; i++)
+        {
+            if (!ropez__span_overlaps(&list[i], a, b)) continue;
+            TEST_ASSERT_TRUE(want < q.n);
+            TEST_ASSERT_EQUAL_UINT64(list[i].id, q.spans[want].id);
+            want++;
+        }
+        TEST_ASSERT_EQUAL_UINT64(want, q.n);
+    }
+    for (int k = 0; k < 200; k++)
+    {
+        ropez_spans next;
+        if (rng() % 2 && n > 0)
+        {
+            const size_t i = rng() % n;
+            TEST_ASSERT_EQUAL(ropez_ok, ropez_spans_remove(spans_pool, sp, i, &next));
+            memmove(&list[i], &list[i + 1], (n - i - 1) * sizeof(ropez_span));
+            n--;
+        }
+        else
+        {
+            const size_t start = rng() % 20000;
+            const ropez_span add = { start, start + rng() % 50, 100000 + (uint64_t)k };
+            TEST_ASSERT_EQUAL(ropez_ok, ropez_spans_insert(spans_pool, sp, add, &next));
+            size_t i = 0;
+            while (i < n && list[i].start <= start) i++;
+            memmove(&list[i + 1], &list[i], (n - i) * sizeof(ropez_span));
+            list[i] = add;
+            n++;
+        }
+        ropez_spans_release(spans_pool, sp);
+        sp = next;
+    }
+    check_spans(sp, list, n);
+    ropez_spans_release(spans_pool, sp);
+    free(list);
+    TEST_ASSERT_EQUAL_UINT64(0, ropez__spans_tree_pool_nodes_used(spans_pool));
+}
+
+// moved through random edits, as each span mapped by ropez_delta_map (its
+// start past an insert at it, its end before one, an empty one past)
+static void test_spans_apply(void)
+{
+    for (int iter = 0; iter < 300; iter++)
+    {
+        model m = { malloc(4096), 0 };
+        m.len = random_text(m.bytes, 200 + rng() % 2500);
+        size_t n = 0;
+        ropez_span list[400];
+        const size_t count = rng() % 300;
+        for (size_t i = 0; i < count; i++)
+        {
+            const size_t a = floor_cp(&m, rng() % (m.len + 1));
+            const size_t b = rng() % 4 == 0 ? a : floor_cp(&m, a + rng() % 200 < m.len ? a + rng() % 200 : m.len);
+            list[n++] = (ropez_span){ a, b < a ? a : b, i };
+        }
+        qsort(list, n, sizeof(ropez_span), span_order);
+        ropez_spans sp;
+        TEST_ASSERT_EQUAL(ropez_ok, ropez_spans_from(spans_pool, list, n, &sp));
+        replacement reps[4];
+        const int nr = random_replacements(&m, reps);
+        ropez_delta d;
+        make_delta(reps, nr, m.len, &d);
+        ropez_spans moved;
+        TEST_ASSERT_EQUAL(ropez_ok, ropez_spans_apply(spans_pool, sp, &d, &moved));
+        ropez_span want[400];
+        for (size_t i = 0; i < n; i++)
+        {
+            want[i] = list[i];
+            want[i].start = ropez_delta_map(&d, list[i].start, ropez_bias_after);
+            want[i].end = list[i].end == list[i].start ? want[i].start : ropez_delta_map(&d, list[i].end, ropez_bias_before);
+            if (want[i].end < want[i].start) want[i].end = want[i].start;
+        }
+        check_spans(moved, want, n);
+        // the lines it changed, against the line counts
+        ropez_rope base, next;
+        TEST_ASSERT_EQUAL(ropez_ok, ropez_from_utf8(pool, m.bytes, m.len, &base));
+        TEST_ASSERT_EQUAL(ropez_ok, ropez_apply(pool, base, &d, &next));
+        size_t first, old_lines, new_lines;
+        ropez_delta_lines(&d, base, next, &first, &old_lines, &new_lines);
+        TEST_ASSERT_EQUAL_UINT64(ropez_line_count(base) - old_lines, ropez_line_count(next) - new_lines);
+        TEST_ASSERT_TRUE(first + old_lines <= ropez_line_count(base));
+        ropez_release(pool, next);
+        ropez_release(pool, base);
+        ropez_spans_release(spans_pool, moved);
+        ropez_spans_release(spans_pool, sp);
+        ropez_delta_deinit(pool, &d);
+        free(m.bytes);
+    }
+    TEST_ASSERT_EQUAL_UINT64(0, ropez__spans_tree_pool_nodes_used(spans_pool));
+    TEST_ASSERT_EQUAL_UINT64(0, ropez_pool_nodes_used(pool));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -728,6 +884,10 @@ int main(void)
     RUN_TEST(test_fixed_pool);
     RUN_TEST(test_deltas);
     RUN_TEST(test_transform);
+    TEST_ASSERT_EQUAL(ropez_ok, ropez_spans_pool_init_alloc(&spans_pool, &mems_system_allocator));
+    RUN_TEST(test_spans_basics);
+    RUN_TEST(test_spans_apply);
+    ropez_spans_pool_deinit_alloc(spans_pool, &mems_system_allocator);
     RUN_TEST(test_timing);
     ropez_pool_deinit_alloc(pool, &mems_system_allocator);
     return UNITY_END();

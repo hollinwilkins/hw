@@ -2418,6 +2418,744 @@ HWDS_EXPORT void HWDS_NAME_(deinit_alloc)(
 #undef HWDS_HM_DECLARATION
 #undef HWDS_HM_IMPLEMENTATION
 
+#ifdef HWDS_BTREE_DECLARATION
+
+/*
+    A persistent B-tree of items with a summary in every node (xi-editor's
+    rope tree, generalized): leaves of HWDS_BTREE_LEAF_ITEMS items (at least
+    half full), nodes of 4 to 8 children. Nodes are reference counted, so an
+    edit makes a new tree sharing what it didn't change, and keeping an old
+    one (a snapshot) costs a retain. Each node caches the summary of its items
+    (HWDS_SUMMARY_OF each, combined in order by HWDS_SUMMARY_COMBINE, which
+    may be non-commutative), so a prefix's summary, or the first item where a
+    monotonic condition on the running summary holds, is found in O(log n).
+
+    Configure:
+        HWDS_NAME, HWDS_ITEM
+        HWDS_SUMMARY                     the summary type
+        HWDS_SUMMARY_IDENTITY()          the empty summary
+        HWDS_SUMMARY_OF(item)            an item's (item: const HWDS_ITEM *)
+        HWDS_SUMMARY_COMBINE(a, b)       a then b
+        HWDS_BTREE_LEAF_ITEMS            items a leaf (default 32)
+
+    Nodes come from a NAME_pool: a buffer the caller sizes, or grown from a
+    mems_allocator. An operation reserves the most nodes it can make first;
+    if the pool can't supply them it returns hwds_alloc and changes nothing.
+    Functions borrow their input trees; an `out` tree is a new reference,
+    released with NAME_release.
+*/
+
+#ifndef HWDS_BTREE_LEAF_ITEMS
+#   define HWDS_BTREE_LEAF_ITEMS 32
+#endif
+
+typedef struct HWDS_NAME_(node) HWDS_NAME_(node);
+typedef struct HWDS_NAME_(pool) HWDS_NAME_(pool);
+
+typedef struct HWDS_NAME
+{
+    HWDS_NAME_(node) * root;
+} HWDS_NAME;
+
+// whether the target is within the items summarized by `with` (everything
+// before and including the candidate): false then true as items are added
+typedef hwds_bool (*HWDS_NAME_(predicate))(void * context, const HWDS_SUMMARY * with);
+
+HWDS_EXPORT hwds_result HWDS_NAME_(pool_init)(
+    HWDS_NAME_(pool) ** pool, hwds_size max_nodes, hwds_size buffer_len, void * buffer, hwds_size * required_size
+);
+HWDS_EXPORT hwds_size HWDS_NAME_(pool_nodes_used)(const HWDS_NAME_(pool) * pool);
+
+HWDS_EXPORT hwds_result HWDS_NAME_(from_items)(HWDS_NAME_(pool) * pool, const HWDS_ITEM * items, hwds_size n, HWDS_NAME * out);
+HWDS_EXPORT HWDS_NAME HWDS_NAME_(retain)(HWDS_NAME tree);
+HWDS_EXPORT void HWDS_NAME_(release)(HWDS_NAME_(pool) * pool, HWDS_NAME tree);
+
+HWDS_EXPORT hwds_size HWDS_NAME_(count)(HWDS_NAME tree);
+HWDS_EXPORT HWDS_SUMMARY HWDS_NAME_(summary)(HWDS_NAME tree);
+// item i (NULL past the end)
+HWDS_EXPORT const HWDS_ITEM * HWDS_NAME_(get)(HWDS_NAME tree, hwds_size i);
+// the summary of items [0, i)
+HWDS_EXPORT HWDS_SUMMARY HWDS_NAME_(prefix)(HWDS_NAME tree, hwds_size i);
+// the first item where predicate holds over everything up to and including
+// it (count when none); before: the summary of the items before it
+HWDS_EXPORT hwds_size HWDS_NAME_(find)(HWDS_NAME tree, HWDS_NAME_(predicate) predicate, void * context, HWDS_SUMMARY * before);
+
+// items [i, j)
+HWDS_EXPORT hwds_result HWDS_NAME_(slice)(HWDS_NAME_(pool) * pool, HWDS_NAME tree, hwds_size i, hwds_size j, HWDS_NAME * out);
+HWDS_EXPORT hwds_result HWDS_NAME_(concat)(HWDS_NAME_(pool) * pool, HWDS_NAME a, HWDS_NAME b, HWDS_NAME * out);
+// items [i, j) replaced by `with`'s, or by n items
+HWDS_EXPORT hwds_result HWDS_NAME_(replace)(HWDS_NAME_(pool) * pool, HWDS_NAME tree, hwds_size i, hwds_size j, HWDS_NAME with, HWDS_NAME * out);
+HWDS_EXPORT hwds_result HWDS_NAME_(replace_items)(
+    HWDS_NAME_(pool) * pool, HWDS_NAME tree, hwds_size i, hwds_size j, const HWDS_ITEM * items, hwds_size n, HWDS_NAME * out
+);
+
+// whether the tree keeps its invariants (sizes, heights; for tests)
+HWDS_EXPORT hwds_bool HWDS_NAME_(check)(HWDS_NAME tree);
+
+#ifdef HWDS_MEMS_ENABLED
+HWDS_EXPORT hwds_result HWDS_NAME_(pool_init_alloc)(HWDS_NAME_(pool) ** pool, const mems_allocator * allocator);
+HWDS_EXPORT void HWDS_NAME_(pool_deinit_alloc)(HWDS_NAME_(pool) * pool, const mems_allocator * allocator);
+#endif
+
+#endif // HWDS_BTREE_DECLARATION
+
+#ifdef HWDS_BTREE_IMPLEMENTATION
+
+#ifndef HWDS_BTREE_LEAF_ITEMS
+#   define HWDS_BTREE_LEAF_ITEMS 32
+#endif
+#define HWDS__BT_MIN_LEAF (HWDS_BTREE_LEAF_ITEMS / 2)
+#define HWDS__BT_MIN_CHILDREN 4u
+#define HWDS__BT_MAX_CHILDREN 8u
+#define HWDS__BT_MAX_HEIGHT 40u
+#define HWDS__BT_CHUNK 32u
+
+struct HWDS_NAME_(node)
+{
+    hwds_u32 refs;
+    // 0: a leaf
+    hwds_u32 height;
+    // items, or children
+    hwds_u32 n;
+    // the items under it
+    hwds_size count;
+    HWDS_SUMMARY summary;
+    union
+    {
+        HWDS_ITEM items[HWDS_BTREE_LEAF_ITEMS];
+        HWDS_NAME_(node) * children[HWDS__BT_MAX_CHILDREN];
+    } u;
+};
+
+typedef struct HWDS_NAME_(_free)
+{
+    struct HWDS_NAME_(_free) * next;
+} HWDS_NAME_(_free);
+
+struct HWDS_NAME_(pool)
+{
+    HWDS_NAME_(_free) * free;
+    hwds_size free_n;
+    hwds_size used;
+    // the most in use at once (for sizing pools)
+    hwds_size peak;
+#ifdef HWDS_MEMS_ENABLED
+    const mems_allocator * allocator;
+#endif
+    void * chunks;
+};
+
+HWDS_EXPORT hwds_result HWDS_NAME_(pool_init)(
+    HWDS_NAME_(pool) ** const pool, const hwds_size max_nodes, const hwds_size buffer_len, void * const buffer, hwds_size * const required_size
+)
+{
+    const hwds_size header = HWDS_ALIGN_FORWARD(sizeof(HWDS_NAME_(pool)), sizeof(void *) * 2u);
+    const hwds_size need = header + max_nodes * sizeof(HWDS_NAME_(node));
+    if (required_size != HWDS_NULL) *required_size = need;
+    if (buffer == HWDS_NULL) return hwds_ok;
+    if (pool == HWDS_NULL || buffer_len < need) return hwds_alloc;
+    HWDS_NAME_(pool) * const p = (HWDS_NAME_(pool) *)buffer;
+    HWDS_MEMSET(p, 0, sizeof(*p));
+    HWDS_NAME_(node) * const nodes = (HWDS_NAME_(node) *)((hwds_u8 *)buffer + header);
+    for (hwds_size i = max_nodes; i > 0; i--)
+    {
+        HWDS_NAME_(_free) * const f = (HWDS_NAME_(_free) *)&nodes[i - 1u];
+        f->next = p->free;
+        p->free = f;
+    }
+    p->free_n = max_nodes;
+    *pool = p;
+    return hwds_ok;
+}
+
+HWDS_EXPORT hwds_size HWDS_NAME_(pool_nodes_used)(const HWDS_NAME_(pool) * const pool)
+{
+    return pool != HWDS_NULL ? pool->used : 0u;
+}
+
+#ifdef HWDS_MEMS_ENABLED
+HWDS_EXPORT hwds_result HWDS_NAME_(pool_init_alloc)(HWDS_NAME_(pool) ** const pool, const mems_allocator * const allocator)
+{
+    if (pool == HWDS_NULL || allocator == HWDS_NULL) return hwds_error;
+    HWDS_NAME_(pool) * const p = (HWDS_NAME_(pool) *)mems_allocator_alloc(allocator, MEMS_ALIGNOF(HWDS_NAME_(pool)), sizeof(HWDS_NAME_(pool)));
+    if (p == HWDS_NULL) return hwds_alloc;
+    HWDS_MEMSET(p, 0, sizeof(*p));
+    p->allocator = allocator;
+    *pool = p;
+    return hwds_ok;
+}
+
+HWDS_EXPORT void HWDS_NAME_(pool_deinit_alloc)(HWDS_NAME_(pool) * const pool, const mems_allocator * const allocator)
+{
+    if (pool == HWDS_NULL) return;
+    void * c = pool->chunks;
+    while (c != HWDS_NULL)
+    {
+        void * const next = *(void **)c;
+        mems_allocator_free(allocator, c);
+        c = next;
+    }
+    mems_allocator_free(allocator, pool);
+}
+#endif
+
+static hwds_bool HWDS_NAME_(_reserve)(HWDS_NAME_(pool) * const pool, const hwds_size n)
+{
+    while (pool->free_n < n)
+    {
+#ifdef HWDS_MEMS_ENABLED
+        if (pool->allocator == HWDS_NULL) return hwds_false;
+        const hwds_size header = HWDS_ALIGN_FORWARD(sizeof(void *), MEMS_ALIGNOF(HWDS_NAME_(node)));
+        hwds_u8 * const block = (hwds_u8 *)mems_allocator_alloc(
+            pool->allocator, MEMS_ALIGNOF(HWDS_NAME_(node)), header + HWDS__BT_CHUNK * sizeof(HWDS_NAME_(node))
+        );
+        if (block == HWDS_NULL) return hwds_false;
+        *(void **)block = pool->chunks;
+        pool->chunks = block;
+        HWDS_NAME_(node) * const nodes = (HWDS_NAME_(node) *)(block + header);
+        for (hwds_size i = HWDS__BT_CHUNK; i > 0; i--)
+        {
+            HWDS_NAME_(_free) * const f = (HWDS_NAME_(_free) *)&nodes[i - 1u];
+            f->next = pool->free;
+            pool->free = f;
+        }
+        pool->free_n += HWDS__BT_CHUNK;
+#else
+        return hwds_false;
+#endif
+    }
+    return hwds_true;
+}
+
+static HWDS_NAME_(node) * HWDS_NAME_(_new)(HWDS_NAME_(pool) * const pool)
+{
+    if (pool->free == HWDS_NULL && !HWDS_NAME_(_reserve)(pool, 1u)) HWDS_ASSERT(!"hw_ds btree: the pool ran out inside an operation");
+    HWDS_NAME_(_free) * const f = pool->free;
+    pool->free = f->next;
+    pool->free_n--;
+    pool->used++;
+    if (pool->used > pool->peak) pool->peak = pool->used;
+    HWDS_NAME_(node) * const node = (HWDS_NAME_(node) *)f;
+    node->refs = 1u;
+    node->height = 0;
+    node->n = 0;
+    node->count = 0;
+    node->summary = HWDS_SUMMARY_IDENTITY();
+    return node;
+}
+
+static HWDS_NAME_(node) * HWDS_NAME_(_retain)(HWDS_NAME_(node) * const node)
+{
+    if (node != HWDS_NULL) node->refs++;
+    return node;
+}
+
+static void HWDS_NAME_(_release)(HWDS_NAME_(pool) * const pool, HWDS_NAME_(node) * const node)
+{
+    if (node == HWDS_NULL || --node->refs != 0u) return;
+    if (node->height > 0)
+    {
+        for (hwds_u32 i = 0; i < node->n; i++) HWDS_NAME_(_release)(pool, node->u.children[i]);
+    }
+    HWDS_NAME_(_free) * const f = (HWDS_NAME_(_free) *)node;
+    f->next = pool->free;
+    pool->free = f;
+    pool->free_n++;
+    pool->used--;
+}
+
+static void HWDS_NAME_(_leaf_sum)(HWDS_NAME_(node) * const leaf)
+{
+    HWDS_SUMMARY s = HWDS_SUMMARY_IDENTITY();
+    for (hwds_u32 i = 0; i < leaf->n; i++) s = HWDS_SUMMARY_COMBINE(s, HWDS_SUMMARY_OF(&leaf->u.items[i]));
+    leaf->summary = s;
+    leaf->count = leaf->n;
+}
+
+static HWDS_NAME_(node) * HWDS_NAME_(_leaf_new)(HWDS_NAME_(pool) * const pool, const HWDS_ITEM * const items, const hwds_size n)
+{
+    HWDS_NAME_(node) * const leaf = HWDS_NAME_(_new)(pool);
+    leaf->n = (hwds_u32)n;
+    if (n > 0) HWDS_MEMCPY(leaf->u.items, items, n * sizeof(HWDS_ITEM));
+    HWDS_NAME_(_leaf_sum)(leaf);
+    return leaf;
+}
+
+static HWDS_NAME_(node) * HWDS_NAME_(_from_nodes)(HWDS_NAME_(pool) * const pool, HWDS_NAME_(node) * const * const children, const hwds_u32 n)
+{
+    if (n == 1u) return children[0];
+    HWDS_NAME_(node) * const node = HWDS_NAME_(_new)(pool);
+    node->height = children[0]->height + 1u;
+    node->n = n;
+    for (hwds_u32 i = 0; i < n; i++)
+    {
+        node->u.children[i] = children[i];
+        node->summary = HWDS_SUMMARY_COMBINE(node->summary, children[i]->summary);
+        node->count += children[i]->count;
+    }
+    return node;
+}
+
+static hwds_bool HWDS_NAME_(_ok)(const HWDS_NAME_(node) * const node)
+{
+    return node->height == 0 ? node->n >= HWDS__BT_MIN_LEAF : node->n >= HWDS__BT_MIN_CHILDREN;
+}
+
+static HWDS_NAME_(node) * HWDS_NAME_(_make_mut)(HWDS_NAME_(pool) * const pool, HWDS_NAME_(node) * const node)
+{
+    if (node->refs == 1u) return node;
+    HWDS_NAME_(node) * copy;
+    if (node->height == 0) copy = HWDS_NAME_(_leaf_new)(pool, node->u.items, node->n);
+    else
+    {
+        copy = HWDS_NAME_(_new)(pool);
+        *copy = *node;
+        copy->refs = 1u;
+        for (hwds_u32 i = 0; i < node->n; i++) HWDS_NAME_(_retain)(node->u.children[i]);
+    }
+    HWDS_NAME_(_release)(pool, node);
+    return copy;
+}
+
+// leaf (owned, made unshared) with items appended; the leaf split off its end
+// when they don't fit (else NULL)
+static HWDS_NAME_(node) * HWDS_NAME_(_leaf_push)(HWDS_NAME_(pool) * const pool, HWDS_NAME_(node) ** const leaf, const HWDS_ITEM * const items, const hwds_size n)
+{
+    HWDS_NAME_(node) * const l = HWDS_NAME_(_make_mut)(pool, *leaf);
+    *leaf = l;
+    const hwds_size total = l->n + n;
+    if (total <= HWDS_BTREE_LEAF_ITEMS)
+    {
+        HWDS_MEMCPY(l->u.items + l->n, items, n * sizeof(HWDS_ITEM));
+        l->n = (hwds_u32)total;
+        HWDS_NAME_(_leaf_sum)(l);
+        return HWDS_NULL;
+    }
+    // (half each: both at least half full)
+    const hwds_size split = total / 2u;
+    HWDS_NAME_(node) * right;
+    if (split >= l->n)
+    {
+        HWDS_MEMCPY(l->u.items + l->n, items, (split - l->n) * sizeof(HWDS_ITEM));
+        right = HWDS_NAME_(_leaf_new)(pool, items + (split - l->n), total - split);
+    }
+    else
+    {
+        HWDS_ITEM tail[HWDS_BTREE_LEAF_ITEMS];
+        const hwds_size from_l = l->n - split;
+        HWDS_MEMCPY(tail, l->u.items + split, from_l * sizeof(HWDS_ITEM));
+        right = HWDS_NAME_(_leaf_new)(pool, tail, from_l);
+        HWDS_NAME_(node) * const more = right;
+        HWDS_NAME_(node) * extra = HWDS_NAME_(_leaf_push)(pool, &right, items, n);
+        (void)more;
+        HWDS_ASSERT(extra == HWDS_NULL);
+        (void)extra;
+    }
+    l->n = (hwds_u32)split;
+    HWDS_NAME_(_leaf_sum)(l);
+    return right;
+}
+
+static HWDS_NAME_(node) * HWDS_NAME_(_merge_nodes)(HWDS_NAME_(pool) * const pool, HWDS_NAME_(node) * const * const children, const hwds_u32 n)
+{
+    if (n <= HWDS__BT_MAX_CHILDREN) return HWDS_NAME_(_from_nodes)(pool, children, n);
+    const hwds_u32 split = n - HWDS__BT_MIN_CHILDREN < HWDS__BT_MAX_CHILDREN ? n - HWDS__BT_MIN_CHILDREN : HWDS__BT_MAX_CHILDREN;
+    HWDS_NAME_(node) * const both[2] = { HWDS_NAME_(_from_nodes)(pool, children, split), HWDS_NAME_(_from_nodes)(pool, children + split, n - split) };
+    return HWDS_NAME_(_from_nodes)(pool, both, 2u);
+}
+
+static HWDS_NAME_(node) * HWDS_NAME_(_concat)(HWDS_NAME_(pool) * const pool, HWDS_NAME_(node) * a, HWDS_NAME_(node) * const b)
+{
+    if (a == HWDS_NULL) return b;
+    if (b == HWDS_NULL) return a;
+    const hwds_u32 ha = a->height, hb = b->height;
+    HWDS_NAME_(node) * list[2u * HWDS__BT_MAX_CHILDREN];
+    hwds_u32 n = 0;
+    if (ha < hb)
+    {
+        if (ha + 1u == hb && HWDS_NAME_(_ok)(a))
+        {
+            list[n++] = a;
+            for (hwds_u32 i = 0; i < b->n; i++) list[n++] = HWDS_NAME_(_retain)(b->u.children[i]);
+            HWDS_NAME_(_release)(pool, b);
+            return HWDS_NAME_(_merge_nodes)(pool, list, n);
+        }
+        HWDS_NAME_(node) * const joined = HWDS_NAME_(_concat)(pool, a, HWDS_NAME_(_retain)(b->u.children[0]));
+        if (joined->height + 1u == hb) list[n++] = joined;
+        else
+        {
+            for (hwds_u32 i = 0; i < joined->n; i++) list[n++] = HWDS_NAME_(_retain)(joined->u.children[i]);
+            HWDS_NAME_(_release)(pool, joined);
+        }
+        for (hwds_u32 i = 1; i < b->n; i++) list[n++] = HWDS_NAME_(_retain)(b->u.children[i]);
+        HWDS_NAME_(_release)(pool, b);
+        return HWDS_NAME_(_merge_nodes)(pool, list, n);
+    }
+    if (ha == hb)
+    {
+        if (HWDS_NAME_(_ok)(a) && HWDS_NAME_(_ok)(b))
+        {
+            list[0] = a;
+            list[1] = b;
+            return HWDS_NAME_(_from_nodes)(pool, list, 2u);
+        }
+        if (ha == 0)
+        {
+            HWDS_NAME_(node) * const split = HWDS_NAME_(_leaf_push)(pool, &a, b->u.items, b->n);
+            HWDS_NAME_(_release)(pool, b);
+            if (split == HWDS_NULL) return a;
+            list[0] = a;
+            list[1] = split;
+            return HWDS_NAME_(_from_nodes)(pool, list, 2u);
+        }
+        for (hwds_u32 i = 0; i < a->n; i++) list[n++] = HWDS_NAME_(_retain)(a->u.children[i]);
+        for (hwds_u32 i = 0; i < b->n; i++) list[n++] = HWDS_NAME_(_retain)(b->u.children[i]);
+        HWDS_NAME_(_release)(pool, a);
+        HWDS_NAME_(_release)(pool, b);
+        return HWDS_NAME_(_merge_nodes)(pool, list, n);
+    }
+    if (hb + 1u == ha && HWDS_NAME_(_ok)(b))
+    {
+        for (hwds_u32 i = 0; i < a->n; i++) list[n++] = HWDS_NAME_(_retain)(a->u.children[i]);
+        list[n++] = b;
+        HWDS_NAME_(_release)(pool, a);
+        return HWDS_NAME_(_merge_nodes)(pool, list, n);
+    }
+    const hwds_u32 last = a->n - 1u;
+    HWDS_NAME_(node) * const joined = HWDS_NAME_(_concat)(pool, HWDS_NAME_(_retain)(a->u.children[last]), b);
+    for (hwds_u32 i = 0; i < last; i++) list[n++] = HWDS_NAME_(_retain)(a->u.children[i]);
+    if (joined->height + 1u == ha) list[n++] = joined;
+    else
+    {
+        for (hwds_u32 i = 0; i < joined->n; i++) list[n++] = HWDS_NAME_(_retain)(joined->u.children[i]);
+        HWDS_NAME_(_release)(pool, joined);
+    }
+    HWDS_NAME_(_release)(pool, a);
+    return HWDS_NAME_(_merge_nodes)(pool, list, n);
+}
+
+typedef struct HWDS_NAME_(_builder)
+{
+    HWDS_NAME_(pool) * pool;
+    HWDS_NAME_(node) * levels[HWDS__BT_MAX_HEIGHT + 1u][HWDS__BT_MAX_CHILDREN];
+    hwds_u32 counts[HWDS__BT_MAX_HEIGHT + 1u];
+    hwds_u32 depth;
+} HWDS_NAME_(_builder);
+
+static HWDS_NAME_(node) * HWDS_NAME_(_pop)(HWDS_NAME_(_builder) * const b)
+{
+    b->depth--;
+    return HWDS_NAME_(_from_nodes)(b->pool, b->levels[b->depth], b->counts[b->depth]);
+}
+
+static void HWDS_NAME_(_push)(HWDS_NAME_(_builder) * const b, HWDS_NAME_(node) * node)
+{
+    if (node == HWDS_NULL) return;
+    for (;;)
+    {
+        if (b->depth == 0 || b->levels[b->depth - 1u][0]->height > node->height)
+        {
+            b->levels[b->depth][0] = node;
+            b->counts[b->depth] = 1u;
+            b->depth++;
+            return;
+        }
+        if (b->levels[b->depth - 1u][0]->height < node->height)
+        {
+            node = HWDS_NAME_(_concat)(b->pool, HWDS_NAME_(_pop)(b), node);
+            continue;
+        }
+        HWDS_NAME_(node) ** const tos = b->levels[b->depth - 1u];
+        hwds_u32 * const count = &b->counts[b->depth - 1u];
+        HWDS_NAME_(node) ** const last = &tos[*count - 1u];
+        if (HWDS_NAME_(_ok)(*last) && HWDS_NAME_(_ok)(node)) tos[(*count)++] = node;
+        else if (node->height == 0)
+        {
+            HWDS_NAME_(node) * const split = HWDS_NAME_(_leaf_push)(b->pool, last, node->u.items, node->n);
+            HWDS_NAME_(_release)(b->pool, node);
+            if (split != HWDS_NULL) tos[(*count)++] = split;
+        }
+        else
+        {
+            HWDS_NAME_(node) * const prev = *last;
+            (*count)--;
+            HWDS_NAME_(node) * list[2u * HWDS__BT_MAX_CHILDREN];
+            hwds_u32 n = 0;
+            for (hwds_u32 i = 0; i < prev->n; i++) list[n++] = HWDS_NAME_(_retain)(prev->u.children[i]);
+            for (hwds_u32 i = 0; i < node->n; i++) list[n++] = HWDS_NAME_(_retain)(node->u.children[i]);
+            HWDS_NAME_(_release)(b->pool, prev);
+            HWDS_NAME_(_release)(b->pool, node);
+            if (n <= HWDS__BT_MAX_CHILDREN) tos[(*count)++] = HWDS_NAME_(_from_nodes)(b->pool, list, n);
+            else
+            {
+                const hwds_u32 split = n - HWDS__BT_MIN_CHILDREN < HWDS__BT_MAX_CHILDREN ? n - HWDS__BT_MIN_CHILDREN : HWDS__BT_MAX_CHILDREN;
+                tos[(*count)++] = HWDS_NAME_(_from_nodes)(b->pool, list, split);
+                tos[(*count)++] = HWDS_NAME_(_from_nodes)(b->pool, list + split, n - split);
+            }
+        }
+        if (*count < HWDS__BT_MAX_CHILDREN) return;
+        node = HWDS_NAME_(_pop)(b);
+    }
+}
+
+static void HWDS_NAME_(_push_items)(HWDS_NAME_(_builder) * const b, const HWDS_ITEM * items, hwds_size n)
+{
+    while (n > 0)
+    {
+        // (full leaves, the last at least half full where it can be)
+        hwds_size k = n <= HWDS_BTREE_LEAF_ITEMS ? n : (n < HWDS_BTREE_LEAF_ITEMS + HWDS__BT_MIN_LEAF ? n - HWDS__BT_MIN_LEAF : HWDS_BTREE_LEAF_ITEMS);
+        HWDS_NAME_(_push)(b, HWDS_NAME_(_leaf_new)(b->pool, items, k));
+        items += k;
+        n -= k;
+    }
+}
+
+static void HWDS_NAME_(_push_slice)(HWDS_NAME_(_builder) * const b, HWDS_NAME_(node) * const node, const hwds_size start, const hwds_size end)
+{
+    if (start >= end) return;
+    if (start == 0 && end == node->count)
+    {
+        HWDS_NAME_(_push)(b, HWDS_NAME_(_retain)(node));
+        return;
+    }
+    if (node->height == 0)
+    {
+        HWDS_NAME_(_push)(b, HWDS_NAME_(_leaf_new)(b->pool, node->u.items + start, end - start));
+        return;
+    }
+    hwds_size offset = 0;
+    for (hwds_u32 i = 0; i < node->n && offset < end; i++)
+    {
+        HWDS_NAME_(node) * const child = node->u.children[i];
+        const hwds_size len = child->count;
+        const hwds_size s = start > offset ? start - offset : 0u;
+        const hwds_size e = end - offset < len ? end - offset : len;
+        if (s < e) HWDS_NAME_(_push_slice)(b, child, s, e);
+        offset += len;
+    }
+}
+
+static HWDS_NAME_(node) * HWDS_NAME_(_build)(HWDS_NAME_(_builder) * const b)
+{
+    if (b->depth == 0) return HWDS_NULL;
+    HWDS_NAME_(node) * node = HWDS_NAME_(_pop)(b);
+    while (b->depth > 0) node = HWDS_NAME_(_concat)(b->pool, HWDS_NAME_(_pop)(b), node);
+    return node;
+}
+
+static hwds_u32 HWDS_NAME_(_height)(const HWDS_NAME_(node) * const node)
+{
+    return node != HWDS_NULL ? node->height : 0u;
+}
+
+// the most nodes an edit of trees of height h making n new items can make
+// at once (generous: as ropez's)
+static hwds_size HWDS_NAME_(_worst)(const hwds_u32 h, const hwds_size n)
+{
+    hwds_size leaves = n / HWDS__BT_MIN_LEAF + 1u, nodes = leaves + 2u;
+    hwds_u32 height = h;
+    while (leaves > 1u)
+    {
+        leaves = (leaves + 1u) / 2u;
+        nodes += leaves;
+        height++;
+    }
+    return nodes + 8u * ((hwds_size)height + 2u);
+}
+
+HWDS_EXPORT hwds_result HWDS_NAME_(from_items)(HWDS_NAME_(pool) * const pool, const HWDS_ITEM * const items, const hwds_size n, HWDS_NAME * const out)
+{
+    if (pool == HWDS_NULL || out == HWDS_NULL || (items == HWDS_NULL && n > 0)) return hwds_error;
+    if (!HWDS_NAME_(_reserve)(pool, HWDS_NAME_(_worst)(0, n))) return hwds_alloc;
+    HWDS_NAME_(_builder) b;
+    b.pool = pool;
+    b.depth = 0;
+    HWDS_NAME_(_push_items)(&b, items, n);
+    out->root = HWDS_NAME_(_build)(&b);
+    return hwds_ok;
+}
+
+HWDS_EXPORT HWDS_NAME HWDS_NAME_(retain)(const HWDS_NAME tree)
+{
+    HWDS_NAME_(_retain)(tree.root);
+    return tree;
+}
+
+HWDS_EXPORT void HWDS_NAME_(release)(HWDS_NAME_(pool) * const pool, const HWDS_NAME tree)
+{
+    if (pool != HWDS_NULL) HWDS_NAME_(_release)(pool, tree.root);
+}
+
+HWDS_EXPORT hwds_size HWDS_NAME_(count)(const HWDS_NAME tree)
+{
+    return tree.root != HWDS_NULL ? tree.root->count : 0u;
+}
+
+HWDS_EXPORT HWDS_SUMMARY HWDS_NAME_(summary)(const HWDS_NAME tree)
+{
+    if (tree.root == HWDS_NULL) return HWDS_SUMMARY_IDENTITY();
+    return tree.root->summary;
+}
+
+HWDS_EXPORT const HWDS_ITEM * HWDS_NAME_(get)(const HWDS_NAME tree, hwds_size i)
+{
+    const HWDS_NAME_(node) * node = tree.root;
+    if (node == HWDS_NULL || i >= node->count) return HWDS_NULL;
+    while (node->height > 0)
+    {
+        hwds_u32 k = 0;
+        for (; k + 1u < node->n && i >= node->u.children[k]->count; k++) i -= node->u.children[k]->count;
+        node = node->u.children[k];
+    }
+    return &node->u.items[i];
+}
+
+HWDS_EXPORT HWDS_SUMMARY HWDS_NAME_(prefix)(const HWDS_NAME tree, hwds_size i)
+{
+    HWDS_SUMMARY s = HWDS_SUMMARY_IDENTITY();
+    const HWDS_NAME_(node) * node = tree.root;
+    if (node == HWDS_NULL) return s;
+    if (i >= node->count) return node->summary;
+    while (node->height > 0)
+    {
+        hwds_u32 k = 0;
+        for (; k + 1u < node->n && i >= node->u.children[k]->count; k++)
+        {
+            i -= node->u.children[k]->count;
+            s = HWDS_SUMMARY_COMBINE(s, node->u.children[k]->summary);
+        }
+        node = node->u.children[k];
+    }
+    for (hwds_size k = 0; k < i; k++) s = HWDS_SUMMARY_COMBINE(s, HWDS_SUMMARY_OF(&node->u.items[k]));
+    return s;
+}
+
+HWDS_EXPORT hwds_size HWDS_NAME_(find)(const HWDS_NAME tree, const HWDS_NAME_(predicate) predicate, void * const context, HWDS_SUMMARY * const before)
+{
+    HWDS_SUMMARY s = HWDS_SUMMARY_IDENTITY();
+    hwds_size index = 0;
+    const HWDS_NAME_(node) * node = tree.root;
+    if (node == HWDS_NULL || !predicate(context, &node->summary))
+    {
+        if (before != HWDS_NULL) *before = node != HWDS_NULL ? node->summary : s;
+        return node != HWDS_NULL ? node->count : 0u;
+    }
+    while (node->height > 0)
+    {
+        hwds_u32 k = 0;
+        for (; k + 1u < node->n; k++)
+        {
+            const HWDS_SUMMARY with = HWDS_SUMMARY_COMBINE(s, node->u.children[k]->summary);
+            if (predicate(context, &with)) break;
+            s = with;
+            index += node->u.children[k]->count;
+        }
+        node = node->u.children[k];
+    }
+    for (hwds_u32 k = 0; k < node->n; k++)
+    {
+        const HWDS_SUMMARY with = HWDS_SUMMARY_COMBINE(s, HWDS_SUMMARY_OF(&node->u.items[k]));
+        if (predicate(context, &with)) break;
+        s = with;
+        index++;
+    }
+    if (before != HWDS_NULL) *before = s;
+    return index;
+}
+
+HWDS_EXPORT hwds_result HWDS_NAME_(slice)(HWDS_NAME_(pool) * const pool, const HWDS_NAME tree, hwds_size i, hwds_size j, HWDS_NAME * const out)
+{
+    if (pool == HWDS_NULL || out == HWDS_NULL) return hwds_error;
+    const hwds_size n = HWDS_NAME_(count)(tree);
+    if (j > n) j = n;
+    if (i > j) i = j;
+    if (!HWDS_NAME_(_reserve)(pool, HWDS_NAME_(_worst)(HWDS_NAME_(_height)(tree.root), 0))) return hwds_alloc;
+    HWDS_NAME_(_builder) b;
+    b.pool = pool;
+    b.depth = 0;
+    if (tree.root != HWDS_NULL) HWDS_NAME_(_push_slice)(&b, tree.root, i, j);
+    out->root = HWDS_NAME_(_build)(&b);
+    return hwds_ok;
+}
+
+HWDS_EXPORT hwds_result HWDS_NAME_(concat)(HWDS_NAME_(pool) * const pool, const HWDS_NAME a, const HWDS_NAME b, HWDS_NAME * const out)
+{
+    if (pool == HWDS_NULL || out == HWDS_NULL) return hwds_error;
+    const hwds_u32 h = HWDS_NAME_(_height)(a.root) > HWDS_NAME_(_height)(b.root) ? HWDS_NAME_(_height)(a.root) : HWDS_NAME_(_height)(b.root);
+    if (!HWDS_NAME_(_reserve)(pool, HWDS_NAME_(_worst)(h, 0))) return hwds_alloc;
+    out->root = HWDS_NAME_(_concat)(pool, HWDS_NAME_(_retain)(a.root), HWDS_NAME_(_retain)(b.root));
+    return hwds_ok;
+}
+
+static hwds_result HWDS_NAME_(_replace)(
+    HWDS_NAME_(pool) * const pool, const HWDS_NAME tree, hwds_size i, hwds_size j, const HWDS_NAME with, const HWDS_ITEM * const items,
+    const hwds_size n, HWDS_NAME * const out
+)
+{
+    if (pool == HWDS_NULL || out == HWDS_NULL || (items == HWDS_NULL && n > 0)) return hwds_error;
+    const hwds_size total = HWDS_NAME_(count)(tree);
+    if (j > total) j = total;
+    if (i > j) i = j;
+    const hwds_u32 h = HWDS_NAME_(_height)(tree.root) > HWDS_NAME_(_height)(with.root) ? HWDS_NAME_(_height)(tree.root) : HWDS_NAME_(_height)(with.root);
+    if (!HWDS_NAME_(_reserve)(pool, 2u * HWDS_NAME_(_worst)(h + 1u, n))) return hwds_alloc;
+    HWDS_NAME_(_builder) b;
+    b.pool = pool;
+    b.depth = 0;
+    if (tree.root != HWDS_NULL) HWDS_NAME_(_push_slice)(&b, tree.root, 0, i);
+    if (with.root != HWDS_NULL) HWDS_NAME_(_push)(&b, HWDS_NAME_(_retain)(with.root));
+    HWDS_NAME_(_push_items)(&b, items, n);
+    if (tree.root != HWDS_NULL) HWDS_NAME_(_push_slice)(&b, tree.root, j, total);
+    out->root = HWDS_NAME_(_build)(&b);
+    return hwds_ok;
+}
+
+HWDS_EXPORT hwds_result HWDS_NAME_(replace)(HWDS_NAME_(pool) * const pool, const HWDS_NAME tree, const hwds_size i, const hwds_size j, const HWDS_NAME with, HWDS_NAME * const out)
+{
+    return HWDS_NAME_(_replace)(pool, tree, i, j, with, HWDS_NULL, 0, out);
+}
+
+HWDS_EXPORT hwds_result HWDS_NAME_(replace_items)(
+    HWDS_NAME_(pool) * const pool, const HWDS_NAME tree, const hwds_size i, const hwds_size j, const HWDS_ITEM * const items, const hwds_size n,
+    HWDS_NAME * const out
+)
+{
+    const HWDS_NAME none = { HWDS_NULL };
+    return HWDS_NAME_(_replace)(pool, tree, i, j, none, items, n, out);
+}
+
+static hwds_bool HWDS_NAME_(_check)(const HWDS_NAME_(node) * const node, const hwds_bool root)
+{
+    if (node->height == 0)
+    {
+        if (node->n == 0 || node->n > HWDS_BTREE_LEAF_ITEMS || node->count != node->n) return hwds_false;
+        return root || node->n >= HWDS__BT_MIN_LEAF;
+    }
+    if (node->n < 2u || node->n > HWDS__BT_MAX_CHILDREN || (!root && node->n < HWDS__BT_MIN_CHILDREN)) return hwds_false;
+    hwds_size count = 0;
+    for (hwds_u32 i = 0; i < node->n; i++)
+    {
+        const HWDS_NAME_(node) * const child = node->u.children[i];
+        if (child == HWDS_NULL || child->height + 1u != node->height || child->refs == 0u) return hwds_false;
+        if (!HWDS_NAME_(_check)(child, hwds_false)) return hwds_false;
+        count += child->count;
+    }
+    return count == node->count;
+}
+
+HWDS_EXPORT hwds_bool HWDS_NAME_(check)(const HWDS_NAME tree)
+{
+    return tree.root == HWDS_NULL || HWDS_NAME_(_check)(tree.root, hwds_true);
+}
+
+#undef HWDS__BT_MIN_LEAF
+#undef HWDS__BT_MIN_CHILDREN
+#undef HWDS__BT_MAX_CHILDREN
+#undef HWDS__BT_MAX_HEIGHT
+#undef HWDS__BT_CHUNK
+
+#endif // HWDS_BTREE_IMPLEMENTATION
+
+
 #undef HWDS_HEAP_DECLARATION
 #undef HWDS_HEAP_IMPLEMENTATION
 
@@ -2429,6 +3167,14 @@ HWDS_EXPORT void HWDS_NAME_(deinit_alloc)(
 
 #undef HWDS_SLOT_MAP_DECLARATION
 #undef HWDS_SLOT_MAP_IMPLEMENTATION
+
+#undef HWDS_BTREE_DECLARATION
+#undef HWDS_BTREE_IMPLEMENTATION
+#undef HWDS_SUMMARY
+#undef HWDS_SUMMARY_IDENTITY
+#undef HWDS_SUMMARY_OF
+#undef HWDS_SUMMARY_COMBINE
+#undef HWDS_BTREE_LEAF_ITEMS
 
 
 #undef HWDS_NAME
