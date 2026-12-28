@@ -60,9 +60,9 @@ PREFIX SUM
         koi_result NAME_prefix_sum(inputs, reduced, monoids, n)
             launches the scan on the current koi context: monoids[i] is the
             combine of inputs [0, i), in order. reduced holds groups_n
-            monoids of scratch. Returns KOI_ERROR_LIMIT_EXCEEDED, launching
-            nothing, if groups_n exceeds KOI_ALGO_MAX_GROUPS, and otherwise
-            the first failing koi_launch's result.
+            monoids of scratch. Any n: past KOI_ALGO_MAX_GROUPS workgroups,
+            the launches are rows of them (koi_algo_grid_write). Returns the
+            first failing koi_launch's result.
         koi_result NAME_prefix_sum_indirect(inputs, reduced, monoids,
                                             capacity, count, dispatch)
             the same scan over the first min(*count, capacity) inputs, with
@@ -155,9 +155,8 @@ RADIX SORT
             in a buffer none of the other arguments are in): the items',
             and the scan of the 16 histograms a workgroup of them fills
             (histograms_count, one unsigned of scratch in a buffer none of
-            the others are in, its count). Returns KOI_ERROR_LIMIT_EXCEEDED,
-            launching nothing, when capacity needs more than
-            KOI_ALGO_MAX_GROUPS workgroups.
+            the others are in, its count). Any capacity: its launches are
+            rows of workgroups, as the scan's.
         unsigned NAME_radix_dispatch_n(void)
             the sort's dispatch slots (4)
         void NAME_radix_sort_sequential(items, scratch, n, key_bits, param)
@@ -223,6 +222,23 @@ COMPILING & LINKING
 __host__ __device__ static unsigned koi_algo_groups_for(const unsigned n, const unsigned workgroup_size)
 {
     return n / workgroup_size + (n % workgroup_size != 0u ? 1u : 0u);
+}
+
+// A dispatch of `groups` workgroups in rows of at most KOI_ALGO_MAX_GROUPS
+// (a launch's limit a dimension), so any count reaches: x the row, y the
+// rows (none for no workgroups). Its kernels number their workgroups with
+// koi_algo_workgroup_index; the last row's past `groups` do nothing.
+__host__ __device__ static void koi_algo_grid_write(const unsigned groups, unsigned * const dispatch)
+{
+    dispatch[0] = groups < KOI_ALGO_MAX_GROUPS ? groups : KOI_ALGO_MAX_GROUPS;
+    dispatch[1] = groups == 0u ? 0u : koi_algo_groups_for(groups, KOI_ALGO_MAX_GROUPS);
+    dispatch[2] = groups == 0u ? 0u : 1u;
+}
+
+// a workgroup's number in a koi_algo_grid_write dispatch
+__device__ static unsigned koi_algo_workgroup_index(void)
+{
+    return koi_workgroup_id.x + koi_workgroup_id.y * koi_num_workgroups.x;
 }
 
 #endif // KOI_ALGO_H
@@ -361,7 +377,8 @@ __device__ static void KOI_ALGO_NAME_(prefix_reduce_body)(
 )
 {
     const unsigned l = koi_local_index;
-    const unsigned i = koi_global_id.x;
+    const unsigned wg = koi_algo_workgroup_index();
+    const unsigned i = wg * KOI_ALGO_WORKGROUP_SIZE + l;
 
     sh[l] = i < n ? KOI_ALGO_FROM_INPUT(inputs[i], i) : KOI_ALGO_IDENTITY();
 
@@ -380,7 +397,8 @@ __device__ static void KOI_ALGO_NAME_(prefix_reduce_body)(
     }
 
     // invocation 0 wrote sh[0] at every step, so it reads its own write
-    if (l == 0u) reduced[koi_workgroup_id.x] = sh[0];
+    // (the grid's last row past the inputs writes nothing)
+    if (l == 0u && wg < koi_algo_groups_for(n, KOI_ALGO_WORKGROUP_SIZE)) reduced[wg] = sh[0];
 }
 
 __compute__ koi_workgroup_size(KOI_ALGO_WORKGROUP_SIZE, 1, 1)
@@ -442,17 +460,19 @@ __device__ static void KOI_ALGO_NAME_(prefix_scan_body)(
 )
 {
     const unsigned l = koi_local_index;
-    const unsigned i = koi_global_id.x;
+    const unsigned wg = koi_algo_workgroup_index();
+    const unsigned i = wg * KOI_ALGO_WORKGROUP_SIZE + l;
 
     KOI_ALGO_NAME_(prefix_workgroup_scan)(
         sh,
         i < n ? KOI_ALGO_FROM_INPUT(inputs[i], i) : KOI_ALGO_IDENTITY()
     );
 
-    KOI_ALGO_MONOID prefix = reduced[koi_workgroup_id.x];
+    if (i >= n) return;
+    KOI_ALGO_MONOID prefix = reduced[wg];
     if (l > 0u) prefix = KOI_ALGO_COMBINE(prefix, sh[l - 1u]);
 
-    if (i < n) monoids[i] = prefix;
+    monoids[i] = prefix;
 }
 
 __compute__ koi_workgroup_size(KOI_ALGO_WORKGROUP_SIZE, 1, 1)
@@ -524,9 +544,7 @@ __device__ static void KOI_ALGO_NAME_(prefix_write_dispatch)(const unsigned n, u
 {
     const unsigned groups = koi_algo_groups_for(n, KOI_ALGO_WORKGROUP_SIZE);
     const unsigned single = groups <= KOI_ALGO_SCAN_SINGLE_GROUPS ? 1u : 0u;
-    dispatch[at] = single != 0u ? 0u : groups;
-    dispatch[at + 1u] = 1u;
-    dispatch[at + 2u] = 1u;
+    koi_algo_grid_write(single != 0u ? 0u : groups, dispatch + at);
     dispatch[at + 3u] = 1u - single;
     dispatch[at + 4u] = 1u;
     dispatch[at + 5u] = 1u;
@@ -612,14 +630,15 @@ KOI_ALGO_EXPORT koi_result KOI_ALGO_NAME_(prefix_sum)(
     if (n == 0u) return KOI_SUCCESS;
 
     const unsigned groups_n = KOI_ALGO_NAME_(prefix_groups_n)(n);
-    if (groups_n > KOI_ALGO_MAX_GROUPS) return KOI_ERROR_LIMIT_EXCEEDED;
 
     if (groups_n <= KOI_ALGO_SCAN_SINGLE_GROUPS)
     {
         return KOI_ALGO_LAUNCH(KOI_ALGO_NAME_(prefix_scan_single), koi_dim3_make(1, 1, 1), inputs, monoids, n);
     }
 
-    const koi_dim3 groups = koi_dim3_make(groups_n, 1, 1);
+    unsigned grid[3];
+    koi_algo_grid_write(groups_n, grid);
+    const koi_dim3 groups = koi_dim3_make(grid[0], grid[1], grid[2]);
     koi_result result;
 
     result = KOI_ALGO_LAUNCH(KOI_ALGO_NAME_(prefix_reduce), groups, inputs, reduced, n);
@@ -641,7 +660,6 @@ KOI_ALGO_EXPORT koi_result KOI_ALGO_NAME_(prefix_sum_indirect)(
 )
 {
     if (capacity == 0u) return KOI_SUCCESS;
-    if (KOI_ALGO_NAME_(prefix_groups_n)(capacity) > KOI_ALGO_MAX_GROUPS) return KOI_ERROR_LIMIT_EXCEEDED;
 
     const koi_result result = KOI_ALGO_LAUNCH(
         KOI_ALGO_NAME_(prefix_setup), koi_dim3_make(1, 1, 1),
@@ -662,7 +680,6 @@ KOI_ALGO_EXPORT koi_result KOI_ALGO_NAME_(prefix_sum_indirect_dispatched)(
 )
 {
     if (capacity == 0u) return KOI_SUCCESS;
-    if (KOI_ALGO_NAME_(prefix_groups_n)(capacity) > KOI_ALGO_MAX_GROUPS) return KOI_ERROR_LIMIT_EXCEEDED;
 
     koi_result result = KOI_ALGO_LAUNCH_INDIRECT(
         KOI_ALGO_NAME_(prefix_reduce_indirect), dispatch,
@@ -793,7 +810,8 @@ void KOI_ALGO_NAME_(radix_histogram)(
     __workgroup__ _Atomic unsigned bins[KOI_ALGO_RADIX_BINS];
 
     const unsigned l = koi_local_index;
-    const unsigned i = koi_global_id.x;
+    const unsigned wg = koi_algo_workgroup_index();
+    const unsigned i = wg * KOI_ALGO_WORKGROUP_SIZE + l;
     const unsigned n = KOI_ALGO_NAME_(radix_count)(count, capacity);
     const unsigned groups_n = koi_algo_groups_for(n, KOI_ALGO_WORKGROUP_SIZE);
 
@@ -805,9 +823,10 @@ void KOI_ALGO_NAME_(radix_histogram)(
         atomic_fetch_add_explicit(&bins[digit], 1u, memory_order_relaxed);
     }
     koi_workgroup_barrier();
-    if (l < KOI_ALGO_RADIX_BINS)
+    // (the grid's last row past the items writes nothing)
+    if (l < KOI_ALGO_RADIX_BINS && wg < groups_n)
     {
-        histograms[l * groups_n + koi_workgroup_id.x] = atomic_load_explicit(&bins[l], memory_order_relaxed);
+        histograms[l * groups_n + wg] = atomic_load_explicit(&bins[l], memory_order_relaxed);
     }
 }
 
@@ -834,7 +853,8 @@ void KOI_ALGO_NAME_(radix_scatter)(
     __workgroup__ unsigned sh_start[KOI_ALGO_RADIX_BINS];
 
     const unsigned l = koi_local_index;
-    const unsigned base = koi_workgroup_id.x * KOI_ALGO_WORKGROUP_SIZE;
+    const unsigned wg = koi_algo_workgroup_index();
+    const unsigned base = wg * KOI_ALGO_WORKGROUP_SIZE;
     const unsigned n = KOI_ALGO_NAME_(radix_count)(count, capacity);
     const unsigned groups_n = koi_algo_groups_for(n, KOI_ALGO_WORKGROUP_SIZE);
 
@@ -873,7 +893,7 @@ void KOI_ALGO_NAME_(radix_scatter)(
 
     if (base + src < n)
     {
-        out[offsets[d * groups_n + koi_workgroup_id.x] + (l - sh_start[d])] = sh_item[src];
+        out[offsets[d * groups_n + wg] + (l - sh_start[d])] = sh_item[src];
     }
 }
 
@@ -889,9 +909,7 @@ void KOI_ALGO_NAME_(radix_setup)(
 )
 {
     const unsigned groups = koi_algo_groups_for(KOI_ALGO_NAME_(radix_count)(count, capacity), KOI_ALGO_WORKGROUP_SIZE);
-    dispatch[0] = groups;
-    dispatch[1] = 1u;
-    dispatch[2] = 1u;
+    koi_algo_grid_write(groups, dispatch);
     histograms_count[0] = groups * KOI_ALGO_RADIX_BINS;
     KOI_ALGO_RADIX_SCAN_(prefix_write_dispatch)(groups * KOI_ALGO_RADIX_BINS, dispatch, 3u);
 }
@@ -929,8 +947,6 @@ KOI_ALGO_EXPORT koi_result KOI_ALGO_NAME_(radix_sort)(
     *sorted = items;
     if (capacity == 0u || key_bits == 0u) return KOI_SUCCESS;
 
-    const unsigned groups_n = KOI_ALGO_NAME_(radix_groups_n)(capacity);
-    if (groups_n > KOI_ALGO_MAX_GROUPS) return KOI_ERROR_LIMIT_EXCEEDED;
     const unsigned histograms_n = KOI_ALGO_NAME_(radix_histograms_n)(capacity);
 
     koi_result result = KOI_ALGO_LAUNCH(
