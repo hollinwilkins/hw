@@ -1,5 +1,5 @@
 // Copyright (C) 2026 Hollin Wilkins
-// SPDX-License-Identifier: Zlib
+// SPDX-License-Identifier: MIT
 
 /* koi.c - the Koi runtime, for builds without koicc: compile this file
  * with any C11 compiler (clang, gcc, emcc) and link it into the program,

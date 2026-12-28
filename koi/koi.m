@@ -1,5 +1,5 @@
 // Copyright (C) 2026 Hollin Wilkins
-// SPDX-License-Identifier: Zlib
+// SPDX-License-Identifier: MIT
 
 /* koi.m - the Koi runtime on macOS, where the Metal backend is
  * Objective-C: compile this file with clang (without -fobjc-arc) and link
