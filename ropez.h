@@ -36,6 +36,11 @@ FEATURES
         and lines in O(log n); lines end at '\n' (so "\r\n" ends one line; a
         lone '\r' is an ordinary character), as xi's
     -   cursors: a rope's chunks in order, forward and backward
+    -   deltas (edits as a whole: apply, invert, compose, map, transform) and
+        spans kept in step with them
+    -   the engine (ROPEZ_ENGINE): xi's history of revisions, so edits made
+        against old revisions rebase onto the head, undo by groups, and
+        garbage collection
 
 LIMITS
     Text is UTF-8 and is not validated: invalid bytes are kept, and counted as
@@ -45,6 +50,7 @@ COMPILING & LINKING
     In one C file:
         #define ROPEZ_IMPLEMENTATION
         #include "ropez.h"
+    ROPEZ_ENGINE (defined before the first include) adds the engine.
     ROPEZ_STATIC makes every function static. hw_mems.h must be on the include
     path. ROPEZ_ATOMIC makes reference counts atomic (C11), for ropes shared
     between threads.
@@ -389,6 +395,121 @@ ROPEZ_EXPORT ropez_result ropez_spans_apply(ropez_spans_pool * pool, ropez_spans
 ROPEZ_EXPORT void ropez_delta_lines(
     const ropez_delta * delta, ropez_rope old_text, ropez_rope new_text, ropez_size * first, ropez_size * old_lines, ropez_size * new_lines
 );
+
+/* ---- the engine (ROPEZ_ENGINE) ---- */
+
+#ifdef ROPEZ_ENGINE
+
+// A text's history, as xi-editor's engine: every character ever inserted
+// stays in a "union string" (the text and its tombstones, the deleted text,
+// interleaved), and each revision records which characters it inserted and
+// deleted, as subsets of the union string at the time. So an edit made
+// against an old revision (a parse, a plugin, an agent's edit that took a
+// while) rebases onto the head, its inserts placed among those made since by
+// priority (higher goes later where both insert at one place, ties after),
+// its deletions taking only what its revision saw. Undo is a set of undo
+// groups: a group undone has its inserts hidden and its deletions not
+// counted, whatever came after it. Garbage collection makes groups
+// permanent, dropping the tombstones no undo can bring back.
+//
+// Single writer (phase 1): every edit goes through one engine.
+
+// a revision's id (the head's after each edit or undo)
+typedef uint64_t ropez_rev;
+
+// (a run of a subset: len characters, each in it count times)
+typedef struct ropez__segment
+{
+    ropez_size len;
+    ropez_size count;
+} ropez__segment;
+
+// (a multiset of a string's characters, as runs)
+typedef struct ropez__subset
+{
+    ropez__segment * segs;
+    ropez_size n;
+    ropez_size cap;
+} ropez__subset;
+
+// (undo groups, sorted)
+typedef struct ropez__groups
+{
+    ropez_u32 * v;
+    ropez_size n;
+    ropez_size cap;
+} ropez__groups;
+
+typedef struct ropez__revision
+{
+    ropez_rev id;
+    // the highest undo group up to this revision
+    ropez_u32 max_undo;
+    ropez_bool is_undo;
+    // an edit's
+    ropez_u32 priority;
+    ropez_u32 undo_group;
+    // an edit's: what it inserted (of the union after it) and deleted (of the
+    // union after its inserts); an undo's: the deletions it toggled, in
+    // deletes
+    ropez__subset inserts;
+    ropez__subset deletes;
+    // an undo's: the groups it toggled
+    ropez__groups toggled;
+} ropez__revision;
+
+typedef struct ropez_engine
+{
+    ropez_pool * pool;
+    const mems_allocator * allocator;
+    // the visible text, and the deleted text, in union order
+    ropez_rope text;
+    ropez_rope tombstones;
+    // of the union string: which characters are deleted (counted)
+    ropez__subset deletes_from_union;
+    ropez__groups undone;
+    ropez__revision * revs;
+    ropez_size revs_n;
+    ropez_size revs_cap;
+    ropez_rev next_id;
+} ropez_engine;
+
+// an engine over text (undo group 0, priority 0: an edit of its own when
+// text isn't empty); its lists grow from allocator, its ropes from pool
+ROPEZ_EXPORT ropez_result ropez_engine_init(ropez_engine * engine, ropez_pool * pool, const mems_allocator * allocator, ropez_rope text);
+ROPEZ_EXPORT void ropez_engine_deinit(ropez_engine * engine);
+
+// the text (borrowed: retain it to keep it past the next change)
+ROPEZ_EXPORT ropez_rope ropez_engine_head(const ropez_engine * engine);
+ROPEZ_EXPORT ropez_rev ropez_engine_head_rev(const ropez_engine * engine);
+// whether rev is still there (garbage collection drops revisions)
+ROPEZ_EXPORT ropez_bool ropez_engine_has_rev(const ropez_engine * engine, ropez_rev rev);
+// the highest undo group used
+ROPEZ_EXPORT ropez_u32 ropez_engine_max_undo_group(const ropez_engine * engine);
+
+// delta, made against revision base's text, rebased onto the head (ropez_error:
+// no such revision, or delta isn't of its text's length)
+ROPEZ_EXPORT ropez_result ropez_engine_edit(
+    ropez_engine * engine, ropez_rev base, const ropez_delta * delta, ropez_u32 undo_group, ropez_u32 priority
+);
+// the groups undone from now on are exactly groups (n of them): those newly
+// in it undone, those no longer in it redone
+ROPEZ_EXPORT ropez_result ropez_engine_undo(ropez_engine * engine, const ropez_u32 * groups, ropez_size n);
+// revision rev's text, as it was (a new reference)
+ROPEZ_EXPORT ropez_result ropez_engine_get_rev(const ropez_engine * engine, ropez_rev rev, ropez_rope * out);
+// the delta from revision rev's text to the head's, into out (made here with
+// the engine's allocator; deinit it, also after a failure)
+ROPEZ_EXPORT ropez_result ropez_engine_delta_since(const ropez_engine * engine, ropez_rev rev, ropez_delta * out);
+// groups (n) made permanent: what they deleted (or, undone, inserted) gone
+// from the tombstones, their revisions dropped (but the head, and those after
+// another group's edit whose inserts stay), and every undo's revision but the
+// head's dropped. Don't toggle them afterwards, nor edit against or get a
+// revision from before.
+ROPEZ_EXPORT ropez_result ropez_engine_gc(ropez_engine * engine, const ropez_u32 * groups, ropez_size n);
+// the tombstones' bytes (what garbage collection could free)
+ROPEZ_EXPORT ropez_size ropez_engine_tombstones_len(const ropez_engine * engine);
+
+#endif // ROPEZ_ENGINE
 
 /* ---- checks ---- */
 
@@ -2094,6 +2215,1111 @@ ROPEZ_EXPORT ropez_bool ropez_check(const ropez_rope rope)
 {
     return rope.root == NULL || ropez__check(rope.root, true);
 }
+
+/* ---- the engine ---- */
+
+#ifdef ROPEZ_ENGINE
+
+// (xi's multiset.rs, delta.rs's factor, synthesize and insert deltas, and
+// engine.rs, in C: subsets are runs, built by a builder whose failure sticks)
+
+enum
+{
+    ropez__match_zero = 0,
+    ropez__match_nonzero = 1,
+    ropez__match_all = 2,
+};
+
+static ropez_bool ropez__matches(const int m, const ropez__segment * const s)
+{
+    return m == ropez__match_all || (m == ropez__match_zero) == (s->count == 0);
+}
+
+typedef struct ropez__sb
+{
+    ropez__subset s;
+    ropez_size total;
+    const mems_allocator * allocator;
+    ropez_result result;
+} ropez__sb;
+
+static void ropez__sb_init(ropez__sb * const b, const mems_allocator * const allocator)
+{
+    b->s = (ropez__subset){ 0 };
+    b->total = 0;
+    b->allocator = allocator;
+    b->result = ropez_ok;
+}
+
+static void ropez__sb_push(ropez__sb * const b, const ropez_size len, const ropez_size count)
+{
+    if (len == 0 || b->result != ropez_ok) return;
+    b->total += len;
+    if (b->s.n > 0 && b->s.segs[b->s.n - 1u].count == count)
+    {
+        b->s.segs[b->s.n - 1u].len += len;
+        return;
+    }
+    if (b->s.n == b->s.cap)
+    {
+        const ropez_size cap = b->s.cap > 0 ? b->s.cap * 2u : 8u;
+        ropez__segment * const segs = (ropez__segment *)mems_allocator_realloc(
+            b->allocator, b->s.segs, MEMS_ALIGNOF(ropez__segment), cap * sizeof(ropez__segment)
+        );
+        if (segs == NULL)
+        {
+            b->result = ropez_alloc;
+            return;
+        }
+        b->s.segs = segs;
+        b->s.cap = cap;
+    }
+    b->s.segs[b->s.n++] = (ropez__segment){ len, count };
+}
+
+static void ropez__sb_add_range(ropez__sb * const b, const ropez_size begin, const ropez_size end, const ropez_size count)
+{
+    if (begin >= end) return;
+    ROPEZ_ASSERT(begin >= b->total);
+    if (begin > b->total) ropez__sb_push(b, begin - b->total, 0);
+    ropez__sb_push(b, end - begin, count);
+}
+
+static void ropez__sb_pad(ropez__sb * const b, const ropez_size len)
+{
+    if (len > b->total) ropez__sb_push(b, len - b->total, 0);
+}
+
+static void ropez__subset_free(const mems_allocator * const allocator, ropez__subset * const s)
+{
+    if (s->segs != NULL) mems_allocator_free(allocator, s->segs);
+    *s = (ropez__subset){ 0 };
+}
+
+// the built subset in place of *s (which is freed), or nothing changed
+static ropez_result ropez__sb_into(ropez__sb * const b, ropez__subset * const s)
+{
+    if (b->result != ropez_ok)
+    {
+        ropez__subset_free(b->allocator, &b->s);
+        return b->result;
+    }
+    ropez__subset_free(b->allocator, s);
+    *s = b->s;
+    return ropez_ok;
+}
+
+static ropez_size ropez__subset_count(const ropez__subset * const s, const int m)
+{
+    ropez_size n = 0;
+    for (ropez_size i = 0; i < s->n; i++)
+    {
+        if (ropez__matches(m, &s->segs[i])) n += s->segs[i].len;
+    }
+    return n;
+}
+
+static ropez_bool ropez__subset_is_empty(const ropez__subset * const s)
+{
+    return s->n == 0 || (s->n == 1u && s->segs[0].count == 0);
+}
+
+static ropez_result ropez__subset_copy(const mems_allocator * const allocator, const ropez__subset * const s, ropez__subset * const out)
+{
+    ropez__sb b;
+    ropez__sb_init(&b, allocator);
+    for (ropez_size i = 0; i < s->n; i++) ropez__sb_push(&b, s->segs[i].len, s->segs[i].count);
+    *out = (ropez__subset){ 0 };
+    return ropez__sb_into(&b, out);
+}
+
+// two subsets of one string, run by run
+typedef struct ropez__zip
+{
+    const ropez__subset * a;
+    const ropez__subset * b;
+    ropez_size ai;
+    ropez_size bi;
+    ropez_size a_end;
+    ropez_size b_end;
+    ropez_size consumed;
+} ropez__zip;
+
+static ropez__zip ropez__zip_init(const ropez__subset * const a, const ropez__subset * const b)
+{
+    return (ropez__zip){ a, b, 0, 0, 0, 0, 0 };
+}
+
+// (false at the end; a: the strings' lengths differ)
+static ropez_bool ropez__zip_next(ropez__zip * const z, ropez_size * const len, ropez_size * const a, ropez_size * const b, ropez_bool * const mismatch)
+{
+    const ropez_bool has_a = z->ai < z->a->n;
+    const ropez_bool has_b = z->bi < z->b->n;
+    if (!has_a || !has_b)
+    {
+        if (has_a != has_b) *mismatch = true;
+        return false;
+    }
+    const ropez__segment sa = z->a->segs[z->ai];
+    const ropez__segment sb = z->b->segs[z->bi];
+    const ropez_size ea = z->a_end + sa.len;
+    const ropez_size eb = z->b_end + sb.len;
+    if (ea <= eb)
+    {
+        z->a_end = ea;
+        z->ai++;
+    }
+    if (eb <= ea)
+    {
+        z->b_end = eb;
+        z->bi++;
+    }
+    const ropez_size end = ea < eb ? ea : eb;
+    *len = end - z->consumed;
+    z->consumed = end;
+    *a = sa.count;
+    *b = sb.count;
+    return true;
+}
+
+enum
+{
+    ropez__op_union = 0,
+    ropez__op_subtract = 1,
+    ropez__op_xor = 2,
+    // keeps s's runs where other's count is 0
+    ropez__op_shrink = 3,
+};
+
+// s op other, in place (both of one string)
+static ropez_result ropez__subset_zip_op(const mems_allocator * const allocator, ropez__subset * const s, const ropez__subset * const other, const int op)
+{
+    ropez__sb b;
+    ropez__sb_init(&b, allocator);
+    ropez__zip z = ropez__zip_init(s, other);
+    ropez_size len, ca, cb;
+    ropez_bool mismatch = false;
+    while (ropez__zip_next(&z, &len, &ca, &cb, &mismatch))
+    {
+        switch (op)
+        {
+        case ropez__op_union: ropez__sb_push(&b, len, ca + cb); break;
+        case ropez__op_subtract:
+            ROPEZ_ASSERT(ca >= cb);
+            ropez__sb_push(&b, len, ca >= cb ? ca - cb : 0);
+            break;
+        case ropez__op_xor: ropez__sb_push(&b, len, ca ^ cb); break;
+        default:
+            if (cb == 0) ropez__sb_push(&b, len, ca);
+            break;
+        }
+    }
+    ROPEZ_ASSERT(!mismatch);
+    if (mismatch && b.result == ropez_ok) b.result = ropez_error;
+    return ropez__sb_into(&b, s);
+}
+
+// s, of the string other's 0 runs are, moved to other's string: other's
+// characters left out of it (expand) or put in with their counts (union)
+static ropez_result ropez__subset_transform(const mems_allocator * const allocator, ropez__subset * const s, const ropez__subset * const other, const ropez_bool with)
+{
+    ropez__sb b;
+    ropez__sb_init(&b, allocator);
+    ropez_size i = 0;
+    ropez__segment cur = { 0, 0 };
+    ropez_bool mismatch = false;
+    for (ropez_size k = 0; k < other->n && !mismatch; k++)
+    {
+        const ropez__segment o = other->segs[k];
+        if (o.count > 0)
+        {
+            ropez__sb_push(&b, o.len, with ? o.count : 0);
+            continue;
+        }
+        ropez_size left = o.len;
+        while (left > 0)
+        {
+            if (cur.len == 0)
+            {
+                if (i == s->n)
+                {
+                    mismatch = true;
+                    break;
+                }
+                cur = s->segs[i++];
+            }
+            const ropez_size take = cur.len < left ? cur.len : left;
+            ropez__sb_push(&b, take, cur.count);
+            left -= take;
+            cur.len -= take;
+        }
+    }
+    if (cur.len != 0 || i != s->n) mismatch = true;
+    ROPEZ_ASSERT(!mismatch);
+    if (mismatch && b.result == ropez_ok) b.result = ropez_error;
+    return ropez__sb_into(&b, s);
+}
+
+static ropez_result ropez__subset_expand(const mems_allocator * const allocator, ropez__subset * const s, const ropez__subset * const other)
+{
+    return ropez__subset_transform(allocator, s, other, false);
+}
+
+static ropez_result ropez__subset_complement(const mems_allocator * const allocator, ropez__subset * const s)
+{
+    ropez__sb b;
+    ropez__sb_init(&b, allocator);
+    for (ropez_size i = 0; i < s->n; i++) ropez__sb_push(&b, s->segs[i].len, s->segs[i].count == 0 ? 1u : 0);
+    return ropez__sb_into(&b, s);
+}
+
+// a subset's runs matching m, as ranges
+typedef struct ropez__ranges
+{
+    const ropez__subset * s;
+    ropez_size i;
+    ropez_size consumed;
+    int m;
+} ropez__ranges;
+
+static ropez__ranges ropez__ranges_init(const ropez__subset * const s, const int m)
+{
+    return (ropez__ranges){ s, 0, 0, m };
+}
+
+static ropez_bool ropez__ranges_next(ropez__ranges * const r, ropez_size * const b, ropez_size * const e)
+{
+    while (r->i < r->s->n)
+    {
+        const ropez__segment * const seg = &r->s->segs[r->i++];
+        r->consumed += seg->len;
+        if (ropez__matches(r->m, seg))
+        {
+            *b = r->consumed - seg->len;
+            *e = r->consumed;
+            return true;
+        }
+    }
+    return false;
+}
+
+// a string's index -> its index among the characters matching m (in
+// non-decreasing order)
+typedef struct ropez__mapper
+{
+    ropez__ranges r;
+    ropez_size last;
+    ropez_size cur_b;
+    ropez_size cur_e;
+    ropez_size consumed;
+} ropez__mapper;
+
+static ropez__mapper ropez__mapper_init(const ropez__subset * const s, const int m)
+{
+    return (ropez__mapper){ ropez__ranges_init(s, m), 0, 0, 0, 0 };
+}
+
+static ropez_size ropez__map_index(ropez__mapper * const m, const ropez_size i)
+{
+    ROPEZ_ASSERT(i >= m->last);
+    m->last = i;
+    while (i >= m->cur_e)
+    {
+        m->consumed += m->cur_e - m->cur_b;
+        if (!ropez__ranges_next(&m->r, &m->cur_b, &m->cur_e))
+        {
+            m->cur_b = m->cur_e = (ropez_size)-1;
+            return m->consumed;
+        }
+    }
+    return i >= m->cur_b ? i - m->cur_b + m->consumed : m->consumed;
+}
+
+/* ---- deltas, as xi's engine takes them ---- */
+
+// d as an insert delta (its inserts, copying all the old text) and what it
+// deletes (of the old text)
+static ropez_result ropez__delta_factor(const mems_allocator * const allocator, const ropez_delta * const d, ropez_delta * const ins, ropez__subset * const dels)
+{
+    ropez_delta_init(ins, d->base_len, allocator);
+    ropez__sb b;
+    ropez__sb_init(&b, allocator);
+    ropez_result r = ropez_ok;
+    ropez_size b1 = 0, e1 = 0;
+    for (ropez_size i = 0; i < d->n && r == ropez_ok; i++)
+    {
+        const ropez_delta_el * const el = &d->els[i];
+        if (!el->is_insert)
+        {
+            ropez__sb_add_range(&b, e1, el->start, 1u);
+            e1 = el->end;
+            continue;
+        }
+        if (e1 > b1) r = ropez_delta_copy(ins, b1, e1);
+        b1 = e1;
+        if (r == ropez_ok) r = ropez_delta_insert(ins, el->insert);
+    }
+    if (r == ropez_ok && b1 < d->base_len) r = ropez_delta_copy(ins, b1, d->base_len);
+    ropez__sb_add_range(&b, e1, d->base_len, 1u);
+    ropez__sb_pad(&b, d->base_len);
+    *dels = (ropez__subset){ 0 };
+    const ropez_result rs = ropez__sb_into(&b, dels);
+    return r != ropez_ok ? r : rs;
+}
+
+// the delta from the text with from deleted to the text with to deleted
+// (both of one union string), taking what to keeps that from deletes out of
+// tombstones (from's deleted text)
+static ropez_result ropez__delta_synthesize(
+    ropez_pool * const pool, const mems_allocator * const allocator, const ropez_rope tombstones,
+    const ropez__subset * const from, const ropez__subset * const to, ropez_delta * const out
+)
+{
+    ropez_delta_init(out, ropez__subset_count(from, ropez__match_zero), allocator);
+    ropez_size x = 0, ib = 0, ie = 0, b, e;
+    ropez__ranges old = ropez__ranges_init(from, ropez__match_zero);
+    ropez_bool have_old = ropez__ranges_next(&old, &ib, &ie);
+    ropez__mapper m = ropez__mapper_init(from, ropez__match_nonzero);
+    ropez__ranges keep = ropez__ranges_init(to, ropez__match_zero);
+    ropez_result r = ropez_ok;
+    while (r == ropez_ok && ropez__ranges_next(&keep, &b, &e))
+    {
+        ropez_size beg = b;
+        while (r == ropez_ok && beg < e)
+        {
+            while (have_old && ie <= beg)
+            {
+                x += ie - ib;
+                have_old = ropez__ranges_next(&old, &ib, &ie);
+            }
+            if (have_old && ib <= beg)
+            {
+                const ropez_size end = e < ie ? e : ie;
+                r = ropez_delta_copy(out, beg + x - ib, end + x - ib);
+                beg = end;
+            }
+            else
+            {
+                ropez_size end = e;
+                if (have_old && ib < end) end = ib;
+                const ropez_size tb = ropez__map_index(&m, beg);
+                const ropez_size te = ropez__map_index(&m, end);
+                ropez_rope piece = { NULL };
+                r = ropez_slice(pool, tombstones, tb, te, &piece);
+                if (r == ropez_ok) r = ropez_delta_insert(out, piece);
+                ropez_release(pool, piece);
+                beg = end;
+            }
+        }
+    }
+    return r;
+}
+
+// an insert delta, of the string xform's 0 runs are, moved to xform's
+// string; where xform's characters and an insert are at one place, after
+// puts the insert after them
+static ropez_result ropez__insert_delta_expand(
+    const mems_allocator * const allocator, const ropez_delta * const d, const ropez__subset * const xform, const ropez_bool after, ropez_delta * const out
+)
+{
+    const ropez_size l = ropez__subset_count(xform, ropez__match_all);
+    ropez_delta_init(out, l, allocator);
+    ropez_size x = 0, y = 0, i = 0, b1 = 0, xb = 0, xe = 0;
+    ropez__ranges xr = ropez__ranges_init(xform, ropez__match_zero);
+    ropez_bool have = ropez__ranges_next(&xr, &xb, &xe);
+    ropez_result r = ropez_ok;
+    while (r == ropez_ok && (y < l || i < d->n))
+    {
+        const ropez_size next_beg = have ? xb : l;
+        if (after && y < next_beg) y = next_beg;
+        while (r == ropez_ok && i < d->n)
+        {
+            const ropez_delta_el * const el = &d->els[i];
+            if (el->is_insert)
+            {
+                if (y > b1) r = ropez_delta_copy(out, b1, y);
+                b1 = y;
+                if (r == ropez_ok) r = ropez_delta_insert(out, el->insert);
+                i++;
+                continue;
+            }
+            if (y >= next_beg)
+            {
+                ropez_size next_y = el->end + y - x;
+                if (have && xe < next_y) next_y = xe;
+                x += next_y - y;
+                y = next_y;
+                if (x == el->end) i++;
+                if (have && y == xe) have = ropez__ranges_next(&xr, &xb, &xe);
+            }
+            break;
+        }
+        if (!after && y < next_beg) y = next_beg;
+    }
+    if (r == ropez_ok && y > b1) r = ropez_delta_copy(out, b1, y);
+    return r;
+}
+
+// an insert delta, of xform's string, moved to the string of its 0 runs
+static ropez_result ropez__insert_delta_shrink(
+    const mems_allocator * const allocator, const ropez_delta * const d, const ropez__subset * const xform, ropez_delta * const out
+)
+{
+    ropez_delta_init(out, ropez__subset_count(xform, ropez__match_zero), allocator);
+    ropez__mapper m = ropez__mapper_init(xform, ropez__match_zero);
+    ropez_result r = ropez_ok;
+    for (ropez_size i = 0; i < d->n && r == ropez_ok; i++)
+    {
+        const ropez_delta_el * const el = &d->els[i];
+        if (el->is_insert) r = ropez_delta_insert(out, el->insert);
+        else
+        {
+            const ropez_size b = ropez__map_index(&m, el->start);
+            r = ropez_delta_copy(out, b, ropez__map_index(&m, el->end));
+        }
+    }
+    return r;
+}
+
+// the characters an insert delta inserts, of its new text
+static ropez_result ropez__insert_delta_inserted(const mems_allocator * const allocator, const ropez_delta * const d, ropez__subset * const out)
+{
+    ropez__sb b;
+    ropez__sb_init(&b, allocator);
+    for (ropez_size i = 0; i < d->n; i++)
+    {
+        const ropez_delta_el * const el = &d->els[i];
+        if (el->is_insert) ropez__sb_push(&b, ropez_len(el->insert), 1u);
+        else ropez__sb_push(&b, el->end - el->start, 0);
+    }
+    *out = (ropez__subset){ 0 };
+    return ropez__sb_into(&b, out);
+}
+
+// rope with s's characters deleted
+static ropez_result ropez__delete_from(
+    ropez_pool * const pool, const mems_allocator * const allocator, const ropez__subset * const s, const ropez_rope rope, ropez_rope * const out
+)
+{
+    ropez_delta d;
+    ropez_delta_init(&d, ropez__subset_count(s, ropez__match_all), allocator);
+    ropez__ranges keep = ropez__ranges_init(s, ropez__match_zero);
+    ropez_size b, e;
+    ropez_result r = ropez_ok;
+    while (r == ropez_ok && ropez__ranges_next(&keep, &b, &e)) r = ropez_delta_copy(&d, b, e);
+    if (r == ropez_ok) r = ropez_apply(pool, rope, &d, out);
+    ropez_delta_deinit(pool, &d);
+    return r;
+}
+
+// the tombstones for new deletions (of one union string), from old's
+static ropez_result ropez__shuffle_tombstones(
+    ropez_pool * const pool, const mems_allocator * const allocator, const ropez_rope text, const ropez_rope tombstones,
+    const ropez__subset * const old_dels, const ropez__subset * const new_dels, ropez_rope * const out
+)
+{
+    ropez__subset old_kept = { 0 }, new_kept = { 0 };
+    ropez_delta d;
+    ropez_delta_init(&d, 0, allocator);
+    ropez_result r = ropez__subset_copy(allocator, old_dels, &old_kept);
+    if (r == ropez_ok) r = ropez__subset_complement(allocator, &old_kept);
+    if (r == ropez_ok) r = ropez__subset_copy(allocator, new_dels, &new_kept);
+    if (r == ropez_ok) r = ropez__subset_complement(allocator, &new_kept);
+    if (r == ropez_ok) r = ropez__delta_synthesize(pool, allocator, text, &old_kept, &new_kept, &d);
+    if (r == ropez_ok) r = ropez_apply(pool, tombstones, &d, out);
+    ropez_delta_deinit(pool, &d);
+    ropez__subset_free(allocator, &old_kept);
+    ropez__subset_free(allocator, &new_kept);
+    return r;
+}
+
+// the text and tombstones for new deletions, from old's
+static ropez_result ropez__shuffle(
+    ropez_pool * const pool, const mems_allocator * const allocator, const ropez_rope text, const ropez_rope tombstones,
+    const ropez__subset * const old_dels, const ropez__subset * const new_dels, ropez_rope * const new_text, ropez_rope * const new_tombstones
+)
+{
+    ropez_delta d;
+    new_text->root = NULL;
+    new_tombstones->root = NULL;
+    ropez_result r = ropez__delta_synthesize(pool, allocator, tombstones, old_dels, new_dels, &d);
+    if (r == ropez_ok) r = ropez_apply(pool, text, &d, new_text);
+    ropez_delta_deinit(pool, &d);
+    if (r == ropez_ok) r = ropez__shuffle_tombstones(pool, allocator, text, tombstones, old_dels, new_dels, new_tombstones);
+    if (r != ropez_ok)
+    {
+        ropez_release(pool, *new_text);
+        new_text->root = NULL;
+    }
+    return r;
+}
+
+/* ---- undo groups ---- */
+
+static void ropez__groups_free(const mems_allocator * const allocator, ropez__groups * const g)
+{
+    if (g->v != NULL) mems_allocator_free(allocator, g->v);
+    *g = (ropez__groups){ 0 };
+}
+
+static ropez_bool ropez__groups_has(const ropez__groups * const g, const ropez_u32 x)
+{
+    ropez_size lo = 0, hi = g->n;
+    while (lo < hi)
+    {
+        const ropez_size mid = lo + (hi - lo) / 2u;
+        if (g->v[mid] < x) lo = mid + 1u;
+        else hi = mid;
+    }
+    return lo < g->n && g->v[lo] == x;
+}
+
+static ropez_result ropez__groups_push(const mems_allocator * const allocator, ropez__groups * const g, const ropez_u32 x)
+{
+    if (g->n == g->cap)
+    {
+        const ropez_size cap = g->cap > 0 ? g->cap * 2u : 8u;
+        ropez_u32 * const v = (ropez_u32 *)mems_allocator_realloc(allocator, g->v, MEMS_ALIGNOF(ropez_u32), cap * sizeof(ropez_u32));
+        if (v == NULL) return ropez_alloc;
+        g->v = v;
+        g->cap = cap;
+    }
+    g->v[g->n++] = x;
+    return ropez_ok;
+}
+
+// groups (n, any order) as a set
+static ropez_result ropez__groups_from(const mems_allocator * const allocator, const ropez_u32 * const groups, const ropez_size n, ropez__groups * const out)
+{
+    *out = (ropez__groups){ 0 };
+    for (ropez_size i = 0; i < n; i++)
+    {
+        // (insertion sort: undo sets are small)
+        const ropez_u32 x = groups[i];
+        if (ropez__groups_has(out, x)) continue;
+        const ropez_result r = ropez__groups_push(allocator, out, x);
+        if (r != ropez_ok)
+        {
+            ropez__groups_free(allocator, out);
+            return r;
+        }
+        ropez_size k = out->n - 1u;
+        while (k > 0 && out->v[k - 1u] > x)
+        {
+            out->v[k] = out->v[k - 1u];
+            k--;
+        }
+        out->v[k] = x;
+    }
+    return ropez_ok;
+}
+
+// a ^ b (keep_b: in either but not both), or a - b
+static ropez_result ropez__groups_op(const mems_allocator * const allocator, const ropez__groups * const a, const ropez__groups * const b, const ropez_bool keep_b, ropez__groups * const out)
+{
+    *out = (ropez__groups){ 0 };
+    ropez_size i = 0, k = 0;
+    ropez_result r = ropez_ok;
+    while (r == ropez_ok && (i < a->n || k < b->n))
+    {
+        if (k == b->n || (i < a->n && a->v[i] < b->v[k])) r = ropez__groups_push(allocator, out, a->v[i++]);
+        else if (i == a->n || b->v[k] < a->v[i])
+        {
+            if (keep_b) r = ropez__groups_push(allocator, out, b->v[k]);
+            k++;
+        }
+        else
+        {
+            i++;
+            k++;
+        }
+    }
+    if (r != ropez_ok) ropez__groups_free(allocator, out);
+    return r;
+}
+
+/* ---- revisions ---- */
+
+static void ropez__revision_free(const mems_allocator * const allocator, ropez__revision * const rev)
+{
+    ropez__subset_free(allocator, &rev->inserts);
+    ropez__subset_free(allocator, &rev->deletes);
+    ropez__groups_free(allocator, &rev->toggled);
+}
+
+static ropez_size ropez__engine_find(const ropez_engine * const e, const ropez_rev rev)
+{
+    ropez_size lo = 0, hi = e->revs_n;
+    while (lo < hi)
+    {
+        const ropez_size mid = lo + (hi - lo) / 2u;
+        if (e->revs[mid].id < rev) lo = mid + 1u;
+        else hi = mid;
+    }
+    return lo < e->revs_n && e->revs[lo].id == rev ? lo : (ropez_size)-1;
+}
+
+static ropez_result ropez__engine_reserve_rev(ropez_engine * const e)
+{
+    if (e->revs_n < e->revs_cap) return ropez_ok;
+    const ropez_size cap = e->revs_cap > 0 ? e->revs_cap * 2u : 16u;
+    ropez__revision * const revs = (ropez__revision *)mems_allocator_realloc(
+        e->allocator, e->revs, MEMS_ALIGNOF(ropez__revision), cap * sizeof(ropez__revision)
+    );
+    if (revs == NULL) return ropez_alloc;
+    e->revs = revs;
+    e->revs_cap = cap;
+    return ropez_ok;
+}
+
+// the deletions of the union string before revision ix (its own union),
+// undos after it undone too when invert
+static ropez_result ropez__deletes_before(const ropez_engine * const e, const ropez_size ix, const ropez_bool invert, ropez__subset * const out)
+{
+    const mems_allocator * const a = e->allocator;
+    ropez__groups undone = { 0 };
+    ropez_result r = ropez__subset_copy(a, &e->deletes_from_union, out);
+    if (r == ropez_ok && invert) r = ropez__groups_op(a, &e->undone, &(ropez__groups){ 0 }, true, &undone);
+    const ropez__groups * const g = invert ? &undone : &e->undone;
+    for (ropez_size k = e->revs_n; r == ropez_ok && k-- > ix;)
+    {
+        const ropez__revision * const rev = &e->revs[k];
+        if (!rev->is_undo)
+        {
+            if (!ropez__groups_has(g, rev->undo_group)) r = ropez__subset_zip_op(a, out, &rev->deletes, ropez__op_subtract);
+            if (r == ropez_ok) r = ropez__subset_zip_op(a, out, &rev->inserts, ropez__op_shrink);
+        }
+        else if (invert)
+        {
+            ropez__groups next;
+            r = ropez__groups_op(a, &undone, &rev->toggled, true, &next);
+            if (r == ropez_ok)
+            {
+                ropez__groups_free(a, &undone);
+                undone = next;
+                r = ropez__subset_zip_op(a, out, &rev->deletes, ropez__op_xor);
+            }
+        }
+    }
+    ropez__groups_free(a, &undone);
+    if (r != ropez_ok) ropez__subset_free(a, out);
+    return r;
+}
+
+// revision ix's deletions, of the current union string
+static ropez_result ropez__deletes_of_rev(const ropez_engine * const e, const ropez_size ix, ropez__subset * const out)
+{
+    ropez_result r = ropez__deletes_before(e, ix + 1u, true, out);
+    for (ropez_size k = ix + 1u; r == ropez_ok && k < e->revs_n; k++)
+    {
+        const ropez__revision * const rev = &e->revs[k];
+        if (!rev->is_undo && !ropez__subset_is_empty(&rev->inserts)) r = ropez__subset_transform(e->allocator, out, &rev->inserts, true);
+    }
+    if (r != ropez_ok) ropez__subset_free(e->allocator, out);
+    return r;
+}
+
+static ropez_result ropez__engine_push(ropez_engine * const e, ropez__revision rev)
+{
+    // (reserved before)
+    ROPEZ_ASSERT(e->revs_n < e->revs_cap);
+    rev.id = e->next_id++;
+    e->revs[e->revs_n++] = rev;
+    return ropez_ok;
+}
+
+ROPEZ_EXPORT ropez_result ropez_engine_init(ropez_engine * const e, ropez_pool * const pool, const mems_allocator * const allocator, const ropez_rope text)
+{
+    if (e == NULL || pool == NULL || allocator == NULL) return ropez_error;
+    *e = (ropez_engine){ 0 };
+    e->pool = pool;
+    e->allocator = allocator;
+    ropez_result r = ropez__engine_reserve_rev(e);
+    if (r != ropez_ok) return r;
+    // (the first revision: an undo of nothing, of an empty union)
+    ropez__engine_push(e, (ropez__revision){ .is_undo = true });
+    if (text.root != NULL)
+    {
+        ropez_delta d;
+        ropez_delta_init(&d, 0, allocator);
+        r = ropez_delta_insert(&d, text);
+        if (r == ropez_ok) r = ropez_engine_edit(e, 0, &d, 0, 0);
+        ropez_delta_deinit(pool, &d);
+        if (r != ropez_ok) ropez_engine_deinit(e);
+    }
+    return r;
+}
+
+ROPEZ_EXPORT void ropez_engine_deinit(ropez_engine * const e)
+{
+    if (e == NULL || e->allocator == NULL) return;
+    ropez_release(e->pool, e->text);
+    ropez_release(e->pool, e->tombstones);
+    ropez__subset_free(e->allocator, &e->deletes_from_union);
+    ropez__groups_free(e->allocator, &e->undone);
+    for (ropez_size i = 0; i < e->revs_n; i++) ropez__revision_free(e->allocator, &e->revs[i]);
+    if (e->revs != NULL) mems_allocator_free(e->allocator, e->revs);
+    *e = (ropez_engine){ 0 };
+}
+
+ROPEZ_EXPORT ropez_rope ropez_engine_head(const ropez_engine * const e)
+{
+    return e->text;
+}
+
+ROPEZ_EXPORT ropez_rev ropez_engine_head_rev(const ropez_engine * const e)
+{
+    return e->revs[e->revs_n - 1u].id;
+}
+
+ROPEZ_EXPORT ropez_bool ropez_engine_has_rev(const ropez_engine * const e, const ropez_rev rev)
+{
+    return ropez__engine_find(e, rev) != (ropez_size)-1;
+}
+
+ROPEZ_EXPORT ropez_u32 ropez_engine_max_undo_group(const ropez_engine * const e)
+{
+    return e->revs[e->revs_n - 1u].max_undo;
+}
+
+ROPEZ_EXPORT ropez_size ropez_engine_tombstones_len(const ropez_engine * const e)
+{
+    return ropez_len(e->tombstones);
+}
+
+ROPEZ_EXPORT ropez_result ropez_engine_edit(
+    ropez_engine * const e, const ropez_rev base, const ropez_delta * const delta, const ropez_u32 undo_group, const ropez_u32 priority
+)
+{
+    if (e == NULL || delta == NULL) return ropez_error;
+    const ropez_size ix = ropez__engine_find(e, base);
+    if (ix == (ropez_size)-1) return ropez_error;
+    ropez_result r = ropez__engine_reserve_rev(e);
+    if (r != ropez_ok) return r;
+    ropez_pool * const pool = e->pool;
+    const mems_allocator * const a = e->allocator;
+    ropez_delta ins, next, text_ins;
+    ropez_delta_init(&ins, 0, a);
+    ropez_delta_init(&next, 0, a);
+    ropez_delta_init(&text_ins, 0, a);
+    ropez__subset deletes = { 0 }, at_rev = { 0 }, inserts = { 0 }, rebased = { 0 }, new_dels = { 0 };
+    ropez_rope with_inserts = { NULL }, new_text = { NULL }, new_tombstones = { NULL };
+
+    r = ropez__delta_factor(a, delta, &ins, &deletes);
+    if (r == ropez_ok) r = ropez__deletes_before(e, ix + 1u, true, &at_rev);
+    if (r == ropez_ok && ins.base_len != ropez__subset_count(&at_rev, ropez__match_zero)) r = ropez_error;
+    // into the union string at the base revision, inserts after what it had
+    // deleted there
+    if (r == ropez_ok) r = ropez__insert_delta_expand(a, &ins, &at_rev, true, &next);
+    if (r == ropez_ok)
+    {
+        ropez_delta_deinit(pool, &ins);
+        ins = next;
+        ropez_delta_init(&next, 0, a);
+        r = ropez__subset_expand(a, &deletes, &at_rev);
+    }
+    // then past every revision since
+    for (ropez_size k = ix + 1u; r == ropez_ok && k < e->revs_n; k++)
+    {
+        const ropez__revision * const rev = &e->revs[k];
+        if (rev->is_undo || ropez__subset_is_empty(&rev->inserts)) continue;
+        r = ropez__insert_delta_expand(a, &ins, &rev->inserts, priority >= rev->priority, &next);
+        if (r == ropez_ok)
+        {
+            ropez_delta_deinit(pool, &ins);
+            ins = next;
+            ropez_delta_init(&next, 0, a);
+            r = ropez__subset_expand(a, &deletes, &rev->inserts);
+        }
+    }
+    if (r == ropez_ok) r = ropez__insert_delta_inserted(a, &ins, &inserts);
+    if (r == ropez_ok && !ropez__subset_is_empty(&inserts)) r = ropez__subset_expand(a, &deletes, &inserts);
+    if (r == ropez_ok) r = ropez__insert_delta_shrink(a, &ins, &e->deletes_from_union, &text_ins);
+    if (r == ropez_ok) r = ropez_apply(pool, e->text, &text_ins, &with_inserts);
+    if (r == ropez_ok) r = ropez__subset_copy(a, &e->deletes_from_union, &rebased);
+    if (r == ropez_ok) r = ropez__subset_expand(a, &rebased, &inserts);
+    if (r == ropez_ok) r = ropez__subset_copy(a, &rebased, &new_dels);
+    // (an undone group's inserts arrive deleted, its deletions not counted)
+    if (r == ropez_ok)
+    {
+        const ropez_bool undone = ropez__groups_has(&e->undone, undo_group);
+        r = ropez__subset_zip_op(a, &new_dels, undone ? &inserts : &deletes, ropez__op_union);
+    }
+    if (r == ropez_ok) r = ropez__shuffle(pool, a, with_inserts, e->tombstones, &rebased, &new_dels, &new_text, &new_tombstones);
+
+    ropez_delta_deinit(pool, &ins);
+    ropez_delta_deinit(pool, &next);
+    ropez_delta_deinit(pool, &text_ins);
+    ropez__subset_free(a, &at_rev);
+    ropez__subset_free(a, &rebased);
+    ropez_release(pool, with_inserts);
+    if (r != ropez_ok)
+    {
+        ropez__subset_free(a, &deletes);
+        ropez__subset_free(a, &inserts);
+        ropez__subset_free(a, &new_dels);
+        return r;
+    }
+    const ropez_u32 max_undo = e->revs[e->revs_n - 1u].max_undo;
+    ropez_release(pool, e->text);
+    ropez_release(pool, e->tombstones);
+    ropez__subset_free(a, &e->deletes_from_union);
+    e->text = new_text;
+    e->tombstones = new_tombstones;
+    e->deletes_from_union = new_dels;
+    return ropez__engine_push(e, (ropez__revision){
+        .max_undo = undo_group > max_undo ? undo_group : max_undo,
+        .priority = priority,
+        .undo_group = undo_group,
+        .inserts = inserts,
+        .deletes = deletes,
+    });
+}
+
+ROPEZ_EXPORT ropez_result ropez_engine_undo(ropez_engine * const e, const ropez_u32 * const groups, const ropez_size n)
+{
+    if (e == NULL || (groups == NULL && n > 0)) return ropez_error;
+    ropez_result r = ropez__engine_reserve_rev(e);
+    if (r != ropez_ok) return r;
+    ropez_pool * const pool = e->pool;
+    const mems_allocator * const a = e->allocator;
+    ropez__groups set = { 0 }, toggled = { 0 };
+    ropez__subset dels = { 0 }, bitxor = { 0 };
+    ropez_rope new_text = { NULL }, new_tombstones = { NULL };
+    r = ropez__groups_from(a, groups, n, &set);
+    if (r == ropez_ok) r = ropez__groups_op(a, &e->undone, &set, true, &toggled);
+    // the first revision a toggled group could be in
+    ropez_size first = e->revs_n;
+    if (r == ropez_ok && toggled.n > 0)
+    {
+        first = 0;
+        for (ropez_size k = e->revs_n; k-- > 0;)
+        {
+            if (e->revs[k].max_undo < toggled.v[0])
+            {
+                first = k + 1u;
+                break;
+            }
+        }
+    }
+    if (r == ropez_ok) r = ropez__deletes_before(e, first, false, &dels);
+    for (ropez_size k = first; r == ropez_ok && k < e->revs_n; k++)
+    {
+        const ropez__revision * const rev = &e->revs[k];
+        if (rev->is_undo) continue;
+        if (ropez__groups_has(&set, rev->undo_group))
+        {
+            if (!ropez__subset_is_empty(&rev->inserts)) r = ropez__subset_transform(a, &dels, &rev->inserts, true);
+        }
+        else
+        {
+            if (!ropez__subset_is_empty(&rev->inserts)) r = ropez__subset_expand(a, &dels, &rev->inserts);
+            if (r == ropez_ok && !ropez__subset_is_empty(&rev->deletes)) r = ropez__subset_zip_op(a, &dels, &rev->deletes, ropez__op_union);
+        }
+    }
+    if (r == ropez_ok) r = ropez__subset_copy(a, &e->deletes_from_union, &bitxor);
+    if (r == ropez_ok) r = ropez__subset_zip_op(a, &bitxor, &dels, ropez__op_xor);
+    if (r == ropez_ok) r = ropez__shuffle(pool, a, e->text, e->tombstones, &e->deletes_from_union, &dels, &new_text, &new_tombstones);
+    if (r != ropez_ok)
+    {
+        ropez__groups_free(a, &set);
+        ropez__groups_free(a, &toggled);
+        ropez__subset_free(a, &dels);
+        ropez__subset_free(a, &bitxor);
+        return r;
+    }
+    ropez_release(pool, e->text);
+    ropez_release(pool, e->tombstones);
+    ropez__subset_free(a, &e->deletes_from_union);
+    ropez__groups_free(a, &e->undone);
+    e->text = new_text;
+    e->tombstones = new_tombstones;
+    e->deletes_from_union = dels;
+    e->undone = set;
+    return ropez__engine_push(e, (ropez__revision){
+        .max_undo = e->revs[e->revs_n - 1u].max_undo,
+        .is_undo = true,
+        .deletes = bitxor,
+        .toggled = toggled,
+    });
+}
+
+ROPEZ_EXPORT ropez_result ropez_engine_get_rev(const ropez_engine * const e, const ropez_rev rev, ropez_rope * const out)
+{
+    if (e == NULL || out == NULL) return ropez_error;
+    const ropez_size ix = ropez__engine_find(e, rev);
+    if (ix == (ropez_size)-1) return ropez_error;
+    ropez__subset old = { 0 };
+    ropez_delta d;
+    ropez_delta_init(&d, 0, e->allocator);
+    ropez_result r = ropez__deletes_of_rev(e, ix, &old);
+    if (r == ropez_ok) r = ropez__delta_synthesize(e->pool, e->allocator, e->tombstones, &e->deletes_from_union, &old, &d);
+    if (r == ropez_ok) r = ropez_apply(e->pool, e->text, &d, out);
+    ropez_delta_deinit(e->pool, &d);
+    ropez__subset_free(e->allocator, &old);
+    return r;
+}
+
+ROPEZ_EXPORT ropez_result ropez_engine_delta_since(const ropez_engine * const e, const ropez_rev rev, ropez_delta * const out)
+{
+    if (e == NULL || out == NULL) return ropez_error;
+    ropez_delta_init(out, 0, e->allocator);
+    const ropez_size ix = ropez__engine_find(e, rev);
+    if (ix == (ropez_size)-1) return ropez_error;
+    ropez__subset old = { 0 };
+    ropez_rope old_tombstones = { NULL };
+    ropez_result r = ropez__deletes_of_rev(e, ix, &old);
+    if (r == ropez_ok) r = ropez__shuffle_tombstones(e->pool, e->allocator, e->text, e->tombstones, &e->deletes_from_union, &old, &old_tombstones);
+    if (r == ropez_ok) r = ropez__delta_synthesize(e->pool, e->allocator, old_tombstones, &old, &e->deletes_from_union, out);
+    ropez_release(e->pool, old_tombstones);
+    ropez__subset_free(e->allocator, &old);
+    return r;
+}
+
+ROPEZ_EXPORT ropez_result ropez_engine_gc(ropez_engine * const e, const ropez_u32 * const groups, const ropez_size n)
+{
+    if (e == NULL || (groups == NULL && n > 0)) return ropez_error;
+    ropez_pool * const pool = e->pool;
+    const mems_allocator * const a = e->allocator;
+    ropez__groups set = { 0 };
+    ropez__subset gc_dels = { 0 }, live = { 0 }, from_tombstones = { 0 }, dels = { 0 };
+    ropez_rope tombstones = { NULL };
+    ropez__revision * revs = NULL;
+    ropez_size revs_n = 0;
+    ropez_result r = ropez__groups_from(a, groups, n, &set);
+    // what the groups deleted (or, undone, inserted), of the union string
+    if (r == ropez_ok)
+    {
+        const ropez__revision * const first = &e->revs[0];
+        ropez__sb b;
+        ropez__sb_init(&b, a);
+        ropez__sb_pad(&b, first->is_undo ? ropez__subset_count(&first->deletes, ropez__match_all) : ropez__subset_count(&first->inserts, ropez__match_zero));
+        r = ropez__sb_into(&b, &gc_dels);
+    }
+    for (ropez_size k = 0; r == ropez_ok && k < e->revs_n; k++)
+    {
+        const ropez__revision * const rev = &e->revs[k];
+        if (rev->is_undo) continue;
+        const ropez_bool has_inserts = !ropez__subset_is_empty(&rev->inserts);
+        if (k + 1u < e->revs_n && ropez__groups_has(&set, rev->undo_group))
+        {
+            if (ropez__groups_has(&e->undone, rev->undo_group))
+            {
+                if (has_inserts) r = ropez__subset_transform(a, &gc_dels, &rev->inserts, true);
+            }
+            else
+            {
+                if (has_inserts) r = ropez__subset_expand(a, &gc_dels, &rev->inserts);
+                if (r == ropez_ok && !ropez__subset_is_empty(&rev->deletes)) r = ropez__subset_zip_op(a, &gc_dels, &rev->deletes, ropez__op_union);
+            }
+        }
+        else if (has_inserts) r = ropez__subset_expand(a, &gc_dels, &rev->inserts);
+    }
+    const ropez_bool collect = r == ropez_ok && !ropez__subset_is_empty(&gc_dels);
+    if (collect)
+    {
+        r = ropez__subset_copy(a, &e->deletes_from_union, &live);
+        if (r == ropez_ok) r = ropez__subset_complement(a, &live);
+        if (r == ropez_ok) r = ropez__subset_copy(a, &gc_dels, &from_tombstones);
+        if (r == ropez_ok) r = ropez__subset_zip_op(a, &from_tombstones, &live, ropez__op_shrink);
+        if (r == ropez_ok) r = ropez__delete_from(pool, a, &from_tombstones, e->tombstones, &tombstones);
+        if (r == ropez_ok) r = ropez__subset_copy(a, &e->deletes_from_union, &dels);
+        if (r == ropez_ok) r = ropez__subset_zip_op(a, &dels, &gc_dels, ropez__op_shrink);
+    }
+    // the revisions kept, from the head back, with gc_dels moved back past
+    // each. (A group's revision after a kept edit, whose inserts outlive the
+    // collection, is kept too: the kept revisions' strings are each the one
+    // before's with its inserts, so only those before every kept edit, or
+    // whose inserts all go, can go.)
+    ropez_size first_kept = e->revs_n;
+    for (ropez_size k = 0; k < e->revs_n; k++)
+    {
+        const ropez__revision * const rev = &e->revs[k];
+        if (!rev->is_undo && (k + 1u == e->revs_n || !ropez__groups_has(&set, rev->undo_group)))
+        {
+            first_kept = k;
+            break;
+        }
+    }
+    if (r == ropez_ok)
+    {
+        revs = (ropez__revision *)mems_allocator_alloc(a, MEMS_ALIGNOF(ropez__revision), e->revs_n * sizeof(ropez__revision));
+        if (revs == NULL) r = ropez_alloc;
+    }
+    for (ropez_size k = e->revs_n; r == ropez_ok && k-- > 0;)
+    {
+        const ropez__revision * const rev = &e->revs[k];
+        const ropez_bool head = k + 1u == e->revs_n;
+        const ropez_bool gc_dels_empty = ropez__subset_is_empty(&gc_dels);
+        if (rev->is_undo)
+        {
+            if (!head) continue;
+            ropez__revision kept = *rev;
+            kept.inserts = (ropez__subset){ 0 };
+            kept.deletes = (ropez__subset){ 0 };
+            kept.toggled = (ropez__groups){ 0 };
+            r = ropez__subset_copy(a, &rev->deletes, &kept.deletes);
+            if (r == ropez_ok && !gc_dels_empty) r = ropez__subset_zip_op(a, &kept.deletes, &gc_dels, ropez__op_shrink);
+            if (r == ropez_ok) r = ropez__groups_op(a, &rev->toggled, &set, false, &kept.toggled);
+            revs[revs_n++] = kept;
+            continue;
+        }
+        ropez_bool keep = head || !ropez__groups_has(&set, rev->undo_group);
+        if (!keep && k > first_kept && !ropez__subset_is_empty(&rev->inserts))
+        {
+            ropez__zip z = ropez__zip_init(&rev->inserts, &gc_dels);
+            ropez_size len, ci, cg;
+            ropez_bool mismatch = false;
+            while (!keep && ropez__zip_next(&z, &len, &ci, &cg, &mismatch)) keep = ci > 0 && cg == 0;
+        }
+        if (keep)
+        {
+            ropez__revision kept = *rev;
+            kept.inserts = (ropez__subset){ 0 };
+            kept.deletes = (ropez__subset){ 0 };
+            kept.toggled = (ropez__groups){ 0 };
+            r = ropez__subset_copy(a, &rev->inserts, &kept.inserts);
+            if (r == ropez_ok) r = ropez__subset_copy(a, &rev->deletes, &kept.deletes);
+            if (r == ropez_ok && !gc_dels_empty) r = ropez__subset_zip_op(a, &kept.inserts, &gc_dels, ropez__op_shrink);
+            if (r == ropez_ok && !gc_dels_empty) r = ropez__subset_zip_op(a, &kept.deletes, &gc_dels, ropez__op_shrink);
+            revs[revs_n++] = kept;
+        }
+        if (r == ropez_ok && !ropez__subset_is_empty(&rev->inserts)) r = ropez__subset_zip_op(a, &gc_dels, &rev->inserts, ropez__op_shrink);
+    }
+    ropez__groups_free(a, &set);
+    ropez__subset_free(a, &gc_dels);
+    ropez__subset_free(a, &live);
+    ropez__subset_free(a, &from_tombstones);
+    if (r != ropez_ok)
+    {
+        for (ropez_size i = 0; i < revs_n; i++) ropez__revision_free(a, &revs[i]);
+        if (revs != NULL) mems_allocator_free(a, revs);
+        ropez__subset_free(a, &dels);
+        ropez_release(pool, tombstones);
+        return r;
+    }
+    for (ropez_size i = 0; i < revs_n / 2u; i++)
+    {
+        const ropez__revision t = revs[i];
+        revs[i] = revs[revs_n - 1u - i];
+        revs[revs_n - 1u - i] = t;
+    }
+    for (ropez_size i = 0; i < e->revs_n; i++) ropez__revision_free(a, &e->revs[i]);
+    mems_allocator_free(a, e->revs);
+    e->revs = revs;
+    e->revs_cap = e->revs_n;
+    e->revs_n = revs_n;
+    if (collect)
+    {
+        ropez_release(pool, e->tombstones);
+        e->tombstones = tombstones;
+        ropez__subset_free(a, &e->deletes_from_union);
+        e->deletes_from_union = dels;
+    }
+    return ropez_ok;
+}
+
+#endif // ROPEZ_ENGINE
 
 #endif // ROPEZ_IMPLEMENTATION_DONE
 #endif // ROPEZ_IMPLEMENTATION
