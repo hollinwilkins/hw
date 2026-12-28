@@ -1119,6 +1119,10 @@ typedef enum scripz_align_enum
 
     // ink box is aligned to right - RSB of the last glyph
     scripz_align_margin_right = 4,
+
+    // the pen starts at the left side of the line box: its whitespace kept,
+    // as typed (inputs, code)
+    scripz_align_start = 5,
 } scripz_align_enum;
 
 // used to flow text around float boxes
@@ -5566,6 +5570,12 @@ static float scripz__halign_x(
             f = 1.0f;
             leading = segment->leading - segment->leading_margin;
             trailing = segment->trailing - segment->trailing_margin;
+        } break;
+        case scripz_align_start:
+        {
+            f = 0.0f;
+            leading = 0.0f;
+            trailing = 0.0f;
         } break;
         default: SCRIPZ_ABORT();
     }
