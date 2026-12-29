@@ -8,6 +8,7 @@
 #define HWOTF_IMPLEMENTATION
 #include "scripz.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -15,6 +16,8 @@
 #define PLEX_BOLD "assets/fonts/IBM_Plex_Mono/IBMPlexMono-Bold.ttf"
 #define OPEN_SANS "assets/fonts/open-sans/OpenSans[wdth,wght].ttf"
 #define ADOBE_VF "assets/fonts/adobe-vf-prototype/AdobeVFPrototype.otf"
+#define MXPLUS "assets/fonts/mxplus-ibm-bios/MxPlus_IBM_BIOS.ttf"
+#define FIVE_BY_SEVEN "assets/fonts/5by7/5by7.ttf"
 
 static scripz_fonts * fonts;
 static scripz_api * sz;
@@ -390,6 +393,120 @@ static void test_instance_index_model(void)
     scripz_fonts_deinit_alloc(small, &mems_system_allocator);
 }
 
+// ---- pixel grid ----
+
+#define WHOLE(v) TEST_ASSERT_EQUAL_FLOAT_MESSAGE(floorf(v), (v), "not a whole pixel")
+
+typedef struct laid
+{
+    int n, lines;
+    float x[256], y[256], advance[256], line_y[16];
+    scripz_u32 pixel_scale;
+    float scale, underline_y, underline_size, strike_y, strike_size;
+} laid;
+
+// a text on a pixel grid (or not) at a size, flowed in width and laid out
+static laid lay_out(const char * family, float size, scripz_bool grid, float width, scripz_align align, const char * words)
+{
+    scripz_text * text = text_new();
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_begin(sz, text));
+    scripz_set_family(sz, family);
+    scripz_set_size(sz, size);
+    scripz_set_pixel_grid(sz, grid);
+    scripz_set_underline(sz, scripz_true);
+    scripz_write(sz, words);
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_end(sz));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_text_flow(text, width));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_display_iter_begin(iter, text, align));
+    laid l = { 0 };
+    scripz_display d;
+    while (scripz_display_iter_next(iter, &d))
+    {
+        if (d.kind == scripz_display_kind_line && l.lines < 16) l.line_y[l.lines++] = d.data.line.y;
+        if (d.kind == scripz_display_kind_segment)
+        {
+            l.pixel_scale = d.data.segment.pixel_scale, l.scale = d.data.segment.scale;
+            l.underline_y = d.data.segment.underline_y, l.underline_size = d.data.segment.underline_size;
+            l.strike_y = d.data.segment.strike_y, l.strike_size = d.data.segment.strike_size;
+        }
+        if (d.kind == scripz_display_kind_glyph && l.n < 256)
+        {
+            l.x[l.n] = d.data.glyph.x + d.data.glyph.offset_x, l.y[l.n] = d.data.glyph.y + d.data.glyph.offset_y;
+            l.advance[l.n++] = d.data.glyph.advance_x;
+        }
+    }
+    scripz_text_deinit_alloc(text, &mems_system_allocator);
+    return l;
+}
+
+static const char pixel_words[] = "The quick brown fox, AVA! jumps over 12 lazy dogs; [pixels] {on} a grid.\nAnd a second paragraph.";
+
+// MxPlus (a strike, 8 px) and 5by7 (outlines on a 100-unit grid, 10 px):
+// at 1x to 4x every position, advance, baseline and line whole pixels; laid
+// out left, k times 1x's (in k times the width); a size between multiples
+// the lower one
+static void test_pixel_grid(void)
+{
+    const char * const families[2] = { "MxPlus IBM BIOS", "5by7" };
+    const float natives[2] = { 8.0f, 10.0f };
+    for (int f = 0; f < 2; f++)
+    {
+        const laid one = lay_out(families[f], natives[f], scripz_true, 160.0f, scripz_align_left, pixel_words);
+        TEST_ASSERT_EQUAL_UINT32(1, one.pixel_scale);
+        TEST_ASSERT_TRUE(one.lines >= 3);
+        for (int k = 1; k <= 4; k++)
+        {
+            const float kf = (float)k;
+            // (a size short of the next multiple: this one)
+            const laid l = lay_out(families[f], natives[f] * kf + natives[f] * 0.9f, scripz_true, 160.0f * kf, scripz_align_left, pixel_words);
+            TEST_ASSERT_EQUAL_UINT32((scripz_u32)k, l.pixel_scale);
+            TEST_ASSERT_EQUAL_INT(one.n, l.n);
+            TEST_ASSERT_EQUAL_INT(one.lines, l.lines);
+            for (int i = 0; i < l.n; i++)
+            {
+                WHOLE(l.x[i]), WHOLE(l.y[i]), WHOLE(l.advance[i]);
+                TEST_ASSERT_EQUAL_FLOAT(one.x[i] * kf, l.x[i]);
+                TEST_ASSERT_EQUAL_FLOAT(one.y[i] * kf, l.y[i]);
+                TEST_ASSERT_EQUAL_FLOAT(one.advance[i] * kf, l.advance[i]);
+            }
+            for (int i = 0; i < l.lines; i++) TEST_ASSERT_EQUAL_FLOAT(one.line_y[i] * kf, l.line_y[i]);
+            // a pixel's lines: k thick, on whole rows
+            TEST_ASSERT_EQUAL_FLOAT(kf, l.underline_size);
+            TEST_ASSERT_EQUAL_FLOAT(kf, l.strike_size);
+            TEST_ASSERT_EQUAL_FLOAT(0.0f, fmodf(l.underline_y, kf));
+            TEST_ASSERT_EQUAL_FLOAT(0.0f, fmodf(l.strike_y, kf));
+            // centred and right: from whole pixels
+            const scripz_align aligns[2] = { scripz_align_center, scripz_align_right };
+            for (int a = 0; a < 2; a++)
+            {
+                const laid c = lay_out(families[f], natives[f] * kf, scripz_true, 160.0f * kf + 0.7f, aligns[a], pixel_words);
+                for (int i = 0; i < c.n; i++) WHOLE(c.x[i]);
+            }
+        }
+        // under its native size: 1x
+        TEST_ASSERT_EQUAL_UINT32(1, lay_out(families[f], natives[f] * 0.5f, scripz_true, 160.0f, scripz_align_left, "ab").pixel_scale);
+    }
+    // off the grid, 5by7's advances aren't whole at 13 px; on it they are, at 1x
+    const laid off = lay_out("5by7", 13.0f, scripz_false, 1000.0f, scripz_align_left, "abc");
+    TEST_ASSERT_EQUAL_UINT32(0, off.pixel_scale);
+    TEST_ASSERT_NOT_EQUAL(floorf(off.advance[0]), off.advance[0]);
+    const laid on = lay_out("5by7", 13.0f, scripz_true, 1000.0f, scripz_align_left, "abc");
+    TEST_ASSERT_EQUAL_UINT32(1, on.pixel_scale);
+    TEST_ASSERT_EQUAL_FLOAT(6.0f, on.advance[0]);
+}
+
+// an outline font (Plex) on the grid: no native size (pixel_scale 0), its
+// advances and lines whole pixels at its own size
+static void test_pixel_grid_outline_font(void)
+{
+    const laid l = lay_out("IBM Plex Mono", 13.0f, scripz_true, 200.0f, scripz_align_center, pixel_words);
+    TEST_ASSERT_EQUAL_UINT32(0, l.pixel_scale);
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f, 13.0f / 1000.0f, l.scale);
+    for (int i = 0; i < l.n; i++) WHOLE(l.x[i]), WHOLE(l.y[i]), WHOLE(l.advance[i]);
+    for (int i = 0; i < l.lines; i++) WHOLE(l.line_y[i]);
+    TEST_ASSERT_EQUAL_FLOAT(1.0f, l.underline_size);
+}
+
 int main(void)
 {
     scripz_fonts_options fonts_options = { .capacity = (scripz_size)64 << 20 };
@@ -399,6 +516,8 @@ int main(void)
     add_font(PLEX_BOLD);
     add_font(OPEN_SANS);
     add_font(ADOBE_VF);
+    add_font(MXPLUS);
+    add_font(FIVE_BY_SEVEN);
     scripz_options options = {0};
     scripz_options_init(&options);
     TEST_ASSERT_EQUAL(scripz_ok, scripz_api_init_alloc(&sz, &options, fonts, &mems_system_allocator));
@@ -414,5 +533,7 @@ int main(void)
     RUN_TEST(test_instance_ids);
     RUN_TEST(test_instance_slots_reused);
     RUN_TEST(test_instance_index_model);
+    RUN_TEST(test_pixel_grid);
+    RUN_TEST(test_pixel_grid_outline_font);
     return UNITY_END();
 }

@@ -207,6 +207,7 @@ API DOCUMENTATION
                 -   size                -   text size in pixels
                 -   line_height         -   line height in pixels
                 -   letter_spacing_x    -   additional letter spacing on x-axis
+                -   pixel_grid          -   pixel fonts on their grid on/off, and their unit
                 -   weight              -   text weight
                 -   italic              -   italics on/off
                 -   underline           -   underline on/off
@@ -245,6 +246,24 @@ API DOCUMENTATION
             float letter_spacing_x  // x letter spacing in pixels
         )
             Sets the letter spacing on the x-axis in pixels.
+
+        scripz_result scripz_set_pixel_grid(
+            scripz_api * api,       // builder api
+            scripz_bool enabled     // pixel grid on/off
+        )
+            Pixel fonts on their grid: a font with a native pixel size (its smallest strike's,
+            or its em over its grid's unit: hwotf_pixel_unit) is set at the largest whole
+            multiple of it the size holds (at least 1x), and its metrics, advances, kerning,
+            letter spacing and line height are whole pixels at its native size times that
+            multiple, so 3x is exactly 3 times 1x. Other fonts' are whole pixels. A run on
+            the grid has scripz_run_flag_pixel_grid and its multiple (pixel_scale, 0 for a
+            font without a native size); its lines start on whole pixels.
+
+        scripz_result scripz_set_pixel_unit(
+            scripz_api * api,       // builder api
+            float unit              // font units a pixel, 0: detected
+        )
+            The grid's unit for outline pixel fonts whose grid isn't detected.
 
         scripz_result scripz_set_weight(
             scripz_api * api,       // builder api
@@ -1099,6 +1118,10 @@ typedef enum scripz_run_flag_enum
 
     // this segment is right-to-left
     scripz_run_flag_rtl = 1u << 2,
+
+    // this run is on a pixel grid (scripz_set_pixel_grid): its metrics and
+    // positions whole pixels
+    scripz_run_flag_pixel_grid = 1u << 3,
 } scripz_run_flag_enum;
 
 // how to align text within a line box
@@ -1291,11 +1314,15 @@ typedef struct scripz_run
     // height of this run
     float height;
 
-    // run flags (underline, strikethrough, right-to-left)
+    // run flags (underline, strikethrough, right-to-left, pixel grid)
     scripz_run_flag flags;
 
     // bidi level of this run
     scripz_u8 level;
+
+    // on a pixel grid: each of its font's pixels this many pixels (its size
+    // its native size times it); 0 off the grid or for a font without one
+    scripz_u32 pixel_scale;
 
     // variable font coordinates (normalized, F2DOT14) of the run's first axis_count axes;
     // axis_count is 0 for a font's default instance
@@ -1438,6 +1465,10 @@ typedef struct scripz_display_segment
     // scales design units to pixels
     float scale;
 
+    // the run's pixel_scale (see scripz_run): its font's pixels this many
+    // pixels each, 0 off a pixel grid
+    scripz_u32 pixel_scale;
+
     // starting x position of this segment
     float x;
 
@@ -1532,6 +1563,8 @@ SCRIPZ_EXPORT scripz_result scripz_set_family(scripz_api * api, const char * nam
 SCRIPZ_EXPORT scripz_result scripz_set_size(scripz_api * api, float size);
 SCRIPZ_EXPORT scripz_result scripz_set_line_height(scripz_api * api, float line_height);
 SCRIPZ_EXPORT scripz_result scripz_set_letter_spacing_x(scripz_api * api, float letter_spacing_x);
+SCRIPZ_EXPORT scripz_result scripz_set_pixel_grid(scripz_api * api, scripz_bool enabled);
+SCRIPZ_EXPORT scripz_result scripz_set_pixel_unit(scripz_api * api, float unit);
 SCRIPZ_EXPORT scripz_result scripz_set_weight(scripz_api * api, scripz_u32 weight);
 SCRIPZ_EXPORT scripz_result scripz_set_italic(scripz_api * api, scripz_bool enabled);
 SCRIPZ_EXPORT scripz_result scripz_set_underline(scripz_api * api, scripz_bool enabled);
@@ -1730,6 +1763,7 @@ typedef enum scripz__flags_enum
     scripz__flags_italic = 1u,
     scripz__flags_underline = (1u << 1u),
     scripz__flags_strike = (1u << 2u),
+    scripz__flags_pixel_grid = (1u << 3u),
 } scripz__flags_enum;
 
 #define HWDS_LIST_DECLARATION
@@ -1774,6 +1808,9 @@ typedef struct scripz__font
     scripz_u16 descent;
     scripz_i16 line_gap;
     scripz_bool italic;
+    // on a pixel grid: its native pixel size (its smallest strike's, or its
+    // em over its grid's unit), 0 for none
+    scripz_u16 pixel_size;
 } scripz__font;
 
 #define HWDS_LIST_DECLARATION
@@ -1830,6 +1867,8 @@ typedef struct scripz__scope
     float size;
     float line_height;
     float letter_spacing_x;
+    // on a pixel grid: font units a pixel (0: each font's own)
+    float pixel_unit;
     scripz_u32 weight;
     scripz__flag flags;
     scripz_language language;
@@ -3031,6 +3070,28 @@ SCRIPZ_EXPORT scripz_result scripz_set_letter_spacing_x(scripz_api * const api, 
     return scripz_ok;
 }
 
+SCRIPZ_EXPORT scripz_result scripz_set_pixel_grid(scripz_api * const api, const scripz_bool enabled)
+{
+    SCRIPZ_GUARD(api->text);
+    SCRIPZ_ASSERT(api->state == scripz__api_state_stream);
+
+    scripz__scope * const scope = scripz__get_scope(api);
+    scope->flags = enabled ? (scope->flags | scripz__flags_pixel_grid) : (scope->flags & ~(scripz__flag)scripz__flags_pixel_grid);
+
+    return scripz_ok;
+}
+
+SCRIPZ_EXPORT scripz_result scripz_set_pixel_unit(scripz_api * const api, const float unit)
+{
+    SCRIPZ_GUARD(api->text);
+    SCRIPZ_ASSERT(api->state == scripz__api_state_stream);
+
+    scripz__scope * const scope = scripz__get_scope(api);
+    scope->pixel_unit = unit > 0.0f ? unit : 0.0f;
+
+    return scripz_ok;
+}
+
 SCRIPZ_EXPORT scripz_result scripz_set_weight(scripz_api * const api, const scripz_u32 weight)
 {
     SCRIPZ_GUARD(api->text);
@@ -3159,6 +3220,102 @@ static kbts_direction scripz__kbts_direction_from_scripz(const scripz_direction 
     }
 }
 
+// (rounding without the C library: values a text's, well inside an i32)
+static float scripz__floor(const float v)
+{
+    const float i = (float)(scripz_i32)v;
+    return i > v ? i - 1.0f : i;
+}
+
+static float scripz__round(const float v) { return scripz__floor(v + 0.5f); }
+
+// a font's native pixel size: its smallest strike's, or its em over its
+// grid's unit (unit, or its own: hwotf_pixel_unit); 0 for none
+static scripz_u16 scripz__font_pixel_size(const hwotf_font * const otf, const scripz_u32 units_per_em, const float unit)
+{
+    scripz_u32 best = 0;
+    if (unit <= 0.0f)
+    {
+        for (hwotf_u32 i = 0; i < hwotf_strike_count(otf); i++)
+        {
+            hwotf_strike strike;
+            if (hwotf_get_strike(otf, i, &strike) != hwotf_ok || strike.ppem_y == 0u) continue;
+            if (best == 0u || strike.ppem_y < best) best = strike.ppem_y;
+        }
+        if (best > 0u) return (scripz_u16)best;
+    }
+    const float u = unit > 0.0f ? unit : (float)hwotf_pixel_unit(otf);
+    if (u <= 0.0f) return 0;
+    const float px = scripz__round((float)units_per_em / u);
+    return px >= 1.0f && px <= 4096.0f ? (scripz_u16)px : 0;
+}
+
+// a run's grid: off (k 0, units scaled by scale), on with a native size
+// (units rounded to its pixels, each k pixels), or on without one (units
+// rounded to whole pixels)
+typedef struct scripz__grid
+{
+    float k, px, scale; // its multiple, its pixels a unit (native / em), units to pixels
+    scripz_bool on;
+} scripz__grid;
+
+static scripz__grid scripz__grid_of(const scripz__font * const font, const scripz__scope * const scope, const float units_per_em)
+{
+    scripz__grid g = { .scale = scope->size / units_per_em };
+    if ((scope->flags & scripz__flags_pixel_grid) == 0u || font == SCRIPZ_NULL) return g;
+    g.on = scripz_true;
+    const float native = scope->pixel_unit > 0.0f ?
+        (float)scripz__font_pixel_size(&font->otf, font->units_per_em, scope->pixel_unit) :
+        (float)font->pixel_size;
+    if (native <= 0.0f) return g;
+    g.k = SCRIPZ_MAX(1.0f, scripz__floor(scope->size / native + 1e-4f));
+    g.px = native / units_per_em;
+    g.scale = g.k * g.px;
+    return g;
+}
+
+// font units as pixels on a run's grid
+static float scripz__grid_units(const scripz__grid * const g, const float units)
+{
+    if (!g->on) return units * g->scale;
+    if (g->k == 0.0f) return scripz__round(units * g->scale);
+    return scripz__round(units * g->px) * g->k;
+}
+
+// pixels as pixels on a run's grid: whole ones (its font's, each k)
+static float scripz__grid_pixels(const scripz__grid * const g, const float pixels)
+{
+    if (!g->on) return pixels;
+    const float k = g->k > 0.0f ? g->k : 1.0f;
+    return scripz__round(pixels / k) * k;
+}
+
+// pixels of a shaped run as its grid has them (whole font pixels on one)
+static float scripz__run_pixels(const scripz_run * const run, const float pixels)
+{
+    if ((run->flags & scripz_run_flag_pixel_grid) == 0u) return pixels;
+    const float k = run->pixel_scale > 0u ? (float)run->pixel_scale : 1.0f;
+    return scripz__round(pixels / k) * k;
+}
+
+// a line's ascent and descent and its leading split over and under it (on
+// a grid: the leading's half rounded down, at its native size)
+static void scripz__line_metrics(
+    const scripz__grid * const g, const float line_height, const float ascent, const float descent, const float line_gap,
+    float * const over, float * const under
+)
+{
+    const float leading = line_height > 0.0f ? scripz__grid_pixels(g, line_height) - (ascent + descent) : line_gap;
+    float half = leading * 0.5f;
+    if (g->on)
+    {
+        const float k = g->k > 0.0f ? g->k : 1.0f;
+        half = scripz__floor(leading / k * 0.5f) * k;
+    }
+    *over = ascent + half;
+    *under = descent + (leading - half);
+}
+
 static void scripz__paragraph_strut(
     scripz_api * const api,
     const scripz__scope * const scope,
@@ -3186,15 +3343,10 @@ static void scripz__paragraph_strut(
     info.Base.Size = sizeof(info);
     kbts_GetFontInfo2(&fonts->font, &info.Base);
 
-    const float scale = scope->size / (float)info.UnitsPerEm;
-    const float ascent = scale * (float)info.Ascent;
-    const float descent = -(scale * (float)info.Descent);
-    const float leading = scope->line_height > 0.0f ?
-        scope->line_height - (ascent + descent) :
-        scale * (float)info.LineGap;
-
-    *over = ascent + leading * 0.5f;
-    *under = descent + leading * 0.5f;
+    const scripz__grid g = scripz__grid_of(fonts, scope, (float)info.UnitsPerEm);
+    const float ascent = scripz__grid_units(&g, (float)info.Ascent);
+    const float descent = -scripz__grid_units(&g, (float)info.Descent);
+    scripz__line_metrics(&g, scope->line_height, ascent, descent, scripz__grid_units(&g, (float)info.LineGap), over, under);
 }
 
 // A variable font's axis values for a span, in user units, one per axis (up to SCRIPZ_MAX_AXES):
@@ -3377,8 +3529,10 @@ static scripz_result scripz__flush_run(
         info.Base.Size = sizeof(info);
         kbts_GetFontInfo2(krun.Font, &info.Base);
 
-        const float scale = span->scope.size / (float)info.UnitsPerEm;
-        const float letter_spacing_x = span->scope.letter_spacing_x;
+        const scripz__font * const run_otf = fonts->fonts.items + fonts->fonts_lookup[(scripz_u32)(scripz_ptr)krun.Font->UserData];
+        const scripz__grid grid = scripz__grid_of(run_otf, &span->scope, (float)info.UnitsPerEm);
+        const float scale = grid.scale;
+        const float letter_spacing_x = scripz__grid_pixels(&grid, span->scope.letter_spacing_x);
 
         scripz_bool is_first = scripz_true;
         kbts_glyph * kglyph;
@@ -3397,24 +3551,25 @@ static scripz_result scripz__flush_run(
                 run_flags |= ((span->scope.flags & scripz__flags_underline) != 0) * scripz_run_flag_underline;
                 run_flags |= ((span->scope.flags & scripz__flags_strike) != 0) * scripz_run_flag_strike;
                 run_flags |= (bidi->level[sc.UserId] & 1) * scripz_run_flag_rtl;
+                run_flags |= grid.on * scripz_run_flag_pixel_grid;
 
-                const float line_gap = (float)info.LineGap * scale;
-                const float ascent = (float)info.Ascent * scale;
-                const float descent = -(float)info.Descent * scale;
-                const float leading = (span->scope.line_height > 0.0f) ?
-                    span->scope.line_height - (ascent + descent) :
-                    line_gap;
+                const float line_gap = scripz__grid_units(&grid, (float)info.LineGap);
+                const float ascent = scripz__grid_units(&grid, (float)info.Ascent);
+                const float descent = -scripz__grid_units(&grid, (float)info.Descent);
+                float over, under;
+                scripz__line_metrics(&grid, span->scope.line_height, ascent, descent, line_gap, &over, &under);
                 scripz_run run = {
                     .tag = span->scope.tag,
                     .font_id = (scripz_u32)(scripz_ptr)krun.Font->UserData,
                     .scale = scale,
                     .ascent = ascent,
                     .descent = descent,
-                    .over = ascent + leading * 0.5f,
-                    .under = descent + leading * 0.5f,
+                    .over = over,
+                    .under = under,
                     .height = ascent + descent + line_gap,
                     .flags = run_flags,
                     .level = bidi->level[sc.UserId],
+                    .pixel_scale = (scripz_u32)grid.k,
                     .axis_count = axis_count,
                 };
                 for (scripz_u32 a = 0; a < axis_count; a++) run.coords[a] = run_coords[a];
@@ -3437,10 +3592,10 @@ static scripz_result scripz__flush_run(
             SCRIPZ_TRY(scripz__text_writer_push_glyph(&api->writer, &(scripz_glyph){
                 .run_id = api->writer.run_id,
                 .id = kglyph->Id,
-                .advance_x = (float)kglyph->AdvanceX * scale,
-                .advance_y = (float)kglyph->AdvanceY * scale,
-                .offset_x = (float)kglyph->OffsetX * scale,
-                .offset_y = (float)kglyph->OffsetY * scale,
+                .advance_x = scripz__grid_units(&grid, (float)kglyph->AdvanceX),
+                .advance_y = scripz__grid_units(&grid, (float)kglyph->AdvanceY),
+                .offset_x = scripz__grid_units(&grid, (float)kglyph->OffsetX),
+                .offset_y = scripz__grid_units(&grid, (float)kglyph->OffsetY),
                 // paragraph-local cluster
                 .cluster = sc.UserId,
             }));
@@ -4226,6 +4381,7 @@ SCRIPZ_EXPORT scripz_result scripz_fonts_add_font(
         font->ascent = kinfo.Ascent;
         font->descent = -kinfo.Descent;
         font->line_gap = kinfo.LineGap;
+        font->pixel_size = scripz__font_pixel_size(&font->otf, font->units_per_em, 0.0f);
     }
 
     fonts->epoch++;
@@ -4736,7 +4892,7 @@ static void scripz__flow_finish_segment(
     const scripz_glyph * const left = scripz__get_indexed_glyph(text, indices, cluster_start);
     const scripz_run * const left_run = scripz_text_get_run(text, left->run_id);
     const hwotf_box left_box = scripz__glyph_box(text->fonts, left_run, left->id);
-    segment->leading_margin = left->offset_x + left_box.x0 * left_run->scale;
+    segment->leading_margin = left->offset_x + scripz__run_pixels(left_run, left_box.x0 * left_run->scale);
     segment->leading = leading_whitespace + segment->leading_margin;
 
     float trailing_whitespace = 0.0f;
@@ -4749,7 +4905,7 @@ static void scripz__flow_finish_segment(
     const scripz_glyph * const right = scripz__get_indexed_glyph(text, indices, cluster_end - 1);
     const scripz_run * const right_run = scripz_text_get_run(text, right->run_id);
     const hwotf_box right_box = scripz__glyph_box(text->fonts, right_run, right->id);
-    segment->trailing_margin = right->advance_x - right->offset_x - right_box.x1 * right_run->scale;
+    segment->trailing_margin = right->advance_x - right->offset_x - scripz__run_pixels(right_run, right_box.x1 * right_run->scale);
     segment->trailing = trailing_whitespace + segment->trailing_margin;
 
     if (segment->x1 == SCRIPZ_UNBOUNDED_WIDTH)
@@ -5627,6 +5783,15 @@ SCRIPZ_EXPORT scripz_bool scripz_display_iter_next(
                 segment->x0,
                 available
             );
+            // (on a pixel grid: from a whole pixel, half a one rounded down)
+            if (iter->glyphs_len > 0u)
+            {
+                const scripz_glyph * const first = (const scripz_glyph *)((scripz_u8 *)iter->iter.text->buffer + iter->glyph_indices[0]);
+                if (scripz_text_get_run(iter->iter.text, first->run_id)->flags & scripz_run_flag_pixel_grid)
+                {
+                    iter->pen_x = scripz__floor(iter->pen_x + 1e-3f);
+                }
+            }
 
             iter->segment = segment;
             iter->state = scripz__display_iter_state_segment;
@@ -5669,6 +5834,16 @@ SCRIPZ_EXPORT scripz_bool scripz_display_iter_next(
             {
                 const scripz_run * const run = scripz_text_get_run(iter->iter.text, glyph->run_id);
                 const float em = run->ascent + run->descent;
+                float underline_y = run->descent * 0.5f, strike_y = -run->ascent * 0.28f, line_size = em * 0.06f;
+                if (run->flags & scripz_run_flag_pixel_grid)
+                {
+                    // (a font pixel thick, on its rows: the first below the baseline, and
+                    // one about the middle of its lowercase)
+                    const float k = run->pixel_scale > 0u ? (float)run->pixel_scale : 1.0f;
+                    underline_y = scripz__floor(run->descent * 0.5f / k) * k;
+                    strike_y = -(scripz__round(run->ascent * 0.28f / k) + 1.0f) * k;
+                    line_size = k;
+                }
 
                 float segment_x = iter->pen_x;
                 *display = (scripz_display){
@@ -5682,11 +5857,12 @@ SCRIPZ_EXPORT scripz_bool scripz_display_iter_next(
                         .tag = run->tag,
                         .flags = run->flags,
                         .scale = run->scale,
+                        .pixel_scale = run->pixel_scale,
                         .x = segment_x,
-                        .underline_y = run->descent * 0.5f,
-                        .underline_size = em * 0.06f,
-                        .strike_y = -run->ascent * 0.28f,
-                        .strike_size = em * 0.06f,
+                        .underline_y = underline_y,
+                        .underline_size = line_size,
+                        .strike_y = strike_y,
+                        .strike_size = line_size,
                     },
                 };
                 iter->stage_glyph = glyph;

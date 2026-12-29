@@ -624,8 +624,9 @@ HWOTF_EXPORT hwotf_result hwotf_unpack_glyph_bitmap(const hwotf_font * font, hwo
 
 // The size in font units of one pixel of a font drawn on a grid: the
 // largest unit its ascender and descender are whole multiples of, and 95% of
-// its advances are (at most an em's quarter, at least its 128th); 0: none
-// found (the caller says).
+// its advances are (at most an em's quarter, at least its 128th), and 90% of
+// its glyphs' boxes are whole cells of (to an eighth of it); 0: none found
+// (the caller says).
 HWOTF_EXPORT hwotf_u32 hwotf_pixel_unit(const hwotf_font * font);
 // A glyph in pixel mode: one pixel per unit of the grid, on where its
 // centre is inside the outline (non-zero), then each pixel scale by scale
@@ -3334,7 +3335,28 @@ HWOTF_EXPORT hwotf_u32 hwotf_pixel_unit(const hwotf_font * font)
             all++;
             if (a % u == 0u) whole++;
         }
-        if (all > 0u && whole * 100u >= all * 95u) return u;
+        if (all == 0u || whole * 100u < all * 95u) continue;
+        // its glyphs' boxes whole cells too (within an eighth of a unit; the
+        // grid may be offset from the pen: a monospaced font's metrics can
+        // be multiples of a unit by chance, its glyphs' sizes aren't)
+        hwotf_u32 boxed = 0, on = 0;
+        const hwotf_u32 step = font->glyph_count / 64u > 0u ? font->glyph_count / 64u : 1u;
+        for (hwotf_u32 g = 1; g < font->glyph_count; g += step)
+        {
+            hwotf_box box;
+            if (hwotf_glyph_box(font, HWOTF_NULL, g, 0u, HWOTF_NULL, HWOTF_NULL, &box) != hwotf_ok || box.x1 <= box.x0) continue;
+            const float sizes[2] = { box.x1 - box.x0, box.y1 - box.y0 };
+            hwotf_bool near = hwotf_true;
+            for (int k = 0; k < 2 && near; k++)
+            {
+                const float r = sizes[k] / (float)u;
+                const float d = r - (float)hwotf__floor(r + 0.5f);
+                near = d * 8.0f <= 1.0f && d * 8.0f >= -1.0f;
+            }
+            boxed++;
+            on += near;
+        }
+        if (boxed == 0u || on * 10u >= boxed * 9u) return u;
     }
     return 0u;
 }
@@ -3433,14 +3455,24 @@ HWOTF_EXPORT hwotf_result hwotf_rasterize_pixels(const hwotf_font * font, const 
     hwotf_result r = hwotf_glyph_outline(font, coords, glyph, &sink, scratch, buffer, &need);
     if (r != hwotf_ok) return r;
     hwotf__edge(&s, s.sx, s.sy);
-    // its pixels: the cells whose centres its box holds
+    // its pixels: the cells whose centres its box holds, on the grid where
+    // its box's corner is (a font's grid can be offset from the pen: 5by7's
+    // is half a pixel right)
     const float u = (float)unit;
     hwotf_i32 c0 = 0, c1 = 0, r0 = 0, r1 = 0;
+    float phase_x = 0.0f, phase_y = 0.0f;
     if (s.x0 <= s.x1)
     {
-        c0 = hwotf__floor(s.x0 / u), c1 = hwotf__ceil(s.x1 / u);
-        r0 = hwotf__floor(s.y0 / u), r1 = hwotf__ceil(s.y1 / u);
+        phase_x = s.x0 - (float)hwotf__floor(s.x0 / u) * u, phase_y = s.y0 - (float)hwotf__floor(s.y0 / u) * u;
+        if (phase_x > u * 0.999f) phase_x = 0.0f;
+        if (phase_y > u * 0.999f) phase_y = 0.0f;
+        c0 = hwotf__floor((s.x0 - phase_x) / u + 0.5f), c1 = hwotf__ceil((s.x1 - phase_x) / u - 0.001f);
+        r0 = hwotf__floor((s.y0 - phase_y) / u + 0.5f), r1 = hwotf__ceil((s.y1 - phase_y) / u - 0.001f);
+        if (c1 < c0) c1 = c0;
+        if (r1 < r0) r1 = r0;
     }
+    // (an offset grid's pixels where the pen's are: half a pixel to the left and down)
+    const hwotf_i32 shift_x = phase_x > u * 0.51f ? 1 : 0, shift_y = phase_y > u * 0.51f ? 1 : 0;
     const hwotf_u32 w = (hwotf_u32)(c1 - c0), h = (hwotf_u32)(r1 - r0);
     if (w > 1024u || h > 1024u) return hwotf_error;
     const hwotf_size edges_bytes = hwotf__align8((hwotf_size)s.n * 4u * sizeof(float));
@@ -3460,10 +3492,10 @@ HWOTF_EXPORT hwotf_result hwotf_rasterize_pixels(const hwotf_font * font, const 
     hwotf_u8 * const cell = base + scratch + edges_bytes;
     for (hwotf_u32 j = 0; j < h; j++)
     {
-        const float py = ((float)(r1 - 1 - (hwotf_i32)j) + 0.5f) * u;
+        const float py = phase_y + ((float)(r1 - 1 - (hwotf_i32)j) + 0.5f) * u;
         for (hwotf_u32 i = 0; i < w; i++)
         {
-            const float px = ((float)(c0 + (hwotf_i32)i) + 0.5f) * u;
+            const float px = phase_x + ((float)(c0 + (hwotf_i32)i) + 0.5f) * u;
             hwotf_i32 winding = 0;
             for (hwotf_u32 k = 0; k < n; k++)
             {
@@ -3500,7 +3532,7 @@ HWOTF_EXPORT hwotf_result hwotf_rasterize_pixels(const hwotf_font * font, const 
     const hwotf_u32 advance = hwotf__hmtx_advance(font, glyph);
     *bitmap = (hwotf_glyph_bitmap){
         .width = (hwotf_u16)ow, .height = (hwotf_u16)oh,
-        .bearing_x = (hwotf_i16)((c0 + (hwotf_i32)i0) * (hwotf_i32)scale), .bearing_y = (hwotf_i16)((r1 - (hwotf_i32)j0) * (hwotf_i32)scale),
+        .bearing_x = (hwotf_i16)((c0 + (hwotf_i32)i0 + shift_x) * (hwotf_i32)scale), .bearing_y = (hwotf_i16)((r1 - (hwotf_i32)j0 + shift_y) * (hwotf_i32)scale),
         .advance = (hwotf_u16)(((advance + unit / 2u) / unit) * scale),
         .format = hwotf_bitmap_bits, .bit_depth = 8, .bit_aligned = 0,
         .data = out, .data_len = (hwotf_u32)((hwotf_size)ow * oh),
