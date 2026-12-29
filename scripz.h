@@ -1365,6 +1365,9 @@ typedef enum scripz_segment_flag_enum
     // height, over, under are all constant for all segments
     // in a line
     scripz_segment_flag_line = 1u << 0,
+
+    // its first glyph's run is on a pixel grid: it starts on a whole pixel
+    scripz_segment_flag_pixel_grid = 1u << 1,
 } scripz_segment_flag_enum;
 
 // a segment of text within a line
@@ -4839,6 +4842,10 @@ static void scripz__flow_finish_segment(
     segment->leading = 0.0f;
     segment->trailing = 0.0f;
     if (end <= start) return;
+    if (scripz_text_get_run(text, scripz__get_indexed_glyph(text, indices, start)->run_id)->flags & scripz_run_flag_pixel_grid)
+    {
+        segment->flags |= scripz_segment_flag_pixel_grid;
+    }
 
     scripz_size t = 0;
     while (
@@ -5784,14 +5791,7 @@ SCRIPZ_EXPORT scripz_bool scripz_display_iter_next(
                 available
             );
             // (on a pixel grid: from a whole pixel, half a one rounded down)
-            if (iter->glyphs_len > 0u)
-            {
-                const scripz_glyph * const first = (const scripz_glyph *)((scripz_u8 *)iter->iter.text->buffer + iter->glyph_indices[0]);
-                if (scripz_text_get_run(iter->iter.text, first->run_id)->flags & scripz_run_flag_pixel_grid)
-                {
-                    iter->pen_x = scripz__floor(iter->pen_x + 1e-3f);
-                }
-            }
+            if (segment->flags & scripz_segment_flag_pixel_grid) iter->pen_x = scripz__floor(iter->pen_x + 1e-3f);
 
             iter->segment = segment;
             iter->state = scripz__display_iter_state_segment;

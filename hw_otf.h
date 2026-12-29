@@ -126,6 +126,10 @@ API DOCUMENTATION
             A glyph's image (its bits, a PNG, or a composite) and its metrics in pixels; and
             its bits or composite unpacked to 8-bit coverage. Not in the strike: unsupported.
 
+        hwotf_result hwotf_decode_png(const void * png, hwotf_size len, void * buffer, hwotf_size cap,
+            hwotf_size * required_size, hwotf_u8 ** rgba, hwotf_u32 * width, hwotf_u32 * height)
+            A colour glyph's PNG as straight RGBA8 (no interlacing).
+
     PIXEL FONTS
 
         hwotf_u32 hwotf_pixel_unit(const hwotf_font * font)
@@ -619,6 +623,14 @@ HWOTF_EXPORT hwotf_result hwotf_get_glyph_bitmap(const hwotf_font * font, hwotf_
 // hwotf_unsupported
 HWOTF_EXPORT hwotf_result hwotf_unpack_glyph_bitmap(const hwotf_font * font, hwotf_u32 strike, hwotf_u32 glyph,
     hwotf_u8 * out, hwotf_size cap, hwotf_size * required_size);
+
+// A PNG (a CBDT or sbix glyph's) decoded: straight RGBA8 (its own color
+// encoding, sRGB for glyphs), every color type and bit depth (16-bit to
+// their high bytes), PLTE and tRNS; not interlaced (unsupported). Into
+// buffer (its pixels and its scanlines: too small or NULL, hwotf_alloc and
+// *required_size, read from its header).
+HWOTF_EXPORT hwotf_result hwotf_decode_png(const void * png, hwotf_size len, void * buffer, hwotf_size cap,
+    hwotf_size * required_size, hwotf_u8 ** rgba, hwotf_u32 * width, hwotf_u32 * height);
 
 /* ---- pixel fonts: outlines drawn on a grid ---- */
 
@@ -3538,6 +3550,295 @@ HWOTF_EXPORT hwotf_result hwotf_rasterize_pixels(const hwotf_font * font, const 
         .data = out, .data_len = (hwotf_u32)((hwotf_size)ow * oh),
     };
     if (pixels != HWOTF_NULL) *pixels = out;
+    return hwotf_ok;
+}
+
+/************************************* PNG *************************************/
+
+// (inflate, as zlib's puff: bits from IDAT chunks in turn, Huffman codes
+// decoded a bit at a time; its output the scanlines)
+typedef struct hwotf__inflate
+{
+    const hwotf_u8 * png;
+    hwotf_size png_len, at, left; // the chunk's next byte, and its bytes left
+    hwotf_u32 bits, count;
+    hwotf_u8 * out;
+    hwotf_size cap, len;
+    hwotf_bool bad;
+} hwotf__inflate;
+
+typedef struct hwotf__huffman
+{
+    hwotf_u16 counts[16];
+    hwotf_u16 symbols[320];
+} hwotf__huffman;
+
+static hwotf_u32 hwotf__be32(const hwotf_u8 * p) { return (hwotf_u32)p[0] << 24 | (hwotf_u32)p[1] << 16 | (hwotf_u32)p[2] << 8 | p[3]; }
+
+static hwotf_u32 hwotf__inflate_byte(hwotf__inflate * s)
+{
+    while (s->left == 0u)
+    {
+        // the next chunk: an IDAT's data, else the end
+        s->at += 4u; // (the last one's CRC)
+        if (s->at + 8u > s->png_len || hwotf__be32(s->png + s->at + 4u) != HWOTF_TAG('I', 'D', 'A', 'T')) { s->bad = hwotf_true; return 0u; }
+        s->left = hwotf__be32(s->png + s->at);
+        s->at += 8u;
+        if (s->left > s->png_len - s->at) { s->bad = hwotf_true; return 0u; }
+    }
+    s->left--;
+    return s->png[s->at++];
+}
+
+static hwotf_u32 hwotf__inflate_bits(hwotf__inflate * s, const hwotf_u32 n)
+{
+    while (s->count < n && !s->bad) s->bits |= hwotf__inflate_byte(s) << s->count, s->count += 8u;
+    const hwotf_u32 v = s->bits & ((1u << n) - 1u);
+    s->bits >>= n, s->count -= n;
+    return s->bad ? 0u : v;
+}
+
+// a canonical code from its lengths: false when it's over-subscribed
+static hwotf_bool hwotf__huffman_build(hwotf__huffman * h, const hwotf_u8 * lengths, const hwotf_u32 n)
+{
+    for (int i = 0; i < 16; i++) h->counts[i] = 0;
+    for (hwotf_u32 i = 0; i < n; i++) h->counts[lengths[i]]++;
+    hwotf_i32 left = 1;
+    for (int len = 1; len < 16; len++)
+    {
+        left = left * 2 - h->counts[len];
+        if (left < 0) return hwotf_false;
+    }
+    hwotf_u16 offsets[16];
+    offsets[1] = 0;
+    for (int len = 1; len < 15; len++) offsets[len + 1] = (hwotf_u16)(offsets[len] + h->counts[len]);
+    for (hwotf_u32 i = 0; i < n; i++)
+    {
+        if (lengths[i] != 0u) h->symbols[offsets[lengths[i]]++] = (hwotf_u16)i;
+    }
+    return hwotf_true;
+}
+
+static hwotf_i32 hwotf__huffman_decode(hwotf__inflate * s, const hwotf__huffman * h)
+{
+    hwotf_i32 code = 0, first = 0, index = 0;
+    for (int len = 1; len < 16; len++)
+    {
+        code |= (hwotf_i32)hwotf__inflate_bits(s, 1u);
+        const hwotf_i32 count = h->counts[len];
+        if (code - count < first) return h->symbols[index + (code - first)];
+        index += count, first += count, first <<= 1, code <<= 1;
+    }
+    s->bad = hwotf_true;
+    return -1;
+}
+
+static void hwotf__inflate_put(hwotf__inflate * s, const hwotf_u32 v)
+{
+    if (s->len >= s->cap) { s->bad = hwotf_true; return; }
+    s->out[s->len++] = (hwotf_u8)v;
+}
+
+static void hwotf__inflate_codes(hwotf__inflate * s, const hwotf__huffman * lit, const hwotf__huffman * dist)
+{
+    static const hwotf_u16 lbase[29] = { 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258 };
+    static const hwotf_u8 lext[29] = { 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0 };
+    static const hwotf_u16 dbase[30] = { 1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577 };
+    static const hwotf_u8 dext[30] = { 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13 };
+    while (!s->bad)
+    {
+        const hwotf_i32 symbol = hwotf__huffman_decode(s, lit);
+        if (symbol < 0 || symbol == 256) return;
+        if (symbol < 256) { hwotf__inflate_put(s, (hwotf_u32)symbol); continue; }
+        const hwotf_i32 l = symbol - 257;
+        if (l >= 29) { s->bad = hwotf_true; return; }
+        const hwotf_u32 length = lbase[l] + hwotf__inflate_bits(s, lext[l]);
+        const hwotf_i32 d = hwotf__huffman_decode(s, dist);
+        if (d < 0 || d >= 30) { s->bad = hwotf_true; return; }
+        const hwotf_size distance = dbase[d] + hwotf__inflate_bits(s, dext[d]);
+        if (distance > s->len) { s->bad = hwotf_true; return; }
+        for (hwotf_u32 i = 0; i < length && !s->bad; i++) hwotf__inflate_put(s, s->out[s->len - distance]);
+    }
+}
+
+static void hwotf__inflate_run(hwotf__inflate * s)
+{
+    // (zlib's header: deflate, a window, no dictionary)
+    const hwotf_u32 cmf = hwotf__inflate_byte(s), flags = hwotf__inflate_byte(s);
+    if ((cmf & 0x0Fu) != 8u || ((cmf << 8) | flags) % 31u != 0u || (flags & 0x20u) != 0u) { s->bad = hwotf_true; return; }
+    hwotf__huffman lit, dist;
+    hwotf_u32 last = 0;
+    while (!last && !s->bad)
+    {
+        last = hwotf__inflate_bits(s, 1u);
+        const hwotf_u32 type = hwotf__inflate_bits(s, 2u);
+        if (type == 0u)
+        {
+            s->bits = 0u, s->count = 0u;
+            const hwotf_u32 lo = hwotf__inflate_byte(s), hi = hwotf__inflate_byte(s);
+            const hwotf_u32 nlo = hwotf__inflate_byte(s), nhi = hwotf__inflate_byte(s);
+            const hwotf_u32 n = lo | hi << 8;
+            if ((n ^ 0xFFFFu) != (nlo | nhi << 8)) { s->bad = hwotf_true; return; }
+            for (hwotf_u32 i = 0; i < n && !s->bad; i++) hwotf__inflate_put(s, hwotf__inflate_byte(s));
+        }
+        else if (type == 1u)
+        {
+            hwotf_u8 lengths[288 + 30];
+            for (int i = 0; i < 288; i++) lengths[i] = (hwotf_u8)(i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8);
+            for (int i = 0; i < 30; i++) lengths[288 + i] = 5;
+            hwotf__huffman_build(&lit, lengths, 288), hwotf__huffman_build(&dist, lengths + 288, 30);
+            hwotf__inflate_codes(s, &lit, &dist);
+        }
+        else if (type == 2u)
+        {
+            static const hwotf_u8 order[19] = { 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 };
+            const hwotf_u32 nlen = hwotf__inflate_bits(s, 5u) + 257u, ndist = hwotf__inflate_bits(s, 5u) + 1u, ncode = hwotf__inflate_bits(s, 4u) + 4u;
+            if (nlen > 286u || ndist > 30u) { s->bad = hwotf_true; return; }
+            hwotf_u8 lengths[320] = { 0 };
+            for (hwotf_u32 i = 0; i < ncode; i++) lengths[order[i]] = (hwotf_u8)hwotf__inflate_bits(s, 3u);
+            hwotf__huffman code;
+            if (!hwotf__huffman_build(&code, lengths, 19)) { s->bad = hwotf_true; return; }
+            hwotf_u8 all[320] = { 0 };
+            for (hwotf_u32 i = 0; i < nlen + ndist && !s->bad;)
+            {
+                const hwotf_i32 symbol = hwotf__huffman_decode(s, &code);
+                if (symbol < 0) return;
+                if (symbol < 16) { all[i++] = (hwotf_u8)symbol; continue; }
+                hwotf_u32 repeat, value = 0;
+                if (symbol == 16)
+                {
+                    if (i == 0u) { s->bad = hwotf_true; return; }
+                    value = all[i - 1u], repeat = 3u + hwotf__inflate_bits(s, 2u);
+                }
+                else if (symbol == 17) repeat = 3u + hwotf__inflate_bits(s, 3u);
+                else repeat = 11u + hwotf__inflate_bits(s, 7u);
+                if (i + repeat > nlen + ndist) { s->bad = hwotf_true; return; }
+                while (repeat-- > 0u) all[i++] = (hwotf_u8)value;
+            }
+            if (s->bad || all[256] == 0u) { s->bad = hwotf_true; return; }
+            if (!hwotf__huffman_build(&lit, all, nlen) || !hwotf__huffman_build(&dist, all + nlen, ndist)) { s->bad = hwotf_true; return; }
+            hwotf__inflate_codes(s, &lit, &dist);
+        }
+        else s->bad = hwotf_true;
+    }
+}
+
+static hwotf_u32 hwotf__paeth(const hwotf_i32 a, const hwotf_i32 b, const hwotf_i32 c)
+{
+    const hwotf_i32 p = a + b - c;
+    const hwotf_i32 pa = p > a ? p - a : a - p, pb = p > b ? p - b : b - p, pc = p > c ? p - c : c - p;
+    return (hwotf_u32)(pa <= pb && pa <= pc ? a : pb <= pc ? b : c);
+}
+
+HWOTF_EXPORT hwotf_result hwotf_decode_png(const void * const data, const hwotf_size len, void * const buffer, const hwotf_size cap,
+    hwotf_size * const required_size, hwotf_u8 ** const rgba, hwotf_u32 * const width, hwotf_u32 * const height)
+{
+    static const hwotf_u8 signature[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n' };
+    const hwotf_u8 * const p = (const hwotf_u8 *)data;
+    if (p == HWOTF_NULL || len < 33u) return hwotf_error;
+    for (int i = 0; i < 8; i++)
+    {
+        if (p[i] != signature[i]) return hwotf_error;
+    }
+    if (hwotf__be32(p + 8u) != 13u || hwotf__be32(p + 12u) != HWOTF_TAG('I', 'H', 'D', 'R')) return hwotf_error;
+    const hwotf_u32 w = hwotf__be32(p + 16u), h = hwotf__be32(p + 20u), depth = p[24], type = p[25];
+    if (w == 0u || h == 0u || w > 16384u || h > 16384u || p[26] != 0u || p[27] != 0u) return hwotf_error;
+    if (p[28] != 0u) return hwotf_unsupported; // (interlaced)
+    const hwotf_u32 channels = type == 0u ? 1u : type == 2u ? 3u : type == 3u ? 1u : type == 4u ? 2u : type == 6u ? 4u : 0u;
+    const hwotf_bool depth_ok = type == 0u ? (depth == 1u || depth == 2u || depth == 4u || depth == 8u || depth == 16u) :
+        type == 3u ? (depth == 1u || depth == 2u || depth == 4u || depth == 8u) : (depth == 8u || depth == 16u);
+    if (channels == 0u || !depth_ok) return hwotf_error;
+    const hwotf_size row = ((hwotf_size)w * channels * depth + 7u) / 8u;
+    const hwotf_size raw = (hwotf_size)h * (row + 1u);
+    const hwotf_size pixels = (hwotf_size)w * h * 4u;
+    const hwotf_size need = pixels + raw;
+    if (required_size != HWOTF_NULL) *required_size = need;
+    if (buffer == HWOTF_NULL || cap < need) return hwotf_alloc;
+    hwotf_u8 * const out = (hwotf_u8 *)buffer;
+    hwotf_u8 * const lines = out + pixels;
+    // its palette and transparency, and its first IDAT
+    hwotf_u8 palette[256 * 4];
+    for (int i = 0; i < 256; i++) palette[4 * i] = palette[4 * i + 1] = palette[4 * i + 2] = 0, palette[4 * i + 3] = 255;
+    hwotf_i32 key[3] = { -1, -1, -1 };
+    hwotf_size at = 33u, idat = 0;
+    while (at + 12u <= len)
+    {
+        const hwotf_u32 n = hwotf__be32(p + at), tag = hwotf__be32(p + at + 4u);
+        if (n > len - at - 12u) return hwotf_error;
+        const hwotf_u8 * const c = p + at + 8u;
+        if (tag == HWOTF_TAG('P', 'L', 'T', 'E'))
+        {
+            for (hwotf_u32 i = 0; i < n / 3u && i < 256u; i++) palette[4 * i] = c[3 * i], palette[4 * i + 1] = c[3 * i + 1], palette[4 * i + 2] = c[3 * i + 2];
+        }
+        else if (tag == HWOTF_TAG('t', 'R', 'N', 'S'))
+        {
+            if (type == 3u) for (hwotf_u32 i = 0; i < n && i < 256u; i++) palette[4 * i + 3] = c[i];
+            else if (type == 0u && n >= 2u) key[0] = (hwotf_i32)(c[0] << 8 | c[1]);
+            else if (type == 2u && n >= 6u) key[0] = (hwotf_i32)(c[0] << 8 | c[1]), key[1] = (hwotf_i32)(c[2] << 8 | c[3]), key[2] = (hwotf_i32)(c[4] << 8 | c[5]);
+        }
+        else if (tag == HWOTF_TAG('I', 'D', 'A', 'T') && idat == 0u) idat = at;
+        else if (tag == HWOTF_TAG('I', 'E', 'N', 'D')) break;
+        at += 12u + n;
+    }
+    if (idat == 0u) return hwotf_error;
+    hwotf__inflate s = { .png = p, .png_len = len, .at = idat + 8u, .left = hwotf__be32(p + idat), .out = lines, .cap = raw };
+    hwotf__inflate_run(&s);
+    if (s.len != raw) return hwotf_error;
+    // unfiltered in place, a row from the one above
+    const hwotf_size bpp = (channels * depth + 7u) / 8u;
+    for (hwotf_u32 y = 0; y < h; y++)
+    {
+        hwotf_u8 * const line = lines + (hwotf_size)y * (row + 1u);
+        const hwotf_u32 filter = line[0];
+        hwotf_u8 * const cur = line + 1;
+        const hwotf_u8 * const up = y > 0u ? line - row : HWOTF_NULL;
+        if (filter > 4u) return hwotf_error;
+        for (hwotf_size i = 0; i < row; i++)
+        {
+            const hwotf_i32 a = i >= bpp ? cur[i - bpp] : 0, b = up != HWOTF_NULL ? up[i] : 0, cc = i >= bpp && up != HWOTF_NULL ? up[i - bpp] : 0;
+            const hwotf_u32 pred = filter == 1u ? (hwotf_u32)a : filter == 2u ? (hwotf_u32)b : filter == 3u ? (hwotf_u32)((a + b) / 2) : filter == 4u ? hwotf__paeth(a, b, cc) : 0u;
+            cur[i] = (hwotf_u8)(cur[i] + pred);
+        }
+    }
+    // RGBA (16 bits: their high bytes; gray scaled up)
+    for (hwotf_u32 y = 0; y < h; y++)
+    {
+        const hwotf_u8 * const cur = lines + (hwotf_size)y * (row + 1u) + 1;
+        for (hwotf_u32 x = 0; x < w; x++)
+        {
+            hwotf_u8 * const o = out + ((hwotf_size)y * w + x) * 4u;
+            hwotf_u32 v[4] = { 0, 0, 0, 255 }, raw16[3] = { 0, 0, 0 };
+            if (depth < 8u)
+            {
+                const hwotf_size bit = (hwotf_size)x * depth;
+                const hwotf_u32 sample = (cur[bit / 8u] >> (8u - depth - (bit % 8u))) & ((1u << depth) - 1u);
+                if (type == 3u)
+                {
+                    for (int k = 0; k < 4; k++) v[k] = palette[4u * sample + (hwotf_u32)k];
+                }
+                else
+                {
+                    v[0] = v[1] = v[2] = sample * 255u / ((1u << depth) - 1u), raw16[0] = sample;
+                }
+            }
+            else
+            {
+                const hwotf_u32 step = depth / 8u;
+                const hwotf_u8 * const s8 = cur + (hwotf_size)x * channels * step;
+                hwotf_u32 c[4];
+                for (hwotf_u32 k = 0; k < channels; k++) c[k] = s8[k * step], raw16[k < 3u ? k : 2u] = step == 2u ? (hwotf_u32)(s8[k * step] << 8 | s8[k * step + 1u]) : s8[k * step];
+                if (type == 3u) for (int k = 0; k < 4; k++) v[k] = palette[4u * c[0] + (hwotf_u32)k];
+                else if (type == 0u) v[0] = v[1] = v[2] = c[0];
+                else if (type == 4u) v[0] = v[1] = v[2] = c[0], v[3] = c[1];
+                else if (type == 2u) v[0] = c[0], v[1] = c[1], v[2] = c[2];
+                else v[0] = c[0], v[1] = c[1], v[2] = c[2], v[3] = c[3];
+            }
+            if (type == 0u && key[0] >= 0 && raw16[0] == (hwotf_u32)key[0]) v[3] = 0u;
+            if (type == 2u && key[0] >= 0 && raw16[0] == (hwotf_u32)key[0] && raw16[1] == (hwotf_u32)key[1] && raw16[2] == (hwotf_u32)key[2]) v[3] = 0u;
+            o[0] = (hwotf_u8)v[0], o[1] = (hwotf_u8)v[1], o[2] = (hwotf_u8)v[2], o[3] = (hwotf_u8)v[3];
+        }
+    }
+    *rgba = out, *width = w, *height = h;
     return hwotf_ok;
 }
 
