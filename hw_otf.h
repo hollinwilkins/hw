@@ -575,6 +575,23 @@ HWOTF_EXPORT hwotf_result hwotf_get_glyph_bitmap(const hwotf_font * font, hwotf_
 HWOTF_EXPORT hwotf_result hwotf_unpack_glyph_bitmap(const hwotf_font * font, hwotf_u32 strike, hwotf_u32 glyph,
     hwotf_u8 * out, hwotf_size cap, hwotf_size * required_size);
 
+/* ---- pixel fonts: outlines drawn on a grid ---- */
+
+// The size in font units of one pixel of a font drawn on a grid: the
+// largest unit its ascender and descender are whole multiples of, and 95% of
+// its advances are (at most an em's quarter, at least its 128th); 0: none
+// found (the caller says).
+HWOTF_EXPORT hwotf_u32 hwotf_pixel_unit(const hwotf_font * font);
+// A glyph in pixel mode: one pixel per unit of the grid, on where its
+// centre is inside the outline (non-zero), then each pixel scale by scale
+// (so a size is always the smallest's whole multiple). Into bitmap (8-bit,
+// 0 or 255, its box the pixels lit, its pixels in buffer: *pixels). The buffer: its outline's
+// scratch, its edges and its pixels; too small (or NULL), hwotf_alloc and
+// what it needs in *required_size (another call with that may need more
+// once its outline's read: call again while it's hwotf_alloc).
+HWOTF_EXPORT hwotf_result hwotf_rasterize_pixels(const hwotf_font * font, const float * coords, hwotf_u32 glyph, hwotf_u32 unit, hwotf_u32 scale,
+    hwotf_size buffer_len, void * buffer, hwotf_size * required_size, hwotf_glyph_bitmap * bitmap, hwotf_u8 ** pixels);
+
 #endif // HWOTF_H
 
 #ifdef HWOTF_IMPLEMENTATION
@@ -3159,6 +3176,208 @@ HWOTF_EXPORT hwotf_result hwotf_unpack_glyph_bitmap(const hwotf_font * font, con
     if (cap < n) return hwotf_alloc;
     for (hwotf_size i = 0; i < n; i++) out[i] = 0;
     return hwotf__draw_glyph_bitmap(font, strike, glyph, out, b.width, b.height, 0, 0, 0);
+}
+
+/************************************* pixel fonts *************************************/
+
+// (a glyph's advance in units, from hmtx)
+static hwotf_u32 hwotf__hmtx_advance(const hwotf_font * f, const hwotf_u32 glyph)
+{
+    if (f->hmetric_count == 0u) return 0u;
+    const hwotf_u32 m = glyph < f->hmetric_count ? glyph : f->hmetric_count - 1u;
+    return f->hmtx.length >= 4u * (m + 1u) ? hwotf__u16(f, f->hmtx.offset + 4u * m) : 0u;
+}
+
+HWOTF_EXPORT hwotf_u32 hwotf_pixel_unit(const hwotf_font * font)
+{
+    const hwotf_u32 em = font->units_per_em;
+    if (em < 4u || font->hhea.length < 8u) return 0u;
+    const hwotf_i32 asc = hwotf__i16(font, font->hhea.offset + 4u), desc = hwotf__i16(font, font->hhea.offset + 6u);
+    const hwotf_u32 lo = em / 128u > 0u ? em / 128u : 1u;
+    for (hwotf_u32 u = em / 4u; u >= lo; u--)
+    {
+        if ((asc < 0 ? -asc : asc) % (hwotf_i32)u != 0 || (desc < 0 ? -desc : desc) % (hwotf_i32)u != 0) continue;
+        hwotf_u32 all = 0, whole = 0;
+        for (hwotf_u32 g = 0; g < font->glyph_count; g++)
+        {
+            const hwotf_u32 a = hwotf__hmtx_advance(font, g);
+            if (a == 0u) continue;
+            all++;
+            if (a % u == 0u) whole++;
+        }
+        if (all > 0u && whole * 100u >= all * 95u) return u;
+    }
+    return 0u;
+}
+
+// (an outline as edges: counted and bounded first, then kept)
+typedef struct hwotf__edges
+{
+    float * e;
+    hwotf_u32 n, cap;
+    float sx, sy, x, y;
+    float x0, y0, x1, y1;
+} hwotf__edges;
+
+static void hwotf__edge(hwotf__edges * const s, const float x, const float y)
+{
+    if (s->n == 0u && s->e == HWOTF_NULL && s->x0 > s->x1) s->x0 = s->x1 = x, s->y0 = s->y1 = y;
+    if (x < s->x0) s->x0 = x;
+    if (x > s->x1) s->x1 = x;
+    if (y < s->y0) s->y0 = y;
+    if (y > s->y1) s->y1 = y;
+    if (s->y != y)
+    {
+        if (s->e != HWOTF_NULL && s->n < s->cap)
+        {
+            float * const o = s->e + 4u * s->n;
+            o[0] = s->x, o[1] = s->y, o[2] = x, o[3] = y;
+        }
+        s->n++;
+    }
+    s->x = x, s->y = y;
+}
+
+static void hwotf__edges_move(void * user, const float x, const float y)
+{
+    hwotf__edges * const s = (hwotf__edges *)user;
+    hwotf__edge(s, s->sx, s->sy);
+    s->sx = s->x = x, s->sy = s->y = y;
+    hwotf__edge(s, x, y);
+}
+
+static void hwotf__edges_line(void * user, const float x, const float y) { hwotf__edge((hwotf__edges *)user, x, y); }
+
+static void hwotf__edges_quad(void * user, const float cx, const float cy, const float x, const float y)
+{
+    hwotf__edges * const s = (hwotf__edges *)user;
+    const float x0 = s->x, y0 = s->y;
+    for (int i = 1; i <= 16; i++)
+    {
+        const float t = (float)i / 16.0f, u = 1.0f - t;
+        hwotf__edge(s, u * u * x0 + 2.0f * u * t * cx + t * t * x, u * u * y0 + 2.0f * u * t * cy + t * t * y);
+    }
+}
+
+static void hwotf__edges_cubic(void * user, const float c1x, const float c1y, const float c2x, const float c2y, const float x, const float y)
+{
+    hwotf__edges * const s = (hwotf__edges *)user;
+    const float x0 = s->x, y0 = s->y;
+    for (int i = 1; i <= 24; i++)
+    {
+        const float t = (float)i / 24.0f, u = 1.0f - t;
+        hwotf__edge(s, u * u * u * x0 + 3.0f * u * u * t * c1x + 3.0f * u * t * t * c2x + t * t * t * x,
+            u * u * u * y0 + 3.0f * u * u * t * c1y + 3.0f * u * t * t * c2y + t * t * t * y);
+    }
+}
+
+static void hwotf__edges_close(void * user)
+{
+    hwotf__edges * const s = (hwotf__edges *)user;
+    hwotf__edge(s, s->sx, s->sy);
+}
+
+static hwotf_size hwotf__align8(const hwotf_size n) { return (n + 7u) & ~(hwotf_size)7u; }
+
+// (a ceiling to an integer, without the C library)
+static hwotf_i32 hwotf__ceil(const float v)
+{
+    const hwotf_i32 i = (hwotf_i32)v;
+    return (float)i < v ? i + 1 : i;
+}
+
+HWOTF_EXPORT hwotf_result hwotf_rasterize_pixels(const hwotf_font * font, const float * coords, const hwotf_u32 glyph, const hwotf_u32 unit, const hwotf_u32 scale,
+    const hwotf_size buffer_len, void * const buffer, hwotf_size * const required_size, hwotf_glyph_bitmap * const bitmap, hwotf_u8 ** const pixels)
+{
+    if (unit == 0u || scale == 0u || scale > 64u || glyph >= font->glyph_count) return hwotf_error;
+    const hwotf_size scratch = hwotf__align8(hwotf_font_buffer_size(font));
+    // (first: its outline's scratch and a little)
+    if (buffer == HWOTF_NULL || buffer_len < scratch + 64u)
+    {
+        if (required_size != HWOTF_NULL) *required_size = scratch + 4096u;
+        return hwotf_alloc;
+    }
+    // its edges counted and bounded
+    hwotf__edges s = { .x0 = 1.0f, .x1 = 0.0f };
+    const hwotf_sink sink = { &s, hwotf__edges_move, hwotf__edges_line, hwotf__edges_quad, hwotf__edges_cubic, hwotf__edges_close };
+    hwotf_size need = 0;
+    hwotf_result r = hwotf_glyph_outline(font, coords, glyph, &sink, scratch, buffer, &need);
+    if (r != hwotf_ok) return r;
+    hwotf__edge(&s, s.sx, s.sy);
+    // its pixels: the cells whose centres its box holds
+    const float u = (float)unit;
+    hwotf_i32 c0 = 0, c1 = 0, r0 = 0, r1 = 0;
+    if (s.x0 <= s.x1)
+    {
+        c0 = hwotf__floor(s.x0 / u), c1 = hwotf__ceil(s.x1 / u);
+        r0 = hwotf__floor(s.y0 / u), r1 = hwotf__ceil(s.y1 / u);
+    }
+    const hwotf_u32 w = (hwotf_u32)(c1 - c0), h = (hwotf_u32)(r1 - r0);
+    if (w > 1024u || h > 1024u) return hwotf_error;
+    const hwotf_size edges_bytes = hwotf__align8((hwotf_size)s.n * 4u * sizeof(float));
+    const hwotf_size cells = (hwotf_size)w * h;
+    const hwotf_size total = scratch + edges_bytes + cells + cells * scale * scale;
+    if (required_size != HWOTF_NULL) *required_size = total;
+    if (buffer_len < total) return hwotf_alloc;
+    // kept
+    hwotf_u8 * const base = (hwotf_u8 *)buffer;
+    hwotf__edges e = { .e = (float *)(void *)(base + scratch), .cap = s.n, .x0 = 1.0f, .x1 = 0.0f };
+    const hwotf_sink keep = { &e, hwotf__edges_move, hwotf__edges_line, hwotf__edges_quad, hwotf__edges_cubic, hwotf__edges_close };
+    r = hwotf_glyph_outline(font, coords, glyph, &keep, scratch, buffer, &need);
+    if (r != hwotf_ok) return r;
+    hwotf__edge(&e, e.sx, e.sy);
+    const hwotf_u32 n = e.n < e.cap ? e.n : e.cap;
+    // each cell's centre: inside by non-zero winding (a ray to the right)
+    hwotf_u8 * const cell = base + scratch + edges_bytes;
+    for (hwotf_u32 j = 0; j < h; j++)
+    {
+        const float py = ((float)(r1 - 1 - (hwotf_i32)j) + 0.5f) * u;
+        for (hwotf_u32 i = 0; i < w; i++)
+        {
+            const float px = ((float)(c0 + (hwotf_i32)i) + 0.5f) * u;
+            hwotf_i32 winding = 0;
+            for (hwotf_u32 k = 0; k < n; k++)
+            {
+                const float * const ed = e.e + 4u * k;
+                const float ay = ed[1], by = ed[3];
+                if ((ay <= py) == (by <= py)) continue;
+                const float x = ed[0] + (py - ay) * (ed[2] - ed[0]) / (by - ay);
+                if (x > px) winding += by > ay ? 1 : -1;
+            }
+            cell[(hwotf_size)j * w + i] = winding != 0 ? 255u : 0u;
+        }
+    }
+    // its box: the cells lit (its outline's bounds can reach past them)
+    hwotf_u32 i0 = w, i1 = 0, j0 = h, j1 = 0;
+    for (hwotf_u32 j = 0; j < h; j++)
+    {
+        for (hwotf_u32 i = 0; i < w; i++)
+        {
+            if (cell[(hwotf_size)j * w + i] == 0u) continue;
+            if (i < i0) i0 = i;
+            if (i + 1u > i1) i1 = i + 1u;
+            if (j < j0) j0 = j;
+            if (j + 1u > j1) j1 = j + 1u;
+        }
+    }
+    if (i0 >= i1) i0 = i1 = j0 = j1 = 0;
+    // each cell scale by scale
+    hwotf_u8 * const out = cell + cells;
+    const hwotf_u32 ow = (i1 - i0) * scale, oh = (j1 - j0) * scale;
+    for (hwotf_u32 y = 0; y < oh; y++)
+    {
+        for (hwotf_u32 x = 0; x < ow; x++) out[(hwotf_size)y * ow + x] = cell[(hwotf_size)(j0 + y / scale) * w + i0 + x / scale];
+    }
+    const hwotf_u32 advance = hwotf__hmtx_advance(font, glyph);
+    *bitmap = (hwotf_glyph_bitmap){
+        .width = (hwotf_u16)ow, .height = (hwotf_u16)oh,
+        .bearing_x = (hwotf_i16)((c0 + (hwotf_i32)i0) * (hwotf_i32)scale), .bearing_y = (hwotf_i16)((r1 - (hwotf_i32)j0) * (hwotf_i32)scale),
+        .advance = (hwotf_u16)(((advance + unit / 2u) / unit) * scale),
+        .format = hwotf_bitmap_bits, .bit_depth = 8, .bit_aligned = 0,
+        .data = out, .data_len = (hwotf_u32)((hwotf_size)ow * oh),
+    };
+    if (pixels != HWOTF_NULL) *pixels = out;
+    return hwotf_ok;
 }
 
 #endif // HWOTF_IMPLEMENTATION_DONE
