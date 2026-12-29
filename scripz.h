@@ -2997,9 +2997,12 @@ SCRIPZ_EXPORT scripz_result scripz_set_family(scripz_api * const api, const char
     scope->families_len = 0;
     scope->families = SCRIPZ_NULL;
 
-    int start = 0, end = 0, trim_end = 0;
+    // (each of its ';'-separated names, trimmed of spaces; one not found
+    // skipped; never read past its end)
+    int start = 0, end = 0;
     while (name[end] != 0)
     {
+        int trim_end = start - 1;
         scripz_bool is_trimming = scripz_true;
         while (name[end] != 0 && name[end] != ';')
         {
@@ -3015,21 +3018,20 @@ SCRIPZ_EXPORT scripz_result scripz_set_family(scripz_api * const api, const char
             end++;
         }
 
-        const char * const family_name = name + start;
-
-        const scripz_u32 * const family = scripz__fonts_get_family_n(
+        const scripz_u32 * const family = trim_end >= start ? scripz__fonts_get_family_n(
             api->text->fonts,
-            family_name,
+            name + start,
             (scripz_size)(trim_end - start + 1)
-        );
-        if (family == SCRIPZ_NULL) continue;
+        ) : SCRIPZ_NULL;
+        if (family != SCRIPZ_NULL)
+        {
+            scripz_u32 * const add_family = scripz__u32_list_append(&api->families);
+            *add_family = *family;
+            scope->families_len++;
+            if (scope->families == SCRIPZ_NULL) scope->families = add_family;
+        }
 
-        scripz_u32 * const add_family = scripz__u32_list_append(&api->families);
-        *add_family = *family;
-        scope->families_len++;
-        if (scope->families == SCRIPZ_NULL) scope->families = add_family;
-
-        end++;
+        if (name[end] == ';') end++;
         start = end;
     }
 

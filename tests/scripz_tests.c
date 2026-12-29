@@ -146,6 +146,30 @@ static void test_variations_vary_shaping_and_outlines(void)
     }
 }
 
+// a family list: its names trimmed, one not found skipped (before a ';'
+// too: it once read the same name forever), and nothing read past its end
+// (each copied to an allocation of exactly its bytes)
+static void test_family_lists(void)
+{
+    const char * const lists[] = { "Open Sans", " Open Sans ", "Missing; Open Sans", "Open Sans;", "Open Sans; Missing" };
+    for (size_t i = 0; i < sizeof(lists) / sizeof(lists[0]); i++)
+    {
+        const size_t n = strlen(lists[i]) + 1;
+        char * const name = (char *)malloc(n);
+        memcpy(name, lists[i], n);
+        scripz_text * const text = text_new();
+        TEST_ASSERT_EQUAL(scripz_ok, scripz_begin(sz, text));
+        scripz_set_family(sz, name);
+        scripz_write(sz, "Wdth");
+        finish(text);
+        float w = 0.0f, h = 0.0f;
+        scripz_text_measure(text, &w, &h);
+        TEST_ASSERT_GREATER_THAN_FLOAT(0.0f, w);
+        scripz_text_deinit_alloc(text, &mems_system_allocator);
+        free(name);
+    }
+}
+
 static void test_variation_coordinates(void)
 {
     // wdth 75 is the axis minimum: -1, and narrower than the default
@@ -525,6 +549,7 @@ int main(void)
 
     UNITY_BEGIN();
     RUN_TEST(test_variations_vary_shaping_and_outlines);
+    RUN_TEST(test_family_lists);
     RUN_TEST(test_variation_coordinates);
     RUN_TEST(test_static_fonts_have_no_coordinates);
     RUN_TEST(test_paragraphs);
