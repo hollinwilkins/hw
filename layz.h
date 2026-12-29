@@ -89,6 +89,17 @@ USING IT
     (it doesn't size from its children); they clip, scroll, paint and hit as
     other children do.
 
+    Transforms (drawing and input, not layout: a node's laid out as if it
+    had none, as CSS's): transformed, its transform (a 4x4 matrix, column
+    by column as CSS's matrix3d) about its origin (a fraction of its size;
+    by default its center, or its rect's pivot in an anchor parent), seen
+    through its parent's perspective (pixels from its plane to the camera,
+    at its perspective_origin). 3D is flattened: each node onto its parent's
+    plane. After a layout, layz_world is a node's place on the screen (a
+    homography from its layout space); visible is its bounds' there;
+    layz_hit finds the node under a point through them, and events reach
+    each node with their positions in its layout space (layz_to_local).
+
     Input: give a node an id and an events mask (layz_events_click, _tap,
     _scroll, _hover, _drag, _pinch, and their _stop bits), and its kind a
     handle_event. Events bubble from the node under the pointer up through
@@ -676,6 +687,10 @@ struct layz_node
     // bools above, as they pack)
     layz_bool clip_fits;
     layz_bool floating_clipped;
+    // (transformed, origin_set and perspective_origin_set: told of below)
+    layz_bool transformed;
+    layz_bool origin_set;
+    layz_bool perspective_origin_set;
     float line_gap;
     layz_align align_lines;
     // a grid's tracks (set when its mode's grid, else NULL), and how it lays
@@ -695,6 +710,17 @@ struct layz_node
     // in its parent's anchor mode: its rect (layz_rect; all 0: at its
     // parent's content's top left, at its own size)
     layz_rect rect;
+
+    // its transform, when transformed (above): a 4x4 matrix (column by
+    // column, as CSS's matrix3d) about its origin, when origin_set (a
+    // fraction of its size; else its center, or its rect's pivot in an
+    // anchor parent). Its children seen through a camera perspective pixels
+    // from its plane (0: none), at its perspective_origin when
+    // perspective_origin_set (a fraction of its size; else its center)
+    float transform[16];
+    layz_point origin;
+    float perspective;
+    layz_point perspective_origin;
 
     // children cut off at its bounds, and moved by scroll (a scroll view's
     // offset: negative to see further right or down). Along a clipped axis
@@ -753,6 +779,9 @@ struct layz_node
         float definite;
         layz_u32 cell[4];
         layz_bounds clip;
+        // its place on the screen (a homography by rows, from its layout
+        // space; LAYZ__WORLD in flags: not the identity)
+        float world[9];
         layz_u32 flags;
         layz_node * next_layer;
         layz_node * prev_layer;
@@ -807,6 +836,16 @@ LAYZ_EXPORT layz_node * layz_iter_next(layz_iter * it);
 // the deepest there, whatever handles it found by its parents. LAYZ_NULL:
 // none (after a layout of root).
 LAYZ_EXPORT layz_node * layz_hit(layz_node * root, layz_point point);
+
+// A node's place on the screen after a layout (its transforms' and those
+// above it): h, a homography by rows from its layout space ((x, y) at
+// (h0 x + h1 y + h2, h3 x + h4 y + h5) over h6 x + h7 y + h8); layz_false
+// when it's the identity (h set to it all the same)
+LAYZ_EXPORT layz_bool layz_world(const layz_node * node, float h[9]);
+// a point on the screen in node's layout space, and back (layz_false: it
+// doesn't land on its plane, or behind its camera)
+LAYZ_EXPORT layz_bool layz_to_local(const layz_node * node, layz_point screen, layz_point * local);
+LAYZ_EXPORT layz_bool layz_to_screen(const layz_node * node, layz_point local, layz_point * screen);
 
 // A scroll container's (clipping) scroll range from its last layout: scroll
 // goes from the returned (0 or negative, its content past its size) to 0.
@@ -946,6 +985,8 @@ LAYZ_EXPORT void layz_scroll_into_view(layz_node * node, void * userdata);
 
 #define LAYZ__PLACED 1u
 #define LAYZ__PLACING 2u
+// (its world isn't the identity: it or a node above it transformed)
+#define LAYZ__WORLD 4u
 #define LAYZ__CELLED 4u
 #define LAYZ__HUGE 3.0e38f
 
@@ -969,6 +1010,14 @@ LAYZ_INLINE float layz__pad(const layz_node * const n, const int axis)
 }
 
 LAYZ_INLINE float layz__at(const layz_point p, const int axis) { return axis == 0 ? p.x : p.y; }
+LAYZ_INLINE layz_point layz__point(const float x, const float y)
+{
+    layz_point p;
+    p.x = x;
+    p.y = y;
+    return p;
+}
+LAYZ_INLINE layz_point layz__sub(const layz_point a, const layz_point b) { return layz__point(a.x - b.x, a.y - b.y); }
 
 LAYZ_INLINE float layz__clamp(const layz_sizing * const s, const float v)
 {
@@ -2375,6 +2424,156 @@ LAYZ_INLINE layz_bool layz__holds(const layz_bounds b, const layz_point p)
     return p.x >= b.min.x && p.x < b.max.x && p.y >= b.min.y && p.y < b.max.y;
 }
 
+/* ---- transforms ---- */
+
+// (a 3x3's product, by rows: a then b's... a times b)
+static void layz__mul3(const float * const a, const float * const b, float * const out)
+{
+    float r[9];
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++) r[i * 3 + j] = a[i * 3] * b[j] + a[i * 3 + 1] * b[3 + j] + a[i * 3 + 2] * b[6 + j];
+    LAYZ_MEMCPY(out, r, sizeof(r));
+}
+
+// (a 3x3's inverse: layz_false when it has none)
+static layz_bool layz__invert3(const float * const m, float * const out)
+{
+    const float c0 = m[4] * m[8] - m[5] * m[7], c1 = m[5] * m[6] - m[3] * m[8], c2 = m[3] * m[7] - m[4] * m[6];
+    const float det = m[0] * c0 + m[1] * c1 + m[2] * c2;
+    if (!(det > 1e-12f || det < -1e-12f)) return layz_false;
+    const float k = 1.0f / det;
+    out[0] = c0 * k, out[1] = (m[2] * m[7] - m[1] * m[8]) * k, out[2] = (m[1] * m[5] - m[2] * m[4]) * k;
+    out[3] = c1 * k, out[4] = (m[0] * m[8] - m[2] * m[6]) * k, out[5] = (m[2] * m[3] - m[0] * m[5]) * k;
+    out[6] = c2 * k, out[7] = (m[1] * m[6] - m[0] * m[7]) * k, out[8] = (m[0] * m[4] - m[1] * m[3]) * k;
+    return layz_true;
+}
+
+// (a point through a homography: layz_false behind its camera)
+static layz_bool layz__apply3(const float * const h, const layz_point p, layz_point * const out)
+{
+    const float w = h[6] * p.x + h[7] * p.y + h[8];
+    if (!(w > 1e-6f)) return layz_false;
+    out->x = (h[0] * p.x + h[1] * p.y + h[2]) / w;
+    out->y = (h[3] * p.x + h[4] * p.y + h[5]) / w;
+    return layz_true;
+}
+
+// a node's world (its parent's placed first): its parent's, times its
+// transform about its origin seen through its parent's perspective,
+// flattened onto its parent's plane (z 0: a 4x4's x, y and w rows and
+// columns)
+static void layz__place_world(layz_node * const n)
+{
+    const layz_node * const p = n->parent;
+    const layz_bool above = p != LAYZ_NULL && (p->layz__.flags & LAYZ__WORLD) != 0u;
+    n->layz__.flags &= ~LAYZ__WORLD;
+    if (!n->transformed)
+    {
+        if (above)
+        {
+            LAYZ_MEMCPY(n->layz__.world, p->layz__.world, sizeof(n->layz__.world));
+            n->layz__.flags |= LAYZ__WORLD;
+        }
+        return;
+    }
+    // (row by row: c[r][k], from the column by column transform)
+    const float w = n->layz__.size[0], h = n->layz__.size[1];
+    const layz_point o = n->origin_set ? n->origin : layz__anchored(n) ? n->rect.pivot : layz__point(0.5f, 0.5f);
+    const float ox = n->bounds.min.x + w * o.x, oy = n->bounds.min.y + h * o.y;
+    float c[16];
+    for (int r = 0; r < 4; r++) for (int k = 0; k < 4; k++) c[r * 4 + k] = n->transform[k * 4 + r];
+    // about its origin: T(o) M T(-o)
+    for (int r = 0; r < 4; r++) c[r * 4 + 3] -= c[r * 4 + 0] * ox + c[r * 4 + 1] * oy;
+    for (int k = 0; k < 4; k++) c[0 * 4 + k] += ox * c[3 * 4 + k], c[1 * 4 + k] += oy * c[3 * 4 + k];
+    // its parent's perspective about its perspective origin: T(q) P T(-q),
+    // P's w row (0, 0, -1/d, 1)
+    if (p != LAYZ_NULL && p->perspective > 0.0f)
+    {
+        const layz_point po = p->perspective_origin_set ? p->perspective_origin : layz__point(0.5f, 0.5f);
+        const float qx = p->bounds.min.x + p->layz__.size[0] * po.x, qy = p->bounds.min.y + p->layz__.size[1] * po.y;
+        for (int k = 0; k < 4; k++) c[0 * 4 + k] -= qx * c[3 * 4 + k], c[1 * 4 + k] -= qy * c[3 * 4 + k];
+        for (int k = 0; k < 4; k++) c[3 * 4 + k] -= c[2 * 4 + k] / p->perspective;
+        for (int k = 0; k < 4; k++) c[0 * 4 + k] += qx * c[3 * 4 + k], c[1 * 4 + k] += qy * c[3 * 4 + k];
+    }
+    const float local[9] = { c[0], c[1], c[3], c[4], c[5], c[7], c[12], c[13], c[15] };
+    if (above) layz__mul3(p->layz__.world, local, n->layz__.world);
+    else LAYZ_MEMCPY(n->layz__.world, local, sizeof(local));
+    n->layz__.flags |= LAYZ__WORLD;
+}
+
+// (a box's bounds on the screen through a homography: in front of the
+// camera, else the area's)
+static layz_bounds layz__world_bounds(const float * const h, const layz_bounds b, const layz_bounds area)
+{
+    const layz_point corners[4] = { b.min, layz__point(b.max.x, b.min.y), b.max, layz__point(b.min.x, b.max.y) };
+    layz_bounds r;
+    for (int i = 0; i < 4; i++)
+    {
+        layz_point q;
+        if (!layz__apply3(h, corners[i], &q)) return area;
+        if (i == 0) r.min = r.max = q;
+        r.min.x = layz__min(r.min.x, q.x), r.min.y = layz__min(r.min.y, q.y);
+        r.max.x = layz__max(r.max.x, q.x), r.max.y = layz__max(r.max.y, q.y);
+    }
+    return r;
+}
+
+LAYZ_EXPORT layz_bool layz_world(const layz_node * const node, float h[9])
+{
+    const layz_bool on = node != LAYZ_NULL && (node->layz__.flags & LAYZ__WORLD) != 0u;
+    if (h == LAYZ_NULL) return on;
+    if (on) LAYZ_MEMCPY(h, node->layz__.world, 9u * sizeof(float));
+    else
+    {
+        const float identity[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+        LAYZ_MEMCPY(h, identity, sizeof(identity));
+    }
+    return on;
+}
+
+LAYZ_EXPORT layz_bool layz_to_local(const layz_node * const node, const layz_point screen, layz_point * const local)
+{
+    if (node == LAYZ_NULL || local == LAYZ_NULL) return layz_false;
+    if ((node->layz__.flags & LAYZ__WORLD) == 0u)
+    {
+        *local = screen;
+        return layz_true;
+    }
+    float inverse[9];
+    return layz__invert3(node->layz__.world, inverse) && layz__apply3(inverse, screen, local);
+}
+
+LAYZ_EXPORT layz_bool layz_to_screen(const layz_node * const node, const layz_point local, layz_point * const screen)
+{
+    if (node == LAYZ_NULL || screen == LAYZ_NULL) return layz_false;
+    if ((node->layz__.flags & LAYZ__WORLD) == 0u)
+    {
+        *screen = local;
+        return layz_true;
+    }
+    return layz__apply3(node->layz__.world, local, screen);
+}
+
+// whether point (on the screen) is on n: in its visible, and (transformed,
+// or under a transform) in its bounds and in the clips above it, each in
+// its own layout space
+static layz_bool layz__hits(const layz_node * const n, const layz_point point)
+{
+    if (!layz__holds(n->visible, point)) return layz_false;
+    if ((n->layz__.flags & LAYZ__WORLD) == 0u) return layz_true;
+    layz_point at;
+    if (!layz_to_local(n, point, &at) || !layz__holds(n->bounds, at)) return layz_false;
+    for (const layz_node * a = n->parent; a != LAYZ_NULL; a = a->parent)
+    {
+        if (!layz__clips(a, 0) && !layz__clips(a, 1)) continue;
+        if (!layz_to_local(a, point, &at)) return layz_false;
+        if (layz__clips(a, 0) && (at.x < a->bounds.min.x || at.x >= a->bounds.max.x)) return layz_false;
+        if (layz__clips(a, 1) && (at.y < a->bounds.min.y || at.y >= a->bounds.max.y)) return layz_false;
+        if (!layz__in_flow(a) && !a->floating_clipped) break;
+    }
+    return layz_true;
+}
+
 LAYZ_EXPORT layz_node * layz_hit(layz_node * const root, const layz_point point)
 {
     if (root == LAYZ_NULL) return LAYZ_NULL;
@@ -2383,7 +2582,7 @@ LAYZ_EXPORT layz_node * layz_hit(layz_node * const root, const layz_point point)
     {
         for (layz_node * n = layz__last_in_layer(top, top, root); n != LAYZ_NULL; n = layz__prev_in_layer(n, top, root))
         {
-            if (layz__holds(n->visible, point)) return n;
+            if (layz__hits(n, point)) return n;
         }
         top = top == root ? LAYZ_NULL : top->layz__.prev_layer;
     }
@@ -2412,6 +2611,13 @@ LAYZ_INLINE layz_bool layz__good(const float x) { return x >= 0.0f && x <= LAYZ_
 LAYZ_INLINE layz_bool layz__finite(const layz_point p)
 {
     return p.x >= -LAYZ__HUGE && p.x <= LAYZ__HUGE && p.y >= -LAYZ__HUGE && p.y <= LAYZ__HUGE;
+}
+
+// (a transform's numbers, and its origins')
+static layz_bool layz__good_transform(const layz_node * const n)
+{
+    for (int i = 0; i < 16; i++) if (!(n->transform[i] >= -LAYZ__HUGE && n->transform[i] <= LAYZ__HUGE)) return layz_false;
+    return layz__finite(n->origin) && layz__finite(n->perspective_origin);
 }
 
 // (a rect's numbers: read only in an anchor parent)
@@ -2451,7 +2657,8 @@ static layz_bool layz__good_node(const layz_node * const n)
         n->align_self <= layz_self_baseline && layz__good(n->grow) && layz__good(n->line_gap) && n->align_lines <= layz_align_space_evenly &&
         n->floating <= layz_floating_node && n->mode <= layz_layout_anchor && (n->mode == layz_layout_grid) == (n->grid != LAYZ_NULL) &&
         (n->grid == LAYZ_NULL || layz__good_grid(n->grid)) && n->justify_self <= layz_self_baseline && layz__good_sizing(&n->basis) &&
-        (!layz__anchored(n) || layz__good_rect(&n->rect));
+        (!layz__anchored(n) || layz__good_rect(&n->rect)) && layz__good(n->perspective) &&
+        (!n->transformed || layz__good_transform(n));
 }
 
 LAYZ_INLINE float layz__snap1(const float v, const float scale)
@@ -2541,17 +2748,20 @@ LAYZ_EXPORT layz_result layz_layout(layz_node * const root, const float width, c
     for (layz_node * n = root; n != LAYZ_NULL; n = layz__next_pre(n, root, layz_false))
     {
         const layz_bounds around = n == root || (!layz__in_flow(n) && !n->floating_clipped) ? area : n->parent->layz__.clip;
-        n->visible = layz__intersect(n->bounds, around);
+        // (transformed, or under a transform: its bounds' on the screen)
+        layz__place_world(n);
+        const layz_bounds seen = (n->layz__.flags & LAYZ__WORLD) != 0u ? layz__world_bounds(n->layz__.world, n->bounds, area) : n->bounds;
+        n->visible = layz__intersect(seen, around);
         layz_bounds inside = around;
         if (layz__clips(n, 0))
         {
-            inside.min.x = layz__max(inside.min.x, n->bounds.min.x);
-            inside.max.x = layz__min(inside.max.x, n->bounds.max.x);
+            inside.min.x = layz__max(inside.min.x, seen.min.x);
+            inside.max.x = layz__min(inside.max.x, seen.max.x);
         }
         if (layz__clips(n, 1))
         {
-            inside.min.y = layz__max(inside.min.y, n->bounds.min.y);
-            inside.max.y = layz__min(inside.max.y, n->bounds.max.y);
+            inside.min.y = layz__max(inside.min.y, seen.min.y);
+            inside.max.y = layz__min(inside.max.y, seen.max.y);
         }
         n->layz__.clip = layz__intersect(inside, inside);
     }
@@ -2710,7 +2920,21 @@ static layz_node * layz__find(layz_node * const root, const layz_u32 id)
 
 static void layz__tell(layz_node * const n, void * const userdata, const layz_event * const event)
 {
-    if (n->vtable != LAYZ_NULL && n->vtable->handle_event != LAYZ_NULL) n->vtable->handle_event(n, userdata, event);
+    if (n->vtable == LAYZ_NULL || n->vtable->handle_event == LAYZ_NULL) return;
+    if ((n->layz__.flags & LAYZ__WORLD) == 0u)
+    {
+        n->vtable->handle_event(n, userdata, event);
+        return;
+    }
+    // (transformed: its position, its press's and a drag's or pinch's move
+    // in its layout space)
+    layz_event e = *event;
+    layz_point at, before;
+    if (layz_to_local(n, event->position, &at)) e.position = at;
+    if (layz_to_local(n, event->origin, &at)) e.origin = at;
+    if ((event->kind == layz_event_drag || event->kind == layz_event_pinch) &&
+        layz_to_local(n, layz__sub(event->position, event->delta), &before)) e.delta = layz__sub(e.position, before);
+    n->vtable->handle_event(n, userdata, &e);
 }
 
 // the ids of the nodes from n up that handle (handles bit) up to the first
@@ -2836,15 +3060,6 @@ LAYZ_EXPORT layz_bounds layz_scrollbar_thumb(const layz_node * const bar)
     return b;
 }
 
-LAYZ_INLINE layz_point layz__point(const float x, const float y)
-{
-    layz_point p;
-    p.x = x;
-    p.y = y;
-    return p;
-}
-
-LAYZ_INLINE layz_point layz__sub(const layz_point a, const layz_point b) { return layz__point(a.x - b.x, a.y - b.y); }
 
 LAYZ_INLINE float layz__length(const layz_point p) { return LAYZ_SQRT(p.x * p.x + p.y * p.y); }
 

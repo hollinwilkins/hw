@@ -2089,6 +2089,179 @@ static void test_anchor_safety(void)
     check_box(child, 0, 0, 2, 3);
 }
 
+// (a transform: rotation about z, by degrees; a scale; rotation about y)
+static void rotate_z(layz_node * const n, const float degrees)
+{
+    const float r = degrees * 3.14159265f / 180.0f, c = cosf(r), s = sinf(r);
+    const float m[16] = { c, s, 0, 0, -s, c, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    memcpy(n->transform, m, sizeof(m));
+    n->transformed = true;
+}
+static void scale_by(layz_node * const n, const float k)
+{
+    const float m[16] = { k, 0, 0, 0, 0, k, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    memcpy(n->transform, m, sizeof(m));
+    n->transformed = true;
+}
+static void rotate_y(layz_node * const n, const float degrees)
+{
+    const float r = degrees * 3.14159265f / 180.0f, c = cosf(r), s = sinf(r);
+    const float m[16] = { c, 0, -s, 0, 0, 1, 0, 0, s, 0, c, 0, 0, 0, 0, 1 };
+    memcpy(n->transform, m, sizeof(m));
+    n->transformed = true;
+}
+
+static void check_point(const layz_point p, const float x, const float y)
+{
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, x, p.x);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, y, p.y);
+}
+
+// transforms (drawing and input, not layout): a box turned about its
+// center, where it's hit and seen (its layout the same); scaled about its
+// top left, a child under it carried along; turned in its parent's
+// perspective (narrower, its center where it was); its clip turned with it
+static void test_transforms(void)
+{
+    layz_node * const root = node(0);
+    root->width = fixed(200), root->height = fixed(200);
+    root->mode = layz_layout_anchor;
+    layz_node * const box = node(1);
+    box->rect.offset_min = (layz_point){ 10, 10 };
+    box->width = fixed(40), box->height = fixed(20);
+    // (anchored: about its pivot, its top left, unless its origin's set)
+    box->origin = (layz_point){ 0.5f, 0.5f }, box->origin_set = true;
+    rotate_z(box, 90);
+    layz_append_child(root, box);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 200, 200, &word_size));
+    check_box(box, 10, 10, 40, 20);
+    // (turned about (30, 20): 20 wide, 40 tall)
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 20, box->visible.min.x);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0, box->visible.min.y);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 40, box->visible.max.x);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 40, box->visible.max.y);
+    TEST_ASSERT_TRUE(layz_world(box, NULL));
+    TEST_ASSERT_FALSE(layz_world(root, NULL));
+    TEST_ASSERT_EQUAL_PTR(box, layz_hit(root, (layz_point){ 30, 5 }));
+    TEST_ASSERT_EQUAL_PTR(root, layz_hit(root, (layz_point){ 12, 20 }));
+    layz_point at;
+    TEST_ASSERT_TRUE(layz_to_local(box, (layz_point){ 30, 5 }, &at));
+    check_point(at, 15, 20);
+    TEST_ASSERT_TRUE(layz_to_screen(box, (layz_point){ 15, 20 }, &at));
+    check_point(at, 30, 5);
+    // anchored, about its pivot: its top left
+    box->origin_set = false;
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 200, 200, &word_size));
+    TEST_ASSERT_TRUE(layz_to_screen(box, (layz_point){ 50, 10 }, &at));
+    check_point(at, 10, 50);
+
+    // scaled by 2 about its top left: its child (at 5, 5 in it) with it
+    layz_node * const big = node(2);
+    big->rect.offset_min = (layz_point){ 100, 100 };
+    big->width = fixed(20), big->height = fixed(20);
+    big->padding = (layz_padding){ 5, 5, 5, 5 };
+    big->origin = (layz_point){ 0, 0 }, big->origin_set = true;
+    scale_by(big, 2);
+    layz_node * const small = node(3);
+    small->width = fixed(4), small->height = fixed(4);
+    layz_append_child(big, small);
+    layz_append_child(root, big);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 200, 200, &word_size));
+    check_box(small, 105, 105, 4, 4);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 110, small->visible.min.x);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 118, small->visible.max.x);
+    TEST_ASSERT_EQUAL_PTR(small, layz_hit(root, (layz_point){ 115, 115 }));
+    TEST_ASSERT_EQUAL_PTR(big, layz_hit(root, (layz_point){ 135, 135 }));
+
+    // turned 60 degrees about y in its parent's 500-pixel perspective: its
+    // center where it was, narrower (about half), taller at its near edge
+    layz_node * const stage = node(4);
+    stage->width = fixed(200), stage->height = fixed(200);
+    stage->perspective = 500;
+    stage->align_x = stage->align_y = layz_align_center;
+    layz_node * const card = node(5);
+    card->width = fixed(100), card->height = fixed(60);
+    rotate_y(card, 60);
+    layz_append_child(stage, card);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(stage, 200, 200, &word_size));
+    check_box(card, 50, 70, 100, 60);
+    TEST_ASSERT_TRUE(layz_to_screen(card, (layz_point){ 100, 100 }, &at));
+    check_point(at, 100, 100);
+    const float wide = card->visible.max.x - card->visible.min.x;
+    TEST_ASSERT_TRUE(wide > 40 && wide < 60);
+    TEST_ASSERT_TRUE(card->visible.max.y - card->visible.min.y > 60.5f);
+    TEST_ASSERT_EQUAL_PTR(card, layz_hit(stage, (layz_point){ 100, 100 }));
+    TEST_ASSERT_EQUAL_PTR(stage, layz_hit(stage, (layz_point){ 60, 100 }));
+    TEST_ASSERT_TRUE(layz_to_local(card, (layz_point){ 100, 100 }, &at));
+    check_point(at, 100, 100);
+
+    // a clip turned half round: its child's overflow (cut off at its right)
+    // on the left now, and still cut off
+    layz_node * const view = node(6);
+    view->width = fixed(100), view->height = fixed(100);
+    view->clip = layz_clip_x | layz_clip_y;
+    view->clip_fits = true;
+    rotate_z(view, 180);
+    layz_node * const wide_child = node(7);
+    wide_child->width = fixed(150), wide_child->height = fixed(10);
+    wide_child->no_shrink = true;
+    layz_append_child(view, wide_child);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(view, 300, 300, &word_size));
+    // (the child's 0..150 x 0..10, turned about (50, 50): 100..-50 x 100..90)
+    TEST_ASSERT_EQUAL_PTR(wide_child, layz_hit(view, (layz_point){ 20, 95 }));
+    TEST_ASSERT_NULL(layz_hit(view, (layz_point){ -20, 95 }));
+}
+
+// a transformed node's events in its layout space: its position, its
+// press's, and a drag's move
+static layz_point heard_at, heard_origin, heard_delta;
+static void hear(layz_node * const n, void * const userdata, const layz_event * const e)
+{
+    (void)n, (void)userdata;
+    heard_at = e->position, heard_origin = e->origin, heard_delta = e->delta;
+}
+static const layz_node_vtable hearing_kind = { .kind = 5, .handle_event = hear };
+
+static void test_transformed_events(void)
+{
+    layz_node * const root = node(0);
+    root->width = fixed(200), root->height = fixed(200);
+    layz_node * const pad = node(1);
+    layz_node_init(pad, &hearing_kind);
+    pad->id = 1;
+    pad->events = layz_events_click | layz_events_drag;
+    pad->width = fixed(100), pad->height = fixed(100);
+    // (scaled by 2 about its top left: a screen pixel half of its)
+    pad->origin_set = true;
+    scale_by(pad, 2);
+    layz_append_child(root, pad);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 200, 200, &word_size));
+    layz_api * const api = new_api(NULL);
+    pointer(api, root, 40, 60, layz_button_left);
+    check_point(heard_at, 20, 30);
+    pointer(api, root, 80, 60, layz_button_left);
+    check_point(heard_at, 40, 30);
+    check_point(heard_origin, 20, 30);
+    check_point(heard_delta, 20, 0);
+}
+
+// a transform or perspective not numbers, a perspective negative: layz_error
+static void test_transform_safety(void)
+{
+    layz_node * const root = node(0);
+    root->transformed = true;
+    root->transform[0] = root->transform[5] = root->transform[10] = root->transform[15] = 1;
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 10, 10, &word_size));
+    root->transform[3] = NAN;
+    TEST_ASSERT_EQUAL(layz_error, layz_layout(root, 10, 10, &word_size));
+    root->transform[3] = 0;
+    root->perspective = -1;
+    TEST_ASSERT_EQUAL(layz_error, layz_layout(root, 10, 10, &word_size));
+    root->perspective = 0;
+    root->origin.x = INFINITY;
+    TEST_ASSERT_EQUAL(layz_error, layz_layout(root, 10, 10, &word_size));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -2141,5 +2314,8 @@ int main(void)
     RUN_TEST(test_anchor);
     RUN_TEST(test_anchor_nested);
     RUN_TEST(test_anchor_safety);
+    RUN_TEST(test_transforms);
+    RUN_TEST(test_transformed_events);
+    RUN_TEST(test_transform_safety);
     return UNITY_END();
 }
