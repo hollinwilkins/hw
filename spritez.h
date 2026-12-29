@@ -1104,10 +1104,12 @@ SPRITEZ_EXPORT spritez_result spritez_load_aseprite(spritez_set * const set, con
                             if (whole)
                             {
                                 // (the frame's own: its insets and pivot, from this
-                                // frame to the last)
+                                // frame on, on those of its size: a packed sheet's
+                                // frames differ, an animation's are one canvas)
                                 for (spritez_u32 i = (spritez_u32)frame; i < frames; i++)
                                 {
                                     spritez_sprite * const s = &set->sprites[first_sprite + i];
+                                    if ((double)s->width != bounds[2] || (double)s->height != bounds[3]) continue;
                                     if (has_center)
                                     {
                                         s->slice_l = (spritez_u16)center[0], s->slice_t = (spritez_u16)center[1];

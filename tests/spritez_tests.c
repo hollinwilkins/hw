@@ -255,6 +255,8 @@ static void test_aseprite(void)
     TEST_ASSERT_EQUAL_UINT16(6, s0->slice_b);
     TEST_ASSERT_EQUAL_INT16(23, s0->pivot_y);
     TEST_ASSERT_EQUAL_UINT16(6, spritez_get_sprite(set, spritez_find_sprite(set, "ring 2.aseprite"))->slice_l);
+    // (ring 1: trimmed, of the same canvas: the slice's too)
+    TEST_ASSERT_EQUAL_UINT16(6, spritez_get_sprite(set, r1)->slice_l);
     // the gem: a sprite of its own, a part of frame 0
     const spritez_sprite * const gem = spritez_get_sprite(set, spritez_find_sprite(set, "gem"));
     TEST_ASSERT_NOT_NULL(gem);
