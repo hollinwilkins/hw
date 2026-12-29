@@ -4825,6 +4825,26 @@ static hwotf_box scripz__glyph_box(const scripz_fonts * const fonts, const scrip
         if (hwotf_glyph_box(otf, coords, glyph, sizeof(buffer), buffer, SCRIPZ_NULL, &box) == hwotf_ok) return box;
     }
     hwotf_glyph_box(otf, SCRIPZ_NULL, glyph, 0, SCRIPZ_NULL, SCRIPZ_NULL, &box);
+    // no outline (a bitmap font's glyph): its bitmap's box, from the strike
+    // for the run's size (else the first), in font units
+    if (box.x1 <= box.x0 && hwotf_strike_count(otf) > 0u)
+    {
+        const float em = (float)otf->units_per_em;
+        hwotf_u32 k = 0;
+        hwotf_i32 s = hwotf_find_strike(otf, (hwotf_u32)(run->scale * em + 0.5f), &k);
+        if (s < 0) s = 0;
+        hwotf_strike strike;
+        hwotf_glyph_bitmap b;
+        if (hwotf_get_strike(otf, (hwotf_u32)s, &strike) == hwotf_ok && strike.ppem_x > 0u &&
+            hwotf_get_glyph_bitmap(otf, (hwotf_u32)s, glyph, &b) == hwotf_ok && b.width > 0u)
+        {
+            const float u = em / (float)strike.ppem_x;
+            box = (hwotf_box){
+                (float)b.bearing_x * u, (float)(b.bearing_y - (hwotf_i32)b.height) * u,
+                (float)(b.bearing_x + (hwotf_i32)b.width) * u, (float)b.bearing_y * u,
+            };
+        }
+    }
     return box;
 }
 
