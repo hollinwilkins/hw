@@ -29,6 +29,8 @@ FEATURES
     -   advances from hmtx, varied by HVAR, or by gvar's phantom points without HVAR
     -   CFF (including CID-keyed) and CFF2 outlines, CFF2 varied with blend
     -   cmap formats 0, 4, 6 and 12
+    -   embedded bitmaps (EBDT, CBDT, sbix), and outline pixel fonts drawn on their grid
+    -   bitmap fonts (BMFont, grid sheets) built as OpenType, with HWOTF_WRITER
 
 VARIATIONS
     Functions taking `coords` take normalized coordinates, one per axis, in [-1, 1] with
@@ -109,6 +111,48 @@ API DOCUMENTATION
             hwotf_size buffer_len, void * buffer, hwotf_size * required_size, float * advance)
             The horizontal advance. Needs a buffer only for a varied font without HVAR.
 
+    BITMAPS
+
+        hwotf_u32 hwotf_strike_count(const hwotf_font * font)
+        hwotf_result hwotf_get_strike(const hwotf_font * font, hwotf_u32 strike, hwotf_strike * out)
+        hwotf_i32 hwotf_find_strike(const hwotf_font * font, hwotf_u32 ppem, hwotf_u32 * scale)
+            Embedded bitmap strikes (CBLC/CBDT, EBLC/EBDT, bloc/bdat, or sbix: the first a
+            font has), and the strike for a size: its own, or one it's a whole multiple of.
+
+        hwotf_result hwotf_get_glyph_bitmap(const hwotf_font * font, hwotf_u32 strike, hwotf_u32 glyph,
+            hwotf_glyph_bitmap * out)
+        hwotf_result hwotf_unpack_glyph_bitmap(const hwotf_font * font, hwotf_u32 strike, hwotf_u32 glyph,
+            hwotf_u8 * out, hwotf_size cap, hwotf_size * required_size)
+            A glyph's image (its bits, a PNG, or a composite) and its metrics in pixels; and
+            its bits or composite unpacked to 8-bit coverage. Not in the strike: unsupported.
+
+    PIXEL FONTS
+
+        hwotf_u32 hwotf_pixel_unit(const hwotf_font * font)
+        hwotf_result hwotf_rasterize_pixels(const hwotf_font * font, const float * coords, hwotf_u32 glyph,
+            hwotf_u32 unit, hwotf_u32 scale, hwotf_size buffer_len, void * buffer, hwotf_size * required_size,
+            hwotf_glyph_bitmap * bitmap, hwotf_u8 ** pixels)
+            An outline font drawn on a grid (its pixels as outlines): the grid's unit, and a
+            glyph sampled at each cell's centre, each pixel `scale` by `scale`.
+
+    BUILDING FONTS (#define HWOTF_WRITER)
+
+        hwotf_result hwotf_build_bitmap_font(const hwotf_bitmap_font_in * in, void * out, hwotf_size cap,
+            hwotf_size * size)
+            An OpenType font of a bitmap font's glyphs and pages: one strike (EBDT, or CBDT for
+            RGBA pages), its kerning as GPOS. Every reader and shaper takes it as any font.
+
+        hwotf_result hwotf_parse_bmfont(const void * fnt, hwotf_size len, hwotf_bitmap_font_in * out,
+            void * buffer, hwotf_size cap, hwotf_size * required_size)
+        hwotf_result hwotf_grid_sheet_glyphs(const hwotf_grid_sheet * sheet, hwotf_bitmap_glyph_in * out,
+            hwotf_u32 cap, hwotf_u32 * count)
+            A bitmap font from BMFont's .fnt (text, XML, binary), or from an image of glyphs
+            on a grid.
+
+        hwotf_result hwotf_add_gpos_kerning(const void * data, hwotf_size data_size, hwotf_u32 index,
+            void * out, hwotf_size cap, hwotf_size * size)
+            A font's copy with its legacy kern table as GPOS, for shapers that read only GPOS.
+
 COMPILING & LINKING
     This library requires C99 or later.
 
@@ -118,6 +162,7 @@ COMPILING & LINKING
 
     #define HWOTF_STATIC to declare all of the functions static.
     #define HWOTF_NO_CRT to not include the C standard library headers.
+    #define HWOTF_WRITER to build fonts as well (bitmap fonts, kern to GPOS).
     #define HWOTF_MAX_COMPONENT_DEPTH (default 16) to limit composite glyph nesting.
 
 EXAMPLES
@@ -591,6 +636,90 @@ HWOTF_EXPORT hwotf_u32 hwotf_pixel_unit(const hwotf_font * font);
 // once its outline's read: call again while it's hwotf_alloc).
 HWOTF_EXPORT hwotf_result hwotf_rasterize_pixels(const hwotf_font * font, const float * coords, hwotf_u32 glyph, hwotf_u32 unit, hwotf_u32 scale,
     hwotf_size buffer_len, void * buffer, hwotf_size * required_size, hwotf_glyph_bitmap * bitmap, hwotf_u8 ** pixels);
+
+#ifdef HWOTF_WRITER
+/* ---- building fonts (HWOTF_WRITER) ---- */
+
+// A glyph of a bitmap font: its rectangle in a page, where it's drawn from
+// the pen (x right) and the line's top (y down), as BMFont has them
+typedef struct hwotf_bitmap_glyph_in
+{
+    hwotf_u32 codepoint;
+    hwotf_u16 x, y, width, height;
+    hwotf_i16 offset_x, offset_y;
+    hwotf_u16 advance;
+    hwotf_u8 page;
+} hwotf_bitmap_glyph_in;
+
+typedef struct hwotf_kerning_pair
+{
+    hwotf_u32 first, second; // codepoints
+    hwotf_i16 amount;        // in pixels
+} hwotf_kerning_pair;
+
+typedef struct hwotf_bitmap_font_in
+{
+    const char * family;             // UTF-8; NULL: "Bitmap"
+    hwotf_u16 size;                  // its strike's ppem; 0: line_height
+    hwotf_u16 line_height, base;     // in pixels: a line, and its baseline from its top
+    const hwotf_bitmap_glyph_in * glyphs;
+    hwotf_u32 glyph_count;
+    const hwotf_kerning_pair * kerning;
+    hwotf_u32 kerning_count;
+    // its pages, page_width by page_height, page_channels a pixel: 1
+    // (coverage: an EBDT strike) or 4 (straight RGBA: a CBDT strike of PNGs)
+    const hwotf_u8 * const * pages;
+    hwotf_u16 page_count, page_width, page_height;
+    hwotf_u8 page_channels;
+    const char * const * page_files; // hwotf_parse_bmfont's: the pages' files, for the caller to load
+} hwotf_bitmap_font_in;
+
+// An OpenType font of a bitmap font: one strike at its size, no outlines
+// (an empty glyf), its glyphs in codepoint order from glyph 1, its kerning a
+// GPOS pair table, its units its pixels' (100 a pixel, fewer above 163
+// ppem: hwotf_pixel_unit finds them). Too small (or NULL): hwotf_alloc and
+// what it needs in *size; done: the font's length. Refused (unsupported):
+// a glyph over 255 pixels, a bearing over 127, no glyphs.
+HWOTF_EXPORT hwotf_result hwotf_build_bitmap_font(const hwotf_bitmap_font_in * in, void * out, hwotf_size cap, hwotf_size * size);
+
+// BMFont's .fnt (text, XML or binary) into a font's description, its
+// arrays and strings in buffer (too small: hwotf_alloc and *required_size);
+// its pages named (page_files), for the caller to load and set (pages,
+// page_channels). Packed fonts (glyphs in a page's channels) are
+// unsupported.
+HWOTF_EXPORT hwotf_result hwotf_parse_bmfont(const void * fnt, hwotf_size len, hwotf_bitmap_font_in * out,
+    void * buffer, hwotf_size cap, hwotf_size * required_size);
+
+// An image of glyphs on a grid
+typedef struct hwotf_grid_sheet
+{
+    const hwotf_u8 * pixels;         // width by height, channels a pixel, its alpha the last
+    hwotf_u16 width, height;
+    hwotf_u8 channels;
+    hwotf_u16 x, y;                  // the first cell's top left
+    hwotf_u16 cell_width, cell_height;
+    hwotf_u16 columns;               // a row's cells; 0: as many as fit
+    hwotf_u16 baseline;              // a cell's, from its top
+    const hwotf_u32 * codepoints;    // the cells', in order (0: a cell skipped)
+    hwotf_u32 codepoint_count;
+    hwotf_u8 spacing;                // after each glyph, trimmed to its inked columns
+    hwotf_bool monospace;            // each its cell's width, not trimmed
+} hwotf_grid_sheet;
+
+// A grid sheet's glyphs (for hwotf_build_bitmap_font, the sheet its page,
+// line_height its cell_height, base its baseline): each cell's inked box, a
+// blank cell none; a space always, its advance the glyphs' most common.
+// More than cap: hwotf_alloc (*count all of them).
+HWOTF_EXPORT hwotf_result hwotf_grid_sheet_glyphs(const hwotf_grid_sheet * sheet, hwotf_bitmap_glyph_in * out, hwotf_u32 cap, hwotf_u32 * count);
+
+// A font's legacy kern table (Microsoft's or Apple's, format 0) as a GPOS
+// pair table: a copy of font index of data with GPOS added (the kern
+// kept), for shapers that read only GPOS. A font with GPOS, or with no kern
+// pairs: hwotf_unsupported (use it as it is). Too small: hwotf_alloc and
+// *size; done: the copy's length.
+HWOTF_EXPORT hwotf_result hwotf_add_gpos_kerning(const void * data, hwotf_size data_size, hwotf_u32 index,
+    void * out, hwotf_size cap, hwotf_size * size);
+#endif // HWOTF_WRITER
 
 #endif // HWOTF_H
 
@@ -3379,6 +3508,1129 @@ HWOTF_EXPORT hwotf_result hwotf_rasterize_pixels(const hwotf_font * font, const 
     if (pixels != HWOTF_NULL) *pixels = out;
     return hwotf_ok;
 }
+
+#ifdef HWOTF_WRITER
+/************************************* writing *************************************/
+
+// (bytes written while they fit, all counted: a dry run measures)
+typedef struct hwotf__w
+{
+    hwotf_u8 * d;
+    hwotf_size cap, n;
+} hwotf__w;
+
+static void hwotf__w8(hwotf__w * w, const hwotf_u32 v)
+{
+    if (w->n < w->cap) w->d[w->n] = (hwotf_u8)v;
+    w->n++;
+}
+
+static void hwotf__w16(hwotf__w * w, const hwotf_u32 v) { hwotf__w8(w, v >> 8), hwotf__w8(w, v); }
+static void hwotf__w32(hwotf__w * w, const hwotf_u32 v) { hwotf__w16(w, v >> 16), hwotf__w16(w, v); }
+
+static void hwotf__wzero(hwotf__w * w, hwotf_size n)
+{
+    while (n-- > 0u) hwotf__w8(w, 0u);
+}
+
+static void hwotf__wset16(hwotf__w * w, const hwotf_size at, const hwotf_u32 v)
+{
+    if (at + 2u > w->cap) return;
+    w->d[at] = (hwotf_u8)(v >> 8), w->d[at + 1u] = (hwotf_u8)v;
+}
+
+static void hwotf__wset32(hwotf__w * w, const hwotf_size at, const hwotf_u32 v)
+{
+    hwotf__wset16(w, at, v >> 16), hwotf__wset16(w, at + 2u, v);
+}
+
+// an sfnt's tables: begun in tag order, each padded to 4, its directory
+// entry (with its checksum) set as it ends
+typedef struct hwotf__sfnt
+{
+    hwotf__w * w;
+    hwotf_u32 count, at;
+    hwotf_size start, head;
+} hwotf__sfnt;
+
+static void hwotf__sfnt_begin(hwotf__sfnt * s, hwotf__w * w, const hwotf_u32 count)
+{
+    *s = (hwotf__sfnt){ .w = w, .count = count };
+    hwotf_u32 range = 1u, selector = 0u;
+    while (range * 2u <= count) range *= 2u, selector++;
+    hwotf__w32(w, 0x00010000u);
+    hwotf__w16(w, count), hwotf__w16(w, range * 16u), hwotf__w16(w, selector), hwotf__w16(w, count * 16u - range * 16u);
+    hwotf__wzero(w, 16u * count);
+}
+
+static void hwotf__table_begin(hwotf__sfnt * s)
+{
+    while (s->w->n % 4u != 0u) hwotf__w8(s->w, 0u);
+    s->start = s->w->n;
+}
+
+static hwotf_u32 hwotf__checksum(const hwotf__w * w, const hwotf_size from, const hwotf_size to)
+{
+    hwotf_u32 sum = 0u;
+    for (hwotf_size i = from; i < to; i++) sum += (hwotf_u32)w->d[i] << (24u - 8u * (hwotf_u32)((i - from) % 4u));
+    return sum;
+}
+
+static void hwotf__table_end(hwotf__sfnt * s, const hwotf_u32 tag)
+{
+    hwotf__w * const w = s->w;
+    const hwotf_size length = w->n - s->start;
+    const hwotf_size record = 12u + 16u * (hwotf_size)s->at++;
+    if (tag == HWOTF_TAG('h', 'e', 'a', 'd')) s->head = s->start;
+    hwotf__wset32(w, record, tag);
+    if (w->n <= w->cap) hwotf__wset32(w, record + 4u, hwotf__checksum(w, s->start, w->n));
+    hwotf__wset32(w, record + 8u, (hwotf_u32)s->start);
+    hwotf__wset32(w, record + 12u, (hwotf_u32)length);
+}
+
+static void hwotf__sfnt_end(hwotf__sfnt * s)
+{
+    hwotf__w * const w = s->w;
+    while (w->n % 4u != 0u) hwotf__w8(w, 0u);
+    if (w->n > w->cap || s->head == 0u) return;
+    hwotf__wset32(w, s->head + 8u, 0u);
+    hwotf__wset32(w, s->head + 8u, 0xB1B0AFBAu - hwotf__checksum(w, 0u, w->n));
+}
+
+// (kerning pairs by glyph: (first << 16 | second), its value; sorted)
+typedef struct hwotf__pair
+{
+    hwotf_u32 key;
+    hwotf_i32 value;
+} hwotf__pair;
+
+static void hwotf__sort_pairs(hwotf__pair * p, const hwotf_u32 n)
+{
+    // (a heap sort: no recursion, no memory)
+    for (hwotf_u32 k = n / 2u; k-- > 0u;)
+    {
+        for (hwotf_u32 i = k;;)
+        {
+            hwotf_u32 c = 2u * i + 1u;
+            if (c >= n) break;
+            if (c + 1u < n && p[c + 1u].key > p[c].key) c++;
+            if (p[i].key >= p[c].key) break;
+            const hwotf__pair t = p[i];
+            p[i] = p[c], p[c] = t, i = c;
+        }
+    }
+    for (hwotf_u32 end = n; end-- > 1u;)
+    {
+        const hwotf__pair t = p[0];
+        p[0] = p[end], p[end] = t;
+        for (hwotf_u32 i = 0;;)
+        {
+            hwotf_u32 c = 2u * i + 1u;
+            if (c >= end) break;
+            if (c + 1u < end && p[c + 1u].key > p[c].key) c++;
+            if (p[i].key >= p[c].key) break;
+            const hwotf__pair u = p[i];
+            p[i] = p[c], p[c] = u, i = c;
+        }
+    }
+}
+
+// sorted pairs: those of one key added up, zeros dropped; the count left
+static hwotf_u32 hwotf__merge_pairs(hwotf__pair * p, const hwotf_u32 n)
+{
+    hwotf_u32 m = 0;
+    for (hwotf_u32 i = 0; i < n;)
+    {
+        hwotf__pair q = p[i++];
+        while (i < n && p[i].key == q.key) q.value += p[i++].value;
+        if (q.value != 0 && q.value >= -32768 && q.value <= 32767) p[m++] = q;
+    }
+    return m;
+}
+
+// GPOS: one kern lookup (a pair table, format 1, x advances) for DFLT
+// and latn; refused (0) over 64 KiB of pairs
+static hwotf_bool hwotf__write_gpos(hwotf__w * w, const hwotf__pair * p, const hwotf_u32 n)
+{
+    hwotf_u32 firsts = 0;
+    for (hwotf_u32 i = 0; i < n; i++)
+    {
+        if (i == 0u || (p[i].key >> 16) != (p[i - 1u].key >> 16)) firsts++;
+    }
+    const hwotf_size coverage = 10u + 2u * (hwotf_size)firsts + 2u * firsts + 4u * (hwotf_size)n;
+    if (coverage > 65535u) return hwotf_false;
+    hwotf__w32(w, 0x00010000u);
+    hwotf__w16(w, 10u), hwotf__w16(w, 36u), hwotf__w16(w, 50u);
+    // scripts (10): DFLT and latn, one script table, its default language
+    hwotf__w16(w, 2u);
+    hwotf__w32(w, HWOTF_TAG('D', 'F', 'L', 'T')), hwotf__w16(w, 14u);
+    hwotf__w32(w, HWOTF_TAG('l', 'a', 't', 'n')), hwotf__w16(w, 14u);
+    hwotf__w16(w, 4u), hwotf__w16(w, 0u);
+    hwotf__w16(w, 0u), hwotf__w16(w, 0xFFFFu), hwotf__w16(w, 1u), hwotf__w16(w, 0u);
+    // features (36): kern, lookup 0
+    hwotf__w16(w, 1u);
+    hwotf__w32(w, HWOTF_TAG('k', 'e', 'r', 'n')), hwotf__w16(w, 8u);
+    hwotf__w16(w, 0u), hwotf__w16(w, 1u), hwotf__w16(w, 0u);
+    // lookups (50): one pair adjustment
+    hwotf__w16(w, 1u), hwotf__w16(w, 4u);
+    hwotf__w16(w, 2u), hwotf__w16(w, 0u), hwotf__w16(w, 1u), hwotf__w16(w, 8u);
+    // the pair table: its sets, then its coverage
+    hwotf__w16(w, 1u), hwotf__w16(w, (hwotf_u32)coverage), hwotf__w16(w, 4u), hwotf__w16(w, 0u), hwotf__w16(w, firsts);
+    hwotf_size set = 10u + 2u * (hwotf_size)firsts;
+    for (hwotf_u32 i = 0; i < n;)
+    {
+        hwotf_u32 j = i;
+        while (j < n && (p[j].key >> 16) == (p[i].key >> 16)) j++;
+        hwotf__w16(w, (hwotf_u32)set);
+        set += 2u + 4u * (hwotf_size)(j - i);
+        i = j;
+    }
+    for (hwotf_u32 i = 0; i < n;)
+    {
+        hwotf_u32 j = i;
+        while (j < n && (p[j].key >> 16) == (p[i].key >> 16)) j++;
+        hwotf__w16(w, j - i);
+        for (hwotf_u32 k = i; k < j; k++) hwotf__w16(w, p[k].key & 0xFFFFu), hwotf__w16(w, (hwotf_u32)(hwotf_u16)p[k].value);
+        i = j;
+    }
+    hwotf__w16(w, 1u), hwotf__w16(w, firsts);
+    for (hwotf_u32 i = 0; i < n; i++)
+    {
+        if (i == 0u || (p[i].key >> 16) != (p[i - 1u].key >> 16)) hwotf__w16(w, p[i].key >> 16);
+    }
+    return hwotf_true;
+}
+
+static hwotf_size hwotf__gpos_bound(const hwotf_u32 pairs) { return 76u + 12u * (hwotf_size)pairs; }
+
+/* ---- PNG (for CBDT): RGBA, stored (no compression) ---- */
+
+static hwotf_u32 hwotf__crc(const hwotf__w * w, const hwotf_size from, const hwotf_size to)
+{
+    hwotf_u32 c = 0xFFFFFFFFu;
+    for (hwotf_size i = from; i < to; i++)
+    {
+        c ^= w->d[i];
+        for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
+    }
+    return c ^ 0xFFFFFFFFu;
+}
+
+static hwotf_size hwotf__png_size(const hwotf_u32 width, const hwotf_u32 height)
+{
+    const hwotf_size raw = (hwotf_size)height * (1u + 4u * (hwotf_size)width);
+    return 8u + 25u + 12u + 2u + raw + 5u * ((raw + 65534u) / 65535u) + 4u + 12u;
+}
+
+typedef struct hwotf__png
+{
+    hwotf__w * w;
+    hwotf_size left, block; // raw bytes left, and in this block
+    hwotf_u32 a, b;         // adler32
+} hwotf__png;
+
+static void hwotf__png_byte(hwotf__png * p, const hwotf_u32 v)
+{
+    if (p->block == 0u)
+    {
+        p->block = p->left < 65535u ? p->left : 65535u;
+        hwotf__w8(p->w, p->block == p->left ? 1u : 0u);
+        hwotf__w8(p->w, (hwotf_u32)p->block), hwotf__w8(p->w, (hwotf_u32)(p->block >> 8));
+        hwotf__w8(p->w, (hwotf_u32)~p->block), hwotf__w8(p->w, (hwotf_u32)(~p->block >> 8));
+    }
+    hwotf__w8(p->w, v);
+    p->a = (p->a + (v & 0xFFu)) % 65521u, p->b = (p->b + p->a) % 65521u;
+    p->block--, p->left--;
+}
+
+static void hwotf__png_chunk_end(hwotf__w * w, const hwotf_size type)
+{
+    const hwotf_size len = w->n - type - 4u;
+    hwotf__wset32(w, type - 4u, (hwotf_u32)len);
+    const hwotf_u32 crc = w->n <= w->cap ? hwotf__crc(w, type, w->n) : 0u;
+    hwotf__w32(w, crc);
+}
+
+static void hwotf__write_png(hwotf__w * w, const hwotf_u8 * page, const hwotf_u32 stride,
+    const hwotf_u32 x, const hwotf_u32 y, const hwotf_u32 width, const hwotf_u32 height)
+{
+    static const hwotf_u8 signature[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n' };
+    for (int i = 0; i < 8; i++) hwotf__w8(w, signature[i]);
+    hwotf__w32(w, 0u);
+    hwotf_size type = w->n;
+    hwotf__w32(w, HWOTF_TAG('I', 'H', 'D', 'R'));
+    hwotf__w32(w, width), hwotf__w32(w, height);
+    hwotf__w8(w, 8u), hwotf__w8(w, 6u), hwotf__w8(w, 0u), hwotf__w8(w, 0u), hwotf__w8(w, 0u);
+    hwotf__png_chunk_end(w, type);
+    hwotf__w32(w, 0u);
+    type = w->n;
+    hwotf__w32(w, HWOTF_TAG('I', 'D', 'A', 'T'));
+    hwotf__w8(w, 0x78u), hwotf__w8(w, 0x01u);
+    hwotf__png p = { .w = w, .left = (hwotf_size)height * (1u + 4u * (hwotf_size)width), .a = 1u };
+    for (hwotf_u32 r = 0; r < height; r++)
+    {
+        hwotf__png_byte(&p, 0u);
+        const hwotf_u8 * const row = page + ((hwotf_size)(y + r) * stride + x) * 4u;
+        for (hwotf_u32 i = 0; i < 4u * width; i++) hwotf__png_byte(&p, row[i]);
+    }
+    hwotf__w32(w, (p.b << 16) | p.a);
+    hwotf__png_chunk_end(w, type);
+    hwotf__w32(w, 0u);
+    type = w->n;
+    hwotf__w32(w, HWOTF_TAG('I', 'E', 'N', 'D'));
+    hwotf__png_chunk_end(w, type);
+}
+
+/* ---- bitmap fonts ---- */
+
+// (UTF-8 to code points: its next, 0xFFFD where it's malformed)
+static hwotf_u32 hwotf__utf8(const char ** s)
+{
+    const hwotf_u8 * p = (const hwotf_u8 *)*s;
+    hwotf_u32 c = *p++, n = 0;
+    if (c >= 0xF0u && c < 0xF8u) c &= 0x07u, n = 3;
+    else if (c >= 0xE0u) c &= 0x0Fu, n = 2;
+    else if (c >= 0xC0u) c &= 0x1Fu, n = 1;
+    else if (c >= 0x80u) c = 0xFFFDu;
+    for (; n > 0u; n--)
+    {
+        if ((*p & 0xC0u) != 0x80u) { c = 0xFFFDu; break; }
+        c = (c << 6) | (*p++ & 0x3Fu);
+    }
+    *s = (const char *)p;
+    return c > 0x10FFFFu ? 0xFFFDu : c;
+}
+
+static void hwotf__w_utf16(hwotf__w * w, const char * s, const hwotf_bool postscript)
+{
+    while (*s != '\0')
+    {
+        const hwotf_u32 c = hwotf__utf8(&s);
+        if (postscript)
+        {
+            const hwotf_bool ok = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-' || c == '_';
+            if (ok) hwotf__w16(w, c);
+        }
+        else if (c >= 0x10000u) hwotf__w16(w, 0xD800u + ((c - 0x10000u) >> 10)), hwotf__w16(w, 0xDC00u + ((c - 0x10000u) & 0x3FFu));
+        else hwotf__w16(w, c);
+    }
+}
+
+static hwotf_size hwotf__utf16_length(const char * s, const hwotf_bool postscript)
+{
+    hwotf__w w = { 0 };
+    hwotf__w_utf16(&w, s, postscript);
+    return w.n;
+}
+
+static void hwotf__sort_glyphs(const hwotf_bitmap_glyph_in * g, hwotf_u32 * order, const hwotf_u32 n)
+{
+    // (a heap sort by code point, as the pairs')
+    for (hwotf_u32 k = n / 2u; k-- > 0u;)
+    {
+        for (hwotf_u32 i = k;;)
+        {
+            hwotf_u32 c = 2u * i + 1u;
+            if (c >= n) break;
+            if (c + 1u < n && g[order[c + 1u]].codepoint > g[order[c]].codepoint) c++;
+            if (g[order[i]].codepoint >= g[order[c]].codepoint) break;
+            const hwotf_u32 t = order[i];
+            order[i] = order[c], order[c] = t, i = c;
+        }
+    }
+    for (hwotf_u32 end = n; end-- > 1u;)
+    {
+        const hwotf_u32 t = order[0];
+        order[0] = order[end], order[end] = t;
+        for (hwotf_u32 i = 0;;)
+        {
+            hwotf_u32 c = 2u * i + 1u;
+            if (c >= end) break;
+            if (c + 1u < end && g[order[c + 1u]].codepoint > g[order[c]].codepoint) c++;
+            if (g[order[i]].codepoint >= g[order[c]].codepoint) break;
+            const hwotf_u32 u = order[i];
+            order[i] = order[c], order[c] = u, i = c;
+        }
+    }
+}
+
+// a code point's glyph (sorted: from 1), 0 for none
+static hwotf_u32 hwotf__find_glyph(const hwotf_bitmap_glyph_in * g, const hwotf_u32 * order, const hwotf_u32 n, const hwotf_u32 codepoint)
+{
+    hwotf_u32 lo = 0, hi = n;
+    while (lo < hi)
+    {
+        const hwotf_u32 mid = lo + (hi - lo) / 2u;
+        if (g[order[mid]].codepoint < codepoint) lo = mid + 1u;
+        else hi = mid;
+    }
+    return lo < n && g[order[lo]].codepoint == codepoint ? lo + 1u : 0u;
+}
+
+static hwotf_bool hwotf__has_bitmap(const hwotf_bitmap_glyph_in * g) { return g->width > 0u && g->height > 0u; }
+
+static hwotf_i32 hwotf__min(const hwotf_i32 a, const hwotf_i32 b) { return a < b ? a : b; }
+static hwotf_i32 hwotf__max(const hwotf_i32 a, const hwotf_i32 b) { return a > b ? a : b; }
+
+HWOTF_EXPORT hwotf_result hwotf_build_bitmap_font(const hwotf_bitmap_font_in * in, void * const out, const hwotf_size cap, hwotf_size * const size)
+{
+    if (in == HWOTF_NULL || size == HWOTF_NULL) return hwotf_error;
+    const hwotf_u32 n = in->glyph_count;
+    const hwotf_u32 ppem = in->size != 0u ? in->size : in->line_height;
+    const hwotf_bool color = in->page_channels == 4u;
+    if (n == 0u || n > 65533u || ppem == 0u || ppem > 255u || in->base > in->line_height || in->line_height > 255u) return hwotf_unsupported;
+    if (in->page_channels != 1u && in->page_channels != 4u) return hwotf_error;
+    if (in->kerning_count > 0u && in->kerning == HWOTF_NULL) return hwotf_error;
+    const hwotf_u32 unit = ppem <= 163u ? 100u : 16384u / ppem;
+    const char * const family = in->family != HWOTF_NULL && in->family[0] != '\0' ? in->family : "Bitmap";
+    // each glyph checked; its strike's data and its box
+    hwotf_size bitmaps = 0;
+    hwotf_i32 x0 = 0, y0 = 0, x1 = 0, y1 = 0, before = -128, after = 127, origin = 127, advance_side = 127;
+    hwotf_u32 width_max = 0, advance_max = 0, first = 0xFFFFFFFFu, last = 0, fixed = in->glyphs[0].advance;
+    hwotf_size advance_sum = 0, advanced = 0;
+    hwotf_bool any = hwotf_false;
+    for (hwotf_u32 i = 0; i < n; i++)
+    {
+        const hwotf_bitmap_glyph_in * const g = &in->glyphs[i];
+        if (g->codepoint > 0x10FFFFu) return hwotf_error;
+        if (g->advance > 255u) return hwotf_unsupported;
+        if (g->advance != fixed) fixed = 0xFFFFFFFFu;
+        if (g->advance > advance_max) advance_max = g->advance;
+        if (g->advance > 0u) advance_sum += g->advance, advanced++;
+        if (g->codepoint < first) first = g->codepoint;
+        if (g->codepoint > last) last = g->codepoint;
+        if (!hwotf__has_bitmap(g)) continue;
+        if (g->page >= in->page_count || in->pages == HWOTF_NULL || in->pages[g->page] == HWOTF_NULL) return hwotf_error;
+        if ((hwotf_u32)g->x + g->width > in->page_width || (hwotf_u32)g->y + g->height > in->page_height) return hwotf_error;
+        const hwotf_i32 bx = g->offset_x, by = (hwotf_i32)in->base - g->offset_y;
+        if (g->width > 255u || g->height > 255u || bx < -128 || bx > 127 || by < -128 || by > 127) return hwotf_unsupported;
+        bitmaps += 5u + (color ? 4u + hwotf__png_size(g->width, g->height) : (hwotf_size)g->width * g->height);
+        x0 = any ? hwotf__min(x0, bx) : bx, x1 = any ? hwotf__max(x1, bx + g->width) : bx + g->width;
+        y0 = any ? hwotf__min(y0, by - g->height) : by - g->height, y1 = any ? hwotf__max(y1, by) : by;
+        any = hwotf_true;
+        if (g->width > width_max) width_max = g->width;
+        before = hwotf__max(before, by), after = hwotf__min(after, by - g->height);
+        origin = hwotf__min(origin, bx), advance_side = hwotf__min(advance_side, (hwotf_i32)g->advance - bx - g->width);
+    }
+    if ((hwotf_size)advance_max * unit > 65535u) return hwotf_unsupported;
+    // what it needs: the font (bounded: cmap's segments and the pairs at
+    // most), then its order and its pairs
+    const hwotf_size family_len = hwotf__utf16_length(family, hwotf_false);
+    hwotf_size ps_len = hwotf__utf16_length(family, hwotf_true);
+    if (ps_len == 0u) ps_len = 12u;
+    const hwotf_size font_bound = 12u + 16u * 15u + 15u * 3u
+        + 54u + 36u + 32u + 4u * ((hwotf_size)n + 1u) + 2u * ((hwotf_size)n + 2u) + 4u + 32u + 96u
+        + 6u + 12u * 5u + family_len + 14u + ps_len
+        + 28u + 16u + 8u * ((hwotf_size)n + 1u) + 16u + 12u * (hwotf_size)n
+        + 64u + 4u * ((hwotf_size)n + 1u) + 4u + bitmaps
+        + (in->kerning_count > 0u ? hwotf__gpos_bound(in->kerning_count) : 0u);
+    const hwotf_size scratch = 4u * (hwotf_size)n + 8u * (hwotf_size)in->kerning_count;
+    const hwotf_size need = hwotf__align8(font_bound) + scratch + 8u;
+    if (out == HWOTF_NULL || cap < need)
+    {
+        *size = need;
+        return hwotf_alloc;
+    }
+    // its order (by code point) and its pairs (by glyph), at the end
+    hwotf_u8 * const end = (hwotf_u8 *)out + cap;
+    hwotf_u32 * const order = (hwotf_u32 *)(void *)(end - (hwotf_size)end % 8u - scratch);
+    for (hwotf_u32 i = 0; i < n; i++) order[i] = i;
+    hwotf__sort_glyphs(in->glyphs, order, n);
+    for (hwotf_u32 i = 1; i < n; i++)
+    {
+        if (in->glyphs[order[i]].codepoint == in->glyphs[order[i - 1u]].codepoint) return hwotf_error;
+    }
+    hwotf_u32 pair_count = 0;
+    hwotf__pair * const pair_at = (hwotf__pair *)(void *)(order + n);
+    for (hwotf_u32 i = 0; i < in->kerning_count; i++)
+    {
+        const hwotf_u32 a = hwotf__find_glyph(in->glyphs, order, n, in->kerning[i].first);
+        const hwotf_u32 b = hwotf__find_glyph(in->glyphs, order, n, in->kerning[i].second);
+        if (a == 0u || b == 0u || in->kerning[i].amount == 0) continue;
+        pair_at[pair_count++] = (hwotf__pair){ (a << 16) | b, (hwotf_i32)in->kerning[i].amount * (hwotf_i32)unit };
+    }
+    hwotf__sort_pairs(pair_at, pair_count);
+    pair_count = hwotf__merge_pairs(pair_at, pair_count);
+    // cmap's runs of consecutive code points (and so glyphs)
+    hwotf_u32 runs = 0, bmp_runs = 0;
+    for (hwotf_u32 i = 0; i < n; i++)
+    {
+        const hwotf_u32 c = in->glyphs[order[i]].codepoint;
+        if (i > 0u && c == in->glyphs[order[i - 1u]].codepoint + 1u && (c < 0xFFFFu) == (c - 1u < 0xFFFFu)) continue;
+        runs++;
+        if (c < 0xFFFFu) bmp_runs++;
+    }
+    if (16u + 8u * ((hwotf_size)bmp_runs + 1u) > 65535u) return hwotf_unsupported;
+    const hwotf_u32 glyphs = n + 1u;
+    const hwotf_i32 ascender = (hwotf_i32)in->base * (hwotf_i32)unit;
+    const hwotf_i32 descender = -((hwotf_i32)in->line_height - (hwotf_i32)in->base) * (hwotf_i32)unit;
+    const hwotf_u16 notdef_advance = (hwotf_u16)(advanced > 0u ? (advance_sum + advanced / 2u) / advanced : ppem / 2u);
+    const hwotf_bool kern = pair_count > 0u;
+    hwotf__w w = { .d = (hwotf_u8 *)out, .cap = (hwotf_size)((hwotf_u8 *)order - (hwotf_u8 *)out) };
+    hwotf__sfnt s;
+    hwotf__sfnt_begin(&s, &w, 13u + (kern ? 1u : 0u));
+    // the strike: CBDT/CBLC or EBDT/EBLC (in tag order: data, then locations)
+    const hwotf_u32 version = color ? 0x00030000u : 0x00020000u;
+    hwotf__table_begin(&s);
+    hwotf__w32(&w, version);
+    for (hwotf_u32 k = 0; k < n; k++)
+    {
+        const hwotf_bitmap_glyph_in * const g = &in->glyphs[order[k]];
+        if (!hwotf__has_bitmap(g)) continue;
+        const hwotf_i32 bx = g->offset_x, by = (hwotf_i32)in->base - g->offset_y;
+        hwotf__w8(&w, g->height), hwotf__w8(&w, g->width), hwotf__w8(&w, (hwotf_u32)(hwotf_u8)(hwotf_i8)bx), hwotf__w8(&w, (hwotf_u32)(hwotf_u8)(hwotf_i8)by), hwotf__w8(&w, g->advance);
+        const hwotf_u8 * const page = in->pages[g->page];
+        if (color)
+        {
+            hwotf__w32(&w, (hwotf_u32)hwotf__png_size(g->width, g->height));
+            hwotf__write_png(&w, page, in->page_width, g->x, g->y, g->width, g->height);
+            continue;
+        }
+        for (hwotf_u32 r = 0; r < g->height; r++)
+        {
+            const hwotf_u8 * const row = page + (hwotf_size)(g->y + r) * in->page_width + g->x;
+            for (hwotf_u32 c = 0; c < g->width; c++) hwotf__w8(&w, row[c]);
+        }
+    }
+    hwotf__table_end(&s, color ? HWOTF_TAG('C', 'B', 'D', 'T') : HWOTF_TAG('E', 'B', 'D', 'T'));
+    hwotf__table_begin(&s);
+    hwotf__w32(&w, version), hwotf__w32(&w, 1u);
+    hwotf__w32(&w, 56u), hwotf__w32(&w, 16u + 4u * (hwotf_u32)(n + 1u)), hwotf__w32(&w, 1u), hwotf__w32(&w, 0u);
+    for (int line = 0; line < 2; line++)
+    {
+        hwotf__w8(&w, (hwotf_u32)(hwotf_u8)(hwotf_i8)in->base), hwotf__w8(&w, (hwotf_u32)(hwotf_u8)(hwotf_i8)((hwotf_i32)in->base - (hwotf_i32)in->line_height));
+        hwotf__w8(&w, width_max), hwotf__w8(&w, line == 0 ? 1u : 0u), hwotf__w8(&w, line == 0 ? 0u : 1u), hwotf__w8(&w, 0u);
+        hwotf__w8(&w, (hwotf_u32)(hwotf_u8)(hwotf_i8)(any ? origin : 0)), hwotf__w8(&w, (hwotf_u32)(hwotf_u8)(hwotf_i8)(any ? hwotf__max(advance_side, -128) : 0));
+        hwotf__w8(&w, (hwotf_u32)(hwotf_u8)(hwotf_i8)(any ? before : 0)), hwotf__w8(&w, (hwotf_u32)(hwotf_u8)(hwotf_i8)(any ? after : 0));
+        hwotf__w16(&w, 0u);
+    }
+    hwotf__w16(&w, 1u), hwotf__w16(&w, n);
+    hwotf__w8(&w, ppem), hwotf__w8(&w, ppem), hwotf__w8(&w, color ? 32u : 8u), hwotf__w8(&w, 1u);
+    hwotf__w16(&w, 1u), hwotf__w16(&w, n), hwotf__w32(&w, 8u);
+    hwotf__w16(&w, 1u), hwotf__w16(&w, color ? 17u : 1u), hwotf__w32(&w, 4u);
+    hwotf_size at = 0;
+    for (hwotf_u32 k = 0; k <= n; k++)
+    {
+        hwotf__w32(&w, (hwotf_u32)at);
+        if (k == n) break;
+        const hwotf_bitmap_glyph_in * const g = &in->glyphs[order[k]];
+        if (hwotf__has_bitmap(g)) at += 5u + (color ? 4u + hwotf__png_size(g->width, g->height) : (hwotf_size)g->width * g->height);
+    }
+    hwotf__table_end(&s, color ? HWOTF_TAG('C', 'B', 'L', 'C') : HWOTF_TAG('E', 'B', 'L', 'C'));
+    // GPOS
+    if (kern)
+    {
+        hwotf__table_begin(&s);
+        if (!hwotf__write_gpos(&w, pair_at, pair_count)) return hwotf_unsupported;
+        hwotf__table_end(&s, HWOTF_TAG('G', 'P', 'O', 'S'));
+    }
+    // OS/2 (version 4)
+    const hwotf_u32 fsel = 0x0040u | 0x0080u;
+    hwotf__table_begin(&s);
+    hwotf__w16(&w, 4u), hwotf__w16(&w, (hwotf_u32)notdef_advance * unit), hwotf__w16(&w, 400u), hwotf__w16(&w, 5u), hwotf__w16(&w, 0u);
+    hwotf__wzero(&w, 16u);
+    hwotf__w16(&w, unit), hwotf__w16(&w, (hwotf_u32)(ascender / 3));
+    hwotf__wzero(&w, 2u + 10u);
+    hwotf__w32(&w, 1u), hwotf__wzero(&w, 12u);
+    hwotf__w32(&w, HWOTF_TAG('N', 'O', 'N', 'E'));
+    hwotf__w16(&w, fsel);
+    hwotf__w16(&w, first > 0xFFFFu ? 0xFFFFu : first), hwotf__w16(&w, last > 0xFFFFu ? 0xFFFFu : last);
+    hwotf__w16(&w, (hwotf_u32)(hwotf_u16)ascender), hwotf__w16(&w, (hwotf_u32)(hwotf_u16)descender), hwotf__w16(&w, 0u);
+    hwotf__w16(&w, (hwotf_u32)ascender), hwotf__w16(&w, (hwotf_u32)-descender);
+    hwotf__w32(&w, 1u), hwotf__w32(&w, 0u);
+    hwotf__w16(&w, 0u), hwotf__w16(&w, 0u), hwotf__w16(&w, 0u), hwotf__w16(&w, 32u), hwotf__w16(&w, kern ? 2u : 1u);
+    hwotf__table_end(&s, HWOTF_TAG('O', 'S', '/', '2'));
+    // cmap: 4 (the BMP) for Unicode and Windows, 12 (all) for Windows
+    hwotf__table_begin(&s);
+    const hwotf_u32 segments = bmp_runs + 1u;
+    const hwotf_u32 format4 = 16u + 8u * segments;
+    hwotf__w16(&w, 0u), hwotf__w16(&w, 3u);
+    hwotf__w16(&w, 0u), hwotf__w16(&w, 3u), hwotf__w32(&w, 28u);
+    hwotf__w16(&w, 3u), hwotf__w16(&w, 1u), hwotf__w32(&w, 28u);
+    hwotf__w16(&w, 3u), hwotf__w16(&w, 10u), hwotf__w32(&w, 28u + format4);
+    hwotf_u32 range = 1u, selector = 0u;
+    while (range * 2u <= segments) range *= 2u, selector++;
+    hwotf__w16(&w, 4u), hwotf__w16(&w, format4), hwotf__w16(&w, 0u), hwotf__w16(&w, 2u * segments);
+    hwotf__w16(&w, 2u * range), hwotf__w16(&w, selector), hwotf__w16(&w, 2u * segments - 2u * range);
+    for (int part = 0; part < 4; part++)
+    {
+        // ends, (a pad,) starts, deltas, range offsets
+        if (part == 1) hwotf__w16(&w, 0u);
+        for (hwotf_u32 i = 0; i < n; i++)
+        {
+            const hwotf_u32 c = in->glyphs[order[i]].codepoint;
+            if (c >= 0xFFFFu) break;
+            const hwotf_bool starts = i == 0u || c != in->glyphs[order[i - 1u]].codepoint + 1u;
+            const hwotf_bool ends = i + 1u == n || in->glyphs[order[i + 1u]].codepoint != c + 1u || c + 1u >= 0xFFFFu;
+            if (part == 0 && ends) hwotf__w16(&w, c);
+            if (part == 1 && starts) hwotf__w16(&w, c);
+            if (part == 2 && starts) hwotf__w16(&w, (i + 1u - c) & 0xFFFFu);
+            if (part == 3 && starts) hwotf__w16(&w, 0u);
+        }
+        hwotf__w16(&w, part == 2 ? 1u : part == 3 ? 0u : 0xFFFFu);
+    }
+    hwotf__w16(&w, 12u), hwotf__w16(&w, 0u), hwotf__w32(&w, 16u + 12u * runs), hwotf__w32(&w, 0u), hwotf__w32(&w, runs);
+    for (hwotf_u32 i = 0; i < n; i++)
+    {
+        const hwotf_u32 c = in->glyphs[order[i]].codepoint;
+        if (i > 0u && c == in->glyphs[order[i - 1u]].codepoint + 1u && (c < 0xFFFFu) == (c - 1u < 0xFFFFu)) continue;
+        hwotf_u32 j = i;
+        while (j + 1u < n && in->glyphs[order[j + 1u]].codepoint == in->glyphs[order[j]].codepoint + 1u
+            && (in->glyphs[order[j + 1u]].codepoint < 0xFFFFu) == (c < 0xFFFFu)) j++;
+        hwotf__w32(&w, c), hwotf__w32(&w, in->glyphs[order[j]].codepoint), hwotf__w32(&w, i + 1u);
+    }
+    hwotf__table_end(&s, HWOTF_TAG('c', 'm', 'a', 'p'));
+    // glyf: empty (every glyph without an outline)
+    hwotf__table_begin(&s);
+    hwotf__w32(&w, 0u);
+    hwotf__table_end(&s, HWOTF_TAG('g', 'l', 'y', 'f'));
+    // head
+    hwotf__table_begin(&s);
+    hwotf__w32(&w, 0x00010000u), hwotf__w32(&w, 0x00010000u), hwotf__w32(&w, 0u), hwotf__w32(&w, 0x5F0F3CF5u);
+    hwotf__w16(&w, 0x000Bu), hwotf__w16(&w, ppem * unit);
+    hwotf__wzero(&w, 16u);
+    hwotf__w16(&w, (hwotf_u32)(hwotf_u16)(x0 * (hwotf_i32)unit)), hwotf__w16(&w, (hwotf_u32)(hwotf_u16)(y0 * (hwotf_i32)unit));
+    hwotf__w16(&w, (hwotf_u32)(hwotf_u16)(x1 * (hwotf_i32)unit)), hwotf__w16(&w, (hwotf_u32)(hwotf_u16)(y1 * (hwotf_i32)unit));
+    hwotf__w16(&w, 0u), hwotf__w16(&w, ppem), hwotf__w16(&w, 2u), hwotf__w16(&w, 0u), hwotf__w16(&w, 0u);
+    hwotf__table_end(&s, HWOTF_TAG('h', 'e', 'a', 'd'));
+    // hhea
+    hwotf__table_begin(&s);
+    hwotf__w32(&w, 0x00010000u);
+    hwotf__w16(&w, (hwotf_u32)(hwotf_u16)ascender), hwotf__w16(&w, (hwotf_u32)(hwotf_u16)descender), hwotf__w16(&w, 0u);
+    hwotf__w16(&w, advance_max * unit);
+    hwotf__w16(&w, (hwotf_u32)(hwotf_u16)((any ? origin : 0) * (hwotf_i32)unit));
+    hwotf__w16(&w, (hwotf_u32)(hwotf_u16)((any ? advance_side : 0) * (hwotf_i32)unit));
+    hwotf__w16(&w, (hwotf_u32)(hwotf_u16)(x1 * (hwotf_i32)unit));
+    hwotf__w16(&w, 1u), hwotf__w16(&w, 0u), hwotf__w16(&w, 0u);
+    hwotf__wzero(&w, 10u);
+    hwotf__w16(&w, glyphs);
+    hwotf__table_end(&s, HWOTF_TAG('h', 'h', 'e', 'a'));
+    // hmtx: advances and left bearings in units
+    hwotf__table_begin(&s);
+    hwotf__w16(&w, (hwotf_u32)notdef_advance * unit), hwotf__w16(&w, 0u);
+    for (hwotf_u32 k = 0; k < n; k++)
+    {
+        const hwotf_bitmap_glyph_in * const g = &in->glyphs[order[k]];
+        hwotf__w16(&w, (hwotf_u32)g->advance * unit), hwotf__w16(&w, (hwotf_u32)(hwotf_u16)(hwotf__has_bitmap(g) ? g->offset_x * (hwotf_i32)unit : 0));
+    }
+    hwotf__table_end(&s, HWOTF_TAG('h', 'm', 't', 'x'));
+    // loca: every glyph empty
+    hwotf__table_begin(&s);
+    hwotf__wzero(&w, 2u * ((hwotf_size)glyphs + 1u));
+    hwotf__table_end(&s, HWOTF_TAG('l', 'o', 'c', 'a'));
+    // maxp (version 1)
+    hwotf__table_begin(&s);
+    hwotf__w32(&w, 0x00010000u), hwotf__w16(&w, glyphs);
+    hwotf__wzero(&w, 8u), hwotf__w16(&w, 1u), hwotf__wzero(&w, 16u);
+    hwotf__table_end(&s, HWOTF_TAG('m', 'a', 'x', 'p'));
+    // name: family (1, 3, 4), Regular (2), its PostScript name (6), Windows Unicode
+    hwotf__table_begin(&s);
+    static const char regular[] = "Regular";
+    const hwotf_u32 ids[5] = { 1u, 2u, 3u, 4u, 6u };
+    hwotf__w16(&w, 0u), hwotf__w16(&w, 5u), hwotf__w16(&w, 6u + 12u * 5u);
+    for (int i = 0; i < 5; i++)
+    {
+        const hwotf_size len = ids[i] == 2u ? 14u : ids[i] == 6u ? ps_len : family_len;
+        const hwotf_size off = ids[i] == 2u ? family_len : ids[i] == 6u ? family_len + 14u : 0u;
+        hwotf__w16(&w, 3u), hwotf__w16(&w, 1u), hwotf__w16(&w, 0x0409u), hwotf__w16(&w, ids[i]);
+        hwotf__w16(&w, (hwotf_u32)len), hwotf__w16(&w, (hwotf_u32)off);
+    }
+    hwotf__w_utf16(&w, family, hwotf_false);
+    hwotf__w_utf16(&w, regular, hwotf_false);
+    if (hwotf__utf16_length(family, hwotf_true) > 0u) hwotf__w_utf16(&w, family, hwotf_true);
+    else hwotf__w_utf16(&w, "Bitmap", hwotf_false);
+    hwotf__table_end(&s, HWOTF_TAG('n', 'a', 'm', 'e'));
+    // post (version 3: no names)
+    hwotf__table_begin(&s);
+    hwotf__w32(&w, 0x00030000u), hwotf__w32(&w, 0u);
+    hwotf__w16(&w, (hwotf_u32)(hwotf_u16)(-(hwotf_i32)unit)), hwotf__w16(&w, unit);
+    hwotf__w32(&w, fixed != 0xFFFFFFFFu ? 1u : 0u), hwotf__wzero(&w, 16u);
+    hwotf__table_end(&s, HWOTF_TAG('p', 'o', 's', 't'));
+    hwotf__sfnt_end(&s);
+    if (w.n > w.cap) return hwotf_error; // (the bound was short: a bug)
+    *size = w.n;
+    return hwotf_ok;
+}
+
+/* ---- grid sheets ---- */
+
+HWOTF_EXPORT hwotf_result hwotf_grid_sheet_glyphs(const hwotf_grid_sheet * sheet, hwotf_bitmap_glyph_in * out, const hwotf_u32 cap, hwotf_u32 * const count)
+{
+    if (sheet == HWOTF_NULL || count == HWOTF_NULL || sheet->pixels == HWOTF_NULL || sheet->channels == 0u) return hwotf_error;
+    if (sheet->cell_width == 0u || sheet->cell_height == 0u || sheet->x >= sheet->width) return hwotf_error;
+    const hwotf_u32 fit = (sheet->width - sheet->x) / sheet->cell_width;
+    const hwotf_u32 columns = sheet->columns != 0u && sheet->columns < fit ? sheet->columns : fit;
+    if (columns == 0u) return hwotf_error;
+    hwotf_u32 m = 0, space = 0xFFFFFFFFu;
+    hwotf_bool inked_space = hwotf_false;
+    for (hwotf_u32 k = 0; k < sheet->codepoint_count; k++)
+    {
+        const hwotf_u32 c = sheet->codepoints[k];
+        if (c == 0u) continue;
+        const hwotf_u32 cx = sheet->x + (k % columns) * sheet->cell_width, cy = sheet->y + (k / columns) * sheet->cell_height;
+        if ((hwotf_size)cy + sheet->cell_height > sheet->height) break;
+        // its inked box
+        hwotf_u32 i0 = sheet->cell_width, i1 = 0, j0 = sheet->cell_height, j1 = 0;
+        for (hwotf_u32 j = 0; j < sheet->cell_height; j++)
+        {
+            const hwotf_u8 * const row = sheet->pixels + ((hwotf_size)(cy + j) * sheet->width + cx) * sheet->channels + sheet->channels - 1u;
+            for (hwotf_u32 i = 0; i < sheet->cell_width; i++)
+            {
+                if (row[(hwotf_size)i * sheet->channels] == 0u) continue;
+                if (i < i0) i0 = i;
+                if (i + 1u > i1) i1 = i + 1u;
+                if (j < j0) j0 = j;
+                if (j + 1u > j1) j1 = j + 1u;
+            }
+        }
+        const hwotf_bool blank = i0 >= i1;
+        if (blank && (c != ' ' || space != 0xFFFFFFFFu)) continue;
+        if (!blank && c == ' ') inked_space = hwotf_true;
+        hwotf_bitmap_glyph_in g = { .codepoint = c, .page = 0 };
+        if (!blank)
+        {
+            g.x = (hwotf_u16)(cx + i0), g.y = (hwotf_u16)(cy + j0);
+            g.width = (hwotf_u16)(i1 - i0), g.height = (hwotf_u16)(j1 - j0);
+            g.offset_x = (hwotf_i16)(sheet->monospace ? i0 : 0u), g.offset_y = (hwotf_i16)j0;
+            g.advance = (hwotf_u16)(sheet->monospace ? sheet->cell_width : g.width + sheet->spacing);
+        }
+        else space = m;
+        if (m < cap) out[m] = g;
+        m++;
+    }
+    // a space: the glyphs' most common advance
+    if (inked_space) space = 0xFFFFFFFFu;
+    else if (space == 0xFFFFFFFFu) space = m++;
+    if (!inked_space && space < cap && m <= cap)
+    {
+        hwotf_u32 best = sheet->monospace ? sheet->cell_width : 0u, best_n = 0;
+        for (hwotf_u32 i = 0; i < m && !sheet->monospace; i++)
+        {
+            if (i == space) continue;
+            hwotf_u32 same = 0;
+            for (hwotf_u32 j = 0; j < m; j++) same += j != space && out[j].advance == out[i].advance;
+            if (same > best_n || (same == best_n && out[i].advance < best)) best = out[i].advance, best_n = same;
+        }
+        if (best == 0u) best = (sheet->cell_width + 1u) / 2u;
+        out[space] = (hwotf_bitmap_glyph_in){ .codepoint = ' ', .advance = (hwotf_u16)best };
+    }
+    *count = m;
+    return m > cap ? hwotf_alloc : hwotf_ok;
+}
+
+/* ---- BMFont ---- */
+
+typedef struct hwotf__bm
+{
+    hwotf_bitmap_font_in * f;
+    hwotf_u8 * arena;
+    hwotf_size cap, used;
+    hwotf_bool fill;
+    hwotf_u32 glyphs, pairs, pages, page_names, bad;
+    hwotf_bitmap_glyph_in * glyph;
+    hwotf_kerning_pair * pair;
+    const char ** page_files;
+} hwotf__bm;
+
+// (a dry run counts; the second fills its arena)
+static char * hwotf__bm_string(hwotf__bm * b, const char * s, const hwotf_size len)
+{
+    char * const at = b->fill ? (char *)b->arena + b->used : HWOTF_NULL;
+    if (at != HWOTF_NULL)
+    {
+        for (hwotf_size i = 0; i < len; i++) at[i] = s[i];
+        at[len] = '\0';
+    }
+    b->used += len + 1u;
+    return at;
+}
+
+static void hwotf__bm_char(hwotf__bm * b, const hwotf_i32 * v)
+{
+    // id x y width height xoffset yoffset xadvance page chnl
+    if (v[0] < 0 || v[0] > 0x10FFFF) return;
+    if (b->fill)
+    {
+        b->glyph[b->glyphs] = (hwotf_bitmap_glyph_in){
+            .codepoint = (hwotf_u32)v[0], .x = (hwotf_u16)v[1], .y = (hwotf_u16)v[2], .width = (hwotf_u16)v[3], .height = (hwotf_u16)v[4],
+            .offset_x = (hwotf_i16)v[5], .offset_y = (hwotf_i16)v[6], .advance = (hwotf_u16)(v[7] < 0 ? 0 : v[7]), .page = (hwotf_u8)v[8],
+        };
+    }
+    if (v[1] < 0 || v[2] < 0 || v[3] < 0 || v[4] < 0 || v[1] > 65535 || v[2] > 65535 || v[3] > 65535 || v[4] > 65535 || v[8] < 0 || v[8] > 255) b->bad++;
+    if (v[9] != 15 && v[9] != 0) b->bad++; // (packed into a channel)
+    b->glyphs++;
+}
+
+static void hwotf__bm_pair(hwotf__bm * b, const hwotf_i32 first, const hwotf_i32 second, const hwotf_i32 amount)
+{
+    if (first < 0 || second < 0) return;
+    if (b->fill) b->pair[b->pairs] = (hwotf_kerning_pair){ (hwotf_u32)first, (hwotf_u32)second, (hwotf_i16)amount };
+    b->pairs++;
+}
+
+static void hwotf__bm_page(hwotf__bm * b, const hwotf_i32 id, const char * name, const hwotf_size len)
+{
+    char * const s = hwotf__bm_string(b, name, len);
+    if (id < 0 || id > 255) { b->bad++; return; }
+    if (b->fill && (hwotf_u32)id < b->pages) b->page_files[id] = s;
+    if ((hwotf_u32)id >= b->page_names) b->page_names = (hwotf_u32)id + 1u;
+}
+
+static hwotf_bool hwotf__same(const char * a, const char * b, const hwotf_size n)
+{
+    for (hwotf_size i = 0; i < n; i++)
+    {
+        if (a[i] != b[i]) return hwotf_false;
+    }
+    return hwotf_true;
+}
+
+static hwotf_bool hwotf__bm_space(const char c) { return c == ' ' || c == '\t' || c == '\r'; }
+static hwotf_bool hwotf__bm_word(const char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; }
+
+// the text and XML forms: elements (a line's first word, or after <), their
+// attributes (key=value, key="value") to a line's end or the element's >
+static hwotf_result hwotf__bm_text(hwotf__bm * b, const char * p, const char * const end)
+{
+    const char * q = p;
+    while (q < end && (hwotf__bm_space(*q) || *q == '\n')) q++;
+    // (XML's elements end at their >, across lines; the text's at its line's end)
+    const char stop = q < end && *q == '<' ? '>' : '\n';
+    while (p < end)
+    {
+        while (p < end && (hwotf__bm_space(*p) || *p == '\n' || *p == '<')) p++;
+        const char * const name = p;
+        while (p < end && hwotf__bm_word(*p)) p++;
+        const hwotf_size name_len = (hwotf_size)(p - name);
+        if (name_len == 0u)
+        {
+            // (a comment, a declaration, a closing tag: to its end)
+            while (p < end && *p != stop) p++;
+            if (p < end) p++;
+            continue;
+        }
+        hwotf_i32 v[10] = { -1, 0, 0, 0, 0, 0, 0, 0, 0, 15 };
+        hwotf_i32 size = 0, line = -1, base = -1, scale_w = 0, scale_h = 0, pages = -1, packed = 0, id = -1, first = -1, second = -1, amount = 0;
+        const char * face = HWOTF_NULL, * file = HWOTF_NULL;
+        hwotf_size face_len = 0, file_len = 0;
+        while (p < end && *p != stop)
+        {
+            while (p < end && (hwotf__bm_space(*p) || *p == '/' || (stop == '>' && *p == '\n'))) p++;
+            const char * const key = p;
+            while (p < end && hwotf__bm_word(*p)) p++;
+            const hwotf_size key_len = (hwotf_size)(p - key);
+            if (key_len == 0u)
+            {
+                if (p < end && *p != stop) p++;
+                continue;
+            }
+            if (p >= end || *p != '=') continue;
+            p++;
+            const char * value = p;
+            hwotf_size value_len = 0;
+            if (p < end && *p == '"')
+            {
+                value = ++p;
+                while (p < end && *p != '"' && *p != stop) p++;
+                value_len = (hwotf_size)(p - value);
+                if (p < end && *p == '"') p++;
+            }
+            else
+            {
+                while (p < end && !hwotf__bm_space(*p) && *p != '\n' && *p != stop && *p != '/') p++;
+                value_len = (hwotf_size)(p - value);
+            }
+            // its number (a list's first)
+            hwotf_i32 number = 0, sign = 1;
+            hwotf_size i = 0;
+            if (i < value_len && value[i] == '-') sign = -1, i++;
+            for (; i < value_len && value[i] >= '0' && value[i] <= '9'; i++) number = number * 10 + (value[i] - '0');
+            if (number > 1000000) number = 1000000;
+            number *= sign;
+#define HWOTF__KEY(s) (key_len == sizeof(s) - 1u && hwotf__same(key, s, key_len))
+            if (HWOTF__KEY("face")) face = value, face_len = value_len;
+            else if (HWOTF__KEY("file")) file = value, file_len = value_len;
+            else if (HWOTF__KEY("size")) size = number;
+            else if (HWOTF__KEY("lineHeight")) line = number;
+            else if (HWOTF__KEY("base")) base = number;
+            else if (HWOTF__KEY("scaleW")) scale_w = number;
+            else if (HWOTF__KEY("scaleH")) scale_h = number;
+            else if (HWOTF__KEY("pages")) pages = number;
+            else if (HWOTF__KEY("packed")) packed = number;
+            else if (HWOTF__KEY("id")) id = number, v[0] = number;
+            else if (HWOTF__KEY("x")) v[1] = number;
+            else if (HWOTF__KEY("y")) v[2] = number;
+            else if (HWOTF__KEY("width")) v[3] = number;
+            else if (HWOTF__KEY("height")) v[4] = number;
+            else if (HWOTF__KEY("xoffset")) v[5] = number;
+            else if (HWOTF__KEY("yoffset")) v[6] = number;
+            else if (HWOTF__KEY("xadvance")) v[7] = number;
+            else if (HWOTF__KEY("page")) v[8] = number;
+            else if (HWOTF__KEY("chnl")) v[9] = number;
+            else if (HWOTF__KEY("first")) first = number;
+            else if (HWOTF__KEY("second")) second = number;
+            else if (HWOTF__KEY("amount")) amount = number;
+#undef HWOTF__KEY
+        }
+        if (p < end) p++;
+#define HWOTF__NAME(s) (name_len == sizeof(s) - 1u && hwotf__same(name, s, name_len))
+        if (HWOTF__NAME("info"))
+        {
+            b->f->size = (hwotf_u16)(size < 0 ? -size : size);
+            if (face != HWOTF_NULL) b->f->family = hwotf__bm_string(b, face, face_len);
+        }
+        else if (HWOTF__NAME("common"))
+        {
+            if (line < 0 || base < 0 || line > 65535 || base > 65535 || scale_w <= 0 || scale_h <= 0 || scale_w > 65535 || scale_h > 65535) b->bad++;
+            b->f->line_height = (hwotf_u16)line, b->f->base = (hwotf_u16)base;
+            b->f->page_width = (hwotf_u16)scale_w, b->f->page_height = (hwotf_u16)scale_h;
+            if (pages > 0 && pages <= 256) b->pages = (hwotf_u32)pages;
+            if (packed != 0) b->bad++;
+        }
+        else if (HWOTF__NAME("page")) hwotf__bm_page(b, id, file != HWOTF_NULL ? file : "", file_len);
+        else if (HWOTF__NAME("char")) hwotf__bm_char(b, v);
+        else if (HWOTF__NAME("kerning")) hwotf__bm_pair(b, first, second, amount);
+#undef HWOTF__NAME
+    }
+    return hwotf_ok;
+}
+
+static hwotf_u32 hwotf__le16(const hwotf_u8 * p) { return (hwotf_u32)p[0] | ((hwotf_u32)p[1] << 8); }
+static hwotf_u32 hwotf__le32(const hwotf_u8 * p) { return hwotf__le16(p) | (hwotf__le16(p + 2) << 16); }
+
+// the binary form (version 3): blocks of info, common, pages, chars, kerning
+static hwotf_result hwotf__bm_binary(hwotf__bm * b, const hwotf_u8 * p, const hwotf_size len)
+{
+    if (len < 4u || p[3] != 3u) return hwotf_unsupported;
+    hwotf_size at = 4u;
+    while (at + 5u <= len)
+    {
+        const hwotf_u32 type = p[at];
+        const hwotf_size size = hwotf__le32(p + at + 1u);
+        at += 5u;
+        if (size > len - at) return hwotf_error;
+        const hwotf_u8 * const q = p + at;
+        if (type == 1u && size >= 15u)
+        {
+            const hwotf_i32 s = (hwotf_i32)(hwotf_i16)hwotf__le16(q);
+            b->f->size = (hwotf_u16)(s < 0 ? -s : s);
+            hwotf_size n = 0;
+            while (14u + n < size && q[14u + n] != 0u) n++;
+            b->f->family = hwotf__bm_string(b, (const char *)q + 14u, n);
+        }
+        else if (type == 2u && size >= 15u)
+        {
+            b->f->line_height = (hwotf_u16)hwotf__le16(q), b->f->base = (hwotf_u16)hwotf__le16(q + 2u);
+            b->f->page_width = (hwotf_u16)hwotf__le16(q + 4u), b->f->page_height = (hwotf_u16)hwotf__le16(q + 6u);
+            const hwotf_u32 pages = hwotf__le16(q + 8u);
+            if (pages > 0u && pages <= 256u) b->pages = pages;
+            if ((q[10] & 0x80u) != 0u || b->f->page_width == 0u || b->f->page_height == 0u) b->bad++;
+        }
+        else if (type == 3u)
+        {
+            hwotf_size i = 0;
+            for (hwotf_i32 id = 0; i < size; id++)
+            {
+                hwotf_size n = 0;
+                while (i + n < size && q[i + n] != 0u) n++;
+                hwotf__bm_page(b, id, (const char *)q + i, n);
+                i += n + 1u;
+            }
+        }
+        else if (type == 4u)
+        {
+            for (hwotf_size i = 0; i + 20u <= size; i += 20u)
+            {
+                const hwotf_u8 * const c = q + i;
+                const hwotf_i32 v[10] = {
+                    (hwotf_i32)hwotf__le32(c), (hwotf_i32)hwotf__le16(c + 4u), (hwotf_i32)hwotf__le16(c + 6u), (hwotf_i32)hwotf__le16(c + 8u),
+                    (hwotf_i32)hwotf__le16(c + 10u), (hwotf_i16)hwotf__le16(c + 12u), (hwotf_i16)hwotf__le16(c + 14u), (hwotf_i16)hwotf__le16(c + 16u),
+                    c[18], c[19],
+                };
+                hwotf__bm_char(b, v);
+            }
+        }
+        else if (type == 5u)
+        {
+            for (hwotf_size i = 0; i + 10u <= size; i += 10u)
+            {
+                hwotf__bm_pair(b, (hwotf_i32)hwotf__le32(q + i), (hwotf_i32)hwotf__le32(q + i + 4u), (hwotf_i16)hwotf__le16(q + i + 8u));
+            }
+        }
+        at += size;
+    }
+    return hwotf_ok;
+}
+
+HWOTF_EXPORT hwotf_result hwotf_parse_bmfont(const void * const fnt, const hwotf_size len, hwotf_bitmap_font_in * const out,
+    void * const buffer, const hwotf_size cap, hwotf_size * const required_size)
+{
+    if (fnt == HWOTF_NULL || out == HWOTF_NULL) return hwotf_error;
+    const hwotf_u8 * const p = (const hwotf_u8 *)fnt;
+    const hwotf_bool binary = len >= 4u && p[0] == 'B' && p[1] == 'M' && p[2] == 'F';
+    hwotf__bm b = { .f = out };
+    // counted
+    *out = (hwotf_bitmap_font_in){ .page_channels = 1 };
+    hwotf_result r = binary ? hwotf__bm_binary(&b, p, len) : hwotf__bm_text(&b, (const char *)p, (const char *)p + len);
+    if (r != hwotf_ok) return r;
+    if (b.bad > 0u) return hwotf_unsupported;
+    if (b.pages == 0u) b.pages = b.page_names;
+    const hwotf_size glyphs = hwotf__align8((hwotf_size)b.glyphs * sizeof(hwotf_bitmap_glyph_in));
+    const hwotf_size pairs = hwotf__align8((hwotf_size)b.pairs * sizeof(hwotf_kerning_pair));
+    const hwotf_size names = hwotf__align8((hwotf_size)b.pages * sizeof(const char *));
+    const hwotf_size need = glyphs + pairs + names + b.used + 8u;
+    if (required_size != HWOTF_NULL) *required_size = need;
+    if (buffer == HWOTF_NULL || cap < need) return hwotf_alloc;
+    // filled
+    hwotf_u8 * const base = (hwotf_u8 *)buffer + (8u - (hwotf_size)buffer % 8u) % 8u;
+    const hwotf_u32 pages = b.pages;
+    b = (hwotf__bm){
+        .f = out, .fill = hwotf_true, .pages = pages,
+        .glyph = (hwotf_bitmap_glyph_in *)(void *)base,
+        .pair = (hwotf_kerning_pair *)(void *)(base + glyphs),
+        .page_files = (const char **)(void *)(base + glyphs + pairs),
+        .arena = base + glyphs + pairs + names, .cap = b.used,
+    };
+    for (hwotf_u32 i = 0; i < pages; i++) b.page_files[i] = "";
+    *out = (hwotf_bitmap_font_in){ .page_channels = 1 };
+    r = binary ? hwotf__bm_binary(&b, p, len) : hwotf__bm_text(&b, (const char *)p, (const char *)p + len);
+    if (r != hwotf_ok) return r;
+    out->glyphs = b.glyph, out->glyph_count = b.glyphs;
+    out->kerning = b.pair, out->kerning_count = b.pairs;
+    out->page_files = b.page_files, out->page_count = (hwotf_u16)pages;
+    return hwotf_ok;
+}
+
+/* ---- kern to GPOS ---- */
+
+// a kern table's format 0 pairs (Microsoft's version 0, Apple's 1.0;
+// horizontal, not cross-stream, not minimums) into p (NULL: counted)
+static hwotf_u32 hwotf__kern_pairs(const hwotf_font * f, const hwotf_table kern, hwotf__pair * p)
+{
+    hwotf_u32 m = 0;
+    const hwotf_size end = (hwotf_size)kern.offset + kern.length;
+    const hwotf_bool apple = hwotf__u32(f, kern.offset) == 0x00010000u;
+    const hwotf_u32 tables = apple ? hwotf__u32(f, kern.offset + 4u) : hwotf__u16(f, kern.offset + 2u);
+    hwotf_size at = (hwotf_size)kern.offset + (apple ? 8u : 4u);
+    for (hwotf_u32 t = 0; t < tables && at + (apple ? 8u : 6u) <= end; t++)
+    {
+        hwotf_size length;
+        hwotf_u32 format;
+        hwotf_bool use;
+        hwotf_size body;
+        if (apple)
+        {
+            length = hwotf__u32(f, (hwotf_u32)at);
+            const hwotf_u32 coverage = hwotf__u16(f, (hwotf_u32)at + 4u);
+            format = coverage & 0xFFu, use = (coverage & 0xE000u) == 0u, body = at + 8u;
+        }
+        else
+        {
+            length = hwotf__u16(f, (hwotf_u32)at + 2u);
+            const hwotf_u32 coverage = hwotf__u16(f, (hwotf_u32)at + 4u);
+            format = coverage >> 8, use = (coverage & 0x7u) == 0x1u, body = at + 6u;
+        }
+        hwotf_u32 n = 0;
+        if (format == 0u && body + 8u <= end)
+        {
+            n = hwotf__u16(f, (hwotf_u32)body);
+            if (body + 8u + 6u * (hwotf_size)n > end) n = (hwotf_u32)((end - body - 8u) / 6u);
+            // (a long subtable's 16-bit length wraps: its pairs say)
+            if (!apple && length < 14u + 6u * (hwotf_size)n) length = 14u + 6u * (hwotf_size)n;
+            for (hwotf_u32 i = 0; i < n && use; i++)
+            {
+                const hwotf_u32 o = (hwotf_u32)(body + 8u + 6u * i);
+                const hwotf_u32 a = hwotf__u16(f, o), b = hwotf__u16(f, o + 2u);
+                if (a >= f->glyph_count || b >= f->glyph_count) continue;
+                if (p != HWOTF_NULL) p[m] = (hwotf__pair){ (a << 16) | b, hwotf__i16(f, o + 4u) };
+                m++;
+            }
+        }
+        if (length < 6u) break;
+        at += length;
+    }
+    return m;
+}
+
+HWOTF_EXPORT hwotf_result hwotf_add_gpos_kerning(const void * const data, const hwotf_size data_size, const hwotf_u32 index,
+    void * const out, const hwotf_size cap, hwotf_size * const size)
+{
+    if (size == HWOTF_NULL) return hwotf_error;
+    hwotf_font font;
+    hwotf_result r = hwotf_font_init(&font, data, data_size, index);
+    if (r != hwotf_ok) return r;
+    const hwotf_u32 directory = hwotf__u32(&font, 0) == HWOTF__COLLECTION ? hwotf__u32(&font, 12u + 4u * index) : 0u;
+    const hwotf_u32 tables = hwotf__u16(&font, directory + 4u);
+    if (tables > 4096u) return hwotf_error;
+    if (hwotf__find_table(&font, directory, HWOTF_TAG('G', 'P', 'O', 'S')).length > 0u) return hwotf_unsupported;
+    const hwotf_table kern = hwotf__find_table(&font, directory, HWOTF_TAG('k', 'e', 'r', 'n'));
+    if (kern.length < 4u) return hwotf_unsupported;
+    const hwotf_u32 pairs = hwotf__kern_pairs(&font, kern, HWOTF_NULL);
+    if (pairs == 0u) return hwotf_unsupported;
+    hwotf_size bound = 12u + 16u * ((hwotf_size)tables + 1u) + hwotf__gpos_bound(pairs) + 4u;
+    for (hwotf_u32 i = 0; i < tables; i++)
+    {
+        const hwotf_table t = hwotf__find_table(&font, directory, hwotf__u32(&font, directory + 12u + 16u * i));
+        bound += (hwotf_size)t.length + 4u;
+    }
+    const hwotf_size scratch = 8u * (hwotf_size)pairs;
+    const hwotf_size need = hwotf__align8(bound) + scratch + 8u;
+    if (out == HWOTF_NULL || cap < need)
+    {
+        *size = need;
+        return hwotf_alloc;
+    }
+    hwotf_u8 * const end = (hwotf_u8 *)out + cap;
+    hwotf__pair * const p = (hwotf__pair *)(void *)(end - (hwotf_size)end % 8u - scratch);
+    hwotf_u32 n = hwotf__kern_pairs(&font, kern, p);
+    hwotf__sort_pairs(p, n);
+    n = hwotf__merge_pairs(p, n);
+    if (n == 0u) return hwotf_unsupported;
+    hwotf__w w = { .d = (hwotf_u8 *)out, .cap = (hwotf_size)((hwotf_u8 *)p - (hwotf_u8 *)out) };
+    // its tables in tag order, GPOS among them (each table once: a
+    // duplicate tag's first, as reading finds it)
+    hwotf_u32 count = 1;
+    for (hwotf_u32 i = 0; i < tables; i++)
+    {
+        const hwotf_u32 tag = hwotf__u32(&font, directory + 12u + 16u * i);
+        hwotf_bool dupe = hwotf_false;
+        for (hwotf_u32 j = 0; j < i && !dupe; j++) dupe = hwotf__u32(&font, directory + 12u + 16u * j) == tag;
+        if (!dupe) count++;
+    }
+    hwotf__sfnt s;
+    hwotf__sfnt_begin(&s, &w, count);
+    hwotf_u32 previous = 0;
+    hwotf_bool gpos = hwotf_false;
+    for (hwotf_u32 k = 0; k < count; k++)
+    {
+        // the next tag up
+        hwotf_u32 next = 0xFFFFFFFFu;
+        for (hwotf_u32 i = 0; i < tables; i++)
+        {
+            const hwotf_u32 tag = hwotf__u32(&font, directory + 12u + 16u * i);
+            if ((k == 0u || tag > previous) && tag < next) next = tag;
+        }
+        const hwotf_u32 gpos_tag = HWOTF_TAG('G', 'P', 'O', 'S');
+        if (!gpos && gpos_tag < next && (k == 0u || gpos_tag > previous))
+        {
+            hwotf__table_begin(&s);
+            if (!hwotf__write_gpos(&w, p, n)) return hwotf_unsupported;
+            hwotf__table_end(&s, gpos_tag);
+            gpos = hwotf_true, previous = gpos_tag;
+            continue;
+        }
+        const hwotf_table t = hwotf__find_table(&font, directory, next);
+        hwotf__table_begin(&s);
+        for (hwotf_u32 i = 0; i < t.length; i++) hwotf__w8(&w, font.data[t.offset + i]);
+        hwotf__table_end(&s, next);
+        previous = next;
+    }
+    hwotf__sfnt_end(&s);
+    if (w.n > w.cap) return hwotf_error;
+    *size = w.n;
+    return hwotf_ok;
+}
+#endif // HWOTF_WRITER
 
 #endif // HWOTF_IMPLEMENTATION_DONE
 #endif // HWOTF_IMPLEMENTATION
