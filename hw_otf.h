@@ -151,6 +151,9 @@ EXAMPLES
 #   ifndef hwotf_u8
 #       define hwotf_u8 uint8_t
 #   endif
+#   ifndef hwotf_i8
+#       define hwotf_i8 int8_t
+#   endif
 #   ifndef hwotf_u16
 #       define hwotf_u16 uint16_t
 #   endif
@@ -187,6 +190,9 @@ EXAMPLES
 #   endif
 #   ifndef hwotf_u8
 #       define hwotf_u8 unsigned char
+#   endif
+#   ifndef hwotf_i8
+#       define hwotf_i8 signed char
 #   endif
 #   ifndef hwotf_u16
 #       define hwotf_u16 unsigned short
@@ -298,6 +304,12 @@ typedef struct hwotf_font
     hwotf_u32 cff_fdarray;
     hwotf_u32 cff_fdselect;
     hwotf_u32 cff_vstore;
+    // embedded bitmaps: their tables (sbix's in bitmap_data), kind and
+    // strikes
+    hwotf_table bitmap_locations, bitmap_data;
+    hwotf_u8 bitmaps;
+    hwotf_u8 bitmaps_color;
+    hwotf_u32 strike_count;
 } hwotf_font;
 
 typedef struct hwotf_box
@@ -497,6 +509,72 @@ HWOTF_EXPORT hwotf_result hwotf_glyph_paint(const hwotf_font * font, const float
     const hwotf_paint_options * options, const hwotf_paint_sink * sink);
 HWOTF_EXPORT hwotf_result hwotf_glyph_paint_box(const hwotf_font * font, const float * coords, hwotf_u32 glyph, hwotf_box * box);
 
+/* ---- bitmap strikes ---- */
+
+// A font's embedded bitmaps: sizes ("strikes") of glyph images, from EBLC
+// and EBDT (or Apple's bloc and bdat), CBLC and CBDT (colour PNGs) or sbix.
+// A font has one kind: CBLC first, then EBLC, then sbix.
+
+typedef enum hwotf_strike_kind
+{
+    hwotf_strike_none = 0,
+    // 1-bit
+    hwotf_strike_mono,
+    // 2, 4 or 8 bits of coverage
+    hwotf_strike_gray,
+    // PNG images (CBDT, sbix)
+    hwotf_strike_color,
+} hwotf_strike_kind;
+
+typedef struct hwotf_strike
+{
+    hwotf_u16 ppem_x, ppem_y;
+    hwotf_u8 bit_depth;
+    hwotf_u8 kind;
+    // the strike's line metrics, in pixels
+    hwotf_i8 ascender, descender;
+    hwotf_u16 first_glyph, last_glyph;
+} hwotf_strike;
+
+typedef enum hwotf_bitmap_format
+{
+    // bit_depth bits a pixel, rows byte-aligned or not (bit_aligned)
+    hwotf_bitmap_bits = 0,
+    // a PNG (the caller decodes it)
+    hwotf_bitmap_png,
+    // other glyphs of the strike placed in it (hwotf_unpack_glyph_bitmap
+    // draws them)
+    hwotf_bitmap_composite,
+} hwotf_bitmap_format;
+
+typedef struct hwotf_glyph_bitmap
+{
+    hwotf_u16 width, height;
+    // its top left from the pen, y up, and the pen's advance: in pixels
+    hwotf_i16 bearing_x, bearing_y;
+    hwotf_u16 advance;
+    hwotf_u8 format;
+    hwotf_u8 bit_depth;
+    hwotf_u8 bit_aligned;
+    // its image (or a composite's components) in the font
+    const hwotf_u8 * data;
+    hwotf_u32 data_len;
+    hwotf_u16 component_count;
+} hwotf_glyph_bitmap;
+
+HWOTF_EXPORT hwotf_u32 hwotf_strike_count(const hwotf_font * font);
+HWOTF_EXPORT hwotf_result hwotf_get_strike(const hwotf_font * font, hwotf_u32 strike, hwotf_strike * out);
+// the strike for a size: one of exactly ppem (scale 1), else the largest
+// whose ppem a whole number of times is it (scale that number); -1: none
+HWOTF_EXPORT hwotf_i32 hwotf_find_strike(const hwotf_font * font, hwotf_u32 ppem, hwotf_u32 * scale);
+// a glyph's image in a strike (hwotf_unsupported: it has none there)
+HWOTF_EXPORT hwotf_result hwotf_get_glyph_bitmap(const hwotf_font * font, hwotf_u32 strike, hwotf_u32 glyph, hwotf_glyph_bitmap * out);
+// a mono, gray or composite glyph as 8-bit coverage, width by height (its
+// hwotf_glyph_bitmap's), into out (cap bytes; NULL: required_size); a PNG's:
+// hwotf_unsupported
+HWOTF_EXPORT hwotf_result hwotf_unpack_glyph_bitmap(const hwotf_font * font, hwotf_u32 strike, hwotf_u32 glyph,
+    hwotf_u8 * out, hwotf_size cap, hwotf_size * required_size);
+
 #endif // HWOTF_H
 
 #ifdef HWOTF_IMPLEMENTATION
@@ -552,6 +630,7 @@ static hwotf_bool hwotf__in(const hwotf_font * f, hwotf_size o, hwotf_size n)
 #define HWOTF__COLLECTION HWOTF_TAG('t', 't', 'c', 'f')
 
 static hwotf_bool hwotf__cff_init(hwotf_font * f);
+static void hwotf__bitmaps_init(hwotf_font * font, hwotf_u32 directory);
 
 HWOTF_EXPORT hwotf_u32 hwotf_font_count(const void * data, hwotf_size size)
 {
@@ -651,6 +730,7 @@ HWOTF_EXPORT hwotf_result hwotf_font_init(hwotf_font * font, const void * data, 
     }
 
     font->cmap_subtable = hwotf__cmap_subtable(font);
+    hwotf__bitmaps_init(font, directory);
     return hwotf_ok;
 }
 
@@ -2769,6 +2849,316 @@ HWOTF_EXPORT hwotf_result hwotf_glyph_paint_box(const hwotf_font * font, const f
     if (result != hwotf_ok) return result;
     *box = b.any ? b.box : (hwotf_box){0};
     return hwotf_ok;
+}
+
+/************************************* bitmap strikes *************************************/
+
+enum
+{
+    hwotf__bitmaps_none = 0,
+    // CBLC/CBDT or EBLC/EBDT (one layout)
+    hwotf__bitmaps_eblc,
+    hwotf__bitmaps_sbix,
+};
+
+static hwotf_i32 hwotf__i8(const hwotf_font * f, hwotf_size o)
+{
+    return (hwotf_i8)(hwotf_u8)hwotf__u8(f, o);
+}
+
+// (the font's bitmap tables: the first it has)
+static void hwotf__bitmaps_init(hwotf_font * font, const hwotf_u32 directory)
+{
+    const hwotf_u32 pairs[3][2] = {
+        { HWOTF_TAG('C', 'B', 'L', 'C'), HWOTF_TAG('C', 'B', 'D', 'T') },
+        { HWOTF_TAG('E', 'B', 'L', 'C'), HWOTF_TAG('E', 'B', 'D', 'T') },
+        { HWOTF_TAG('b', 'l', 'o', 'c'), HWOTF_TAG('b', 'd', 'a', 't') },
+    };
+    for (int i = 0; i < 3; i++)
+    {
+        const hwotf_table loc = hwotf__find_table(font, directory, pairs[i][0]);
+        const hwotf_table dat = hwotf__find_table(font, directory, pairs[i][1]);
+        if (loc.length >= 8u && dat.length > 0u)
+        {
+            const hwotf_u32 n = hwotf__u32(font, loc.offset + 4u);
+            if ((hwotf_size)n * 48u + 8u > loc.length) continue;
+            font->bitmap_locations = loc;
+            font->bitmap_data = dat;
+            font->bitmaps = hwotf__bitmaps_eblc;
+            font->bitmaps_color = i == 0;
+            font->strike_count = n;
+            return;
+        }
+    }
+    const hwotf_table sbix = hwotf__find_table(font, directory, HWOTF_TAG('s', 'b', 'i', 'x'));
+    if (sbix.length >= 8u)
+    {
+        const hwotf_u32 n = hwotf__u32(font, sbix.offset + 4u);
+        if ((hwotf_size)n * 4u + 8u > sbix.length) return;
+        font->bitmap_data = sbix;
+        font->bitmaps = hwotf__bitmaps_sbix;
+        font->bitmaps_color = 1;
+        font->strike_count = n;
+    }
+}
+
+HWOTF_EXPORT hwotf_u32 hwotf_strike_count(const hwotf_font * font)
+{
+    return font->strike_count;
+}
+
+HWOTF_EXPORT hwotf_result hwotf_get_strike(const hwotf_font * font, const hwotf_u32 strike, hwotf_strike * out)
+{
+    if (strike >= font->strike_count || out == HWOTF_NULL) return hwotf_error;
+    if (font->bitmaps == hwotf__bitmaps_sbix)
+    {
+        const hwotf_u32 s = font->bitmap_data.offset + hwotf__u32(font, font->bitmap_data.offset + 8u + 4u * strike);
+        const hwotf_u32 ppem = hwotf__u16(font, s);
+        const hwotf_metrics m = hwotf_font_metrics(font);
+        const float k = font->units_per_em > 0u ? (float)ppem / (float)font->units_per_em : 0.0f;
+        *out = (hwotf_strike){
+            .ppem_x = (hwotf_u16)ppem, .ppem_y = (hwotf_u16)ppem, .bit_depth = 32, .kind = hwotf_strike_color,
+            .ascender = (hwotf_i8)(m.ascender * k + 0.5f), .descender = (hwotf_i8)(m.descender * k - 0.5f),
+            .first_glyph = 0, .last_glyph = (hwotf_u16)(font->glyph_count > 0u ? font->glyph_count - 1u : 0u),
+        };
+        return hwotf_ok;
+    }
+    const hwotf_u32 r = font->bitmap_locations.offset + 8u + 48u * strike;
+    const hwotf_u32 depth = hwotf__u8(font, r + 46u);
+    *out = (hwotf_strike){
+        .ppem_x = (hwotf_u16)hwotf__u8(font, r + 44u),
+        .ppem_y = (hwotf_u16)hwotf__u8(font, r + 45u),
+        .bit_depth = (hwotf_u8)depth,
+        .kind = font->bitmaps_color ? hwotf_strike_color : depth == 1u ? hwotf_strike_mono : hwotf_strike_gray,
+        .ascender = (hwotf_i8)hwotf__i8(font, r + 16u),
+        .descender = (hwotf_i8)hwotf__i8(font, r + 17u),
+        .first_glyph = (hwotf_u16)hwotf__u16(font, r + 40u),
+        .last_glyph = (hwotf_u16)hwotf__u16(font, r + 42u),
+    };
+    return hwotf_ok;
+}
+
+HWOTF_EXPORT hwotf_i32 hwotf_find_strike(const hwotf_font * font, const hwotf_u32 ppem, hwotf_u32 * const scale)
+{
+    hwotf_i32 best = -1;
+    hwotf_u32 best_ppem = 0;
+    for (hwotf_u32 i = 0; i < font->strike_count; i++)
+    {
+        hwotf_strike s;
+        if (hwotf_get_strike(font, i, &s) != hwotf_ok || s.ppem_y == 0u) continue;
+        if (s.ppem_y == ppem)
+        {
+            if (scale != HWOTF_NULL) *scale = 1u;
+            return (hwotf_i32)i;
+        }
+        if (ppem % s.ppem_y == 0u && s.ppem_y > best_ppem) best = (hwotf_i32)i, best_ppem = s.ppem_y;
+    }
+    if (best >= 0 && scale != HWOTF_NULL) *scale = ppem / best_ppem;
+    return best;
+}
+
+// (small and big glyph metrics into a bitmap)
+static void hwotf__small_metrics(const hwotf_font * f, const hwotf_u32 o, hwotf_glyph_bitmap * b)
+{
+    b->height = (hwotf_u16)hwotf__u8(f, o);
+    b->width = (hwotf_u16)hwotf__u8(f, o + 1u);
+    b->bearing_x = (hwotf_i16)hwotf__i8(f, o + 2u);
+    b->bearing_y = (hwotf_i16)hwotf__i8(f, o + 3u);
+    b->advance = (hwotf_u16)hwotf__u8(f, o + 4u);
+}
+
+static hwotf_result hwotf__sbix_glyph(const hwotf_font * f, const hwotf_u32 strike, hwotf_u32 glyph, hwotf_glyph_bitmap * out)
+{
+    const hwotf_u32 s = f->bitmap_data.offset + hwotf__u32(f, f->bitmap_data.offset + 8u + 4u * strike);
+    const hwotf_u32 ppem = hwotf__u16(f, s);
+    // ('dupe's followed, a few deep)
+    for (int depth = 0; depth < 4; depth++)
+    {
+        if (glyph >= f->glyph_count) return hwotf_error;
+        const hwotf_u32 o0 = hwotf__u32(f, s + 4u + 4u * glyph), o1 = hwotf__u32(f, s + 8u + 4u * glyph);
+        if (o1 <= o0 || o1 - o0 < 8u) return hwotf_unsupported;
+        const hwotf_u32 at = s + o0;
+        if (!hwotf__in(f, at, o1 - o0) || at + (o1 - o0) > f->bitmap_data.offset + f->bitmap_data.length) return hwotf_error;
+        const hwotf_u32 type = hwotf__u32(f, at + 4u);
+        if (type == HWOTF_TAG('d', 'u', 'p', 'e'))
+        {
+            glyph = hwotf__u16(f, at + 8u);
+            continue;
+        }
+        if (type != HWOTF_TAG('p', 'n', 'g', ' ')) return hwotf_unsupported;
+        const hwotf_u32 png = at + 8u, len = o1 - o0 - 8u;
+        // (its size from the PNG's header)
+        const hwotf_u32 w = hwotf__u32(f, png + 16u), h = hwotf__u32(f, png + 20u);
+        if (len < 24u || w > 0xffffu || h > 0xffffu) return hwotf_error;
+        const hwotf_u32 hm = f->hmetric_count > 0u ? (glyph < f->hmetric_count ? glyph : f->hmetric_count - 1u) : 0u;
+        const hwotf_u32 advance = f->hmtx.length >= 4u * (hm + 1u) ? hwotf__u16(f, f->hmtx.offset + 4u * hm) : 0u;
+        *out = (hwotf_glyph_bitmap){
+            .width = (hwotf_u16)w, .height = (hwotf_u16)h,
+            .bearing_x = (hwotf_i16)hwotf__i16(f, at), .bearing_y = (hwotf_i16)(hwotf__i16(f, at + 2u) + (hwotf_i32)h),
+            .advance = (hwotf_u16)(f->units_per_em > 0u ? (advance * ppem + f->units_per_em / 2u) / f->units_per_em : 0u),
+            .format = hwotf_bitmap_png, .bit_depth = 32, .data = f->data + png, .data_len = len,
+        };
+        return hwotf_ok;
+    }
+    return hwotf_error;
+}
+
+HWOTF_EXPORT hwotf_result hwotf_get_glyph_bitmap(const hwotf_font * font, const hwotf_u32 strike, const hwotf_u32 glyph, hwotf_glyph_bitmap * const out)
+{
+    if (strike >= font->strike_count || out == HWOTF_NULL) return hwotf_error;
+    if (font->bitmaps == hwotf__bitmaps_sbix) return hwotf__sbix_glyph(font, strike, glyph, out);
+    const hwotf_font * const f = font;
+    const hwotf_u32 loc = f->bitmap_locations.offset;
+    const hwotf_u32 r = loc + 8u + 48u * strike;
+    const hwotf_u32 array = loc + hwotf__u32(f, r), subtables = hwotf__u32(f, r + 8u);
+    const hwotf_u32 depth = hwotf__u8(f, r + 46u);
+    // its index subtable, and where its image is
+    for (hwotf_u32 k = 0; k < subtables; k++)
+    {
+        const hwotf_u32 e = array + 8u * k;
+        if (!hwotf__in(f, e, 8u)) return hwotf_error;
+        const hwotf_u32 first = hwotf__u16(f, e), last = hwotf__u16(f, e + 2u);
+        if (glyph < first || glyph > last) continue;
+        const hwotf_u32 sub = array + hwotf__u32(f, e + 4u);
+        const hwotf_u32 index_format = hwotf__u16(f, sub), image_format = hwotf__u16(f, sub + 2u);
+        const hwotf_u32 image = hwotf__u32(f, sub + 4u), body = sub + 8u;
+        const hwotf_u32 i = glyph - first;
+        hwotf_u32 offset = 0, length = 0, index_metrics = 0;
+        switch (index_format)
+        {
+        case 1:
+            offset = hwotf__u32(f, body + 4u * i), length = hwotf__u32(f, body + 4u * (i + 1u)) - offset;
+            break;
+        case 2:
+            length = hwotf__u32(f, body), offset = length * i, index_metrics = body + 4u;
+            break;
+        case 3:
+            offset = hwotf__u16(f, body + 2u * i), length = hwotf__u16(f, body + 2u * (i + 1u)) - offset;
+            break;
+        case 4:
+        {
+            const hwotf_u32 n = hwotf__u32(f, body);
+            hwotf_u32 j = 0;
+            while (j < n && hwotf__u16(f, body + 4u + 4u * j) != glyph) j++;
+            if (j == n) return hwotf_unsupported;
+            offset = hwotf__u16(f, body + 6u + 4u * j), length = hwotf__u16(f, body + 6u + 4u * (j + 1u)) - offset;
+            break;
+        }
+        case 5:
+        {
+            const hwotf_u32 size = hwotf__u32(f, body), n = hwotf__u32(f, body + 12u);
+            hwotf_u32 j = 0;
+            while (j < n && hwotf__u16(f, body + 16u + 2u * j) != glyph) j++;
+            if (j == n) return hwotf_unsupported;
+            offset = size * j, length = size, index_metrics = body + 4u;
+            break;
+        }
+        default: return hwotf_unsupported;
+        }
+        if (length == 0u || length > 0x7fffffffu) return hwotf_unsupported;
+        const hwotf_u32 at = f->bitmap_data.offset + image + offset;
+        if (!hwotf__in(f, at, length) || image + offset + length > f->bitmap_data.length) return hwotf_error;
+        hwotf_glyph_bitmap b = { .bit_depth = (hwotf_u8)depth };
+        hwotf_u32 data = at;
+        switch (image_format)
+        {
+        case 1: case 2: case 8: case 17:
+            hwotf__small_metrics(f, at, &b), data = at + 5u;
+            break;
+        case 6: case 7: case 9: case 18:
+            hwotf__small_metrics(f, at, &b), data = at + 8u;
+            break;
+        case 5: case 19:
+            if (index_metrics == 0u) return hwotf_error;
+            hwotf__small_metrics(f, index_metrics, &b);
+            break;
+        default: return hwotf_unsupported;
+        }
+        switch (image_format)
+        {
+        case 1: case 6: b.format = hwotf_bitmap_bits, b.bit_aligned = 0; break;
+        case 2: case 5: case 7: b.format = hwotf_bitmap_bits, b.bit_aligned = 1; break;
+        case 8: case 9:
+            // (format 8's byte of padding before its count)
+            if (image_format == 8u) data++;
+            b.format = hwotf_bitmap_composite, b.component_count = (hwotf_u16)hwotf__u16(f, data), data += 2u;
+            break;
+        default:
+        {
+            const hwotf_u32 len = hwotf__u32(f, data);
+            data += 4u;
+            b.format = hwotf_bitmap_png, b.bit_depth = 32;
+            if (len > at + length - data) return hwotf_error;
+            b.data = f->data + data, b.data_len = len;
+            *out = b;
+            return hwotf_ok;
+        }
+        }
+        if (data > at + length) return hwotf_error;
+        b.data = f->data + data, b.data_len = at + length - data;
+        *out = b;
+        return hwotf_ok;
+    }
+    return hwotf_unsupported;
+}
+
+// (a glyph's pixels into out at (x, y) of a w by h image, the most of what's
+// there kept; composites' components too, a few deep)
+static hwotf_result hwotf__draw_glyph_bitmap(const hwotf_font * font, const hwotf_u32 strike, const hwotf_u32 glyph,
+    hwotf_u8 * const out, const hwotf_i32 w, const hwotf_i32 h, const hwotf_i32 x, const hwotf_i32 y, const int depth)
+{
+    hwotf_glyph_bitmap b;
+    const hwotf_result r = hwotf_get_glyph_bitmap(font, strike, glyph, &b);
+    if (r != hwotf_ok) return r;
+    if (b.format == hwotf_bitmap_png) return hwotf_unsupported;
+    if (b.format == hwotf_bitmap_composite)
+    {
+        if (depth > 4) return hwotf_error;
+        if ((hwotf_size)b.component_count * 4u > b.data_len) return hwotf_error;
+        for (hwotf_u32 c = 0; c < b.component_count; c++)
+        {
+            const hwotf_u8 * const p = b.data + 4u * c;
+            const hwotf_u32 id = ((hwotf_u32)p[0] << 8) | p[1];
+            const hwotf_i32 cx = (hwotf_i8)p[2], cy = (hwotf_i8)p[3];
+            const hwotf_result cr = hwotf__draw_glyph_bitmap(font, strike, id, out, w, h, x + cx, y + cy, depth + 1);
+            if (cr != hwotf_ok && cr != hwotf_unsupported) return cr;
+        }
+        return hwotf_ok;
+    }
+    const hwotf_u32 d = b.bit_depth;
+    if (d != 1u && d != 2u && d != 4u && d != 8u) return hwotf_unsupported;
+    const hwotf_u32 row_bits = b.bit_aligned ? b.width * d : ((b.width * d + 7u) / 8u) * 8u;
+    if (((hwotf_size)row_bits * b.height + 7u) / 8u > b.data_len) return hwotf_error;
+    const hwotf_u32 max = (1u << d) - 1u;
+    for (hwotf_u32 row = 0; row < b.height; row++)
+    {
+        for (hwotf_u32 col = 0; col < b.width; col++)
+        {
+            const hwotf_size bit = (hwotf_size)row * row_bits + (hwotf_size)col * d;
+            const hwotf_u32 v = ((hwotf_u32)b.data[bit / 8u] >> (8u - d - (hwotf_u32)(bit % 8u))) & max;
+            const hwotf_i32 px = x + (hwotf_i32)col, py = y + (hwotf_i32)row;
+            if (px < 0 || py < 0 || px >= w || py >= h) continue;
+            hwotf_u8 * const o = &out[(hwotf_size)py * (hwotf_size)w + (hwotf_size)px];
+            const hwotf_u8 a = (hwotf_u8)(v * 255u / max);
+            if (a > *o) *o = a;
+        }
+    }
+    return hwotf_ok;
+}
+
+HWOTF_EXPORT hwotf_result hwotf_unpack_glyph_bitmap(const hwotf_font * font, const hwotf_u32 strike, const hwotf_u32 glyph,
+    hwotf_u8 * const out, const hwotf_size cap, hwotf_size * const required_size)
+{
+    hwotf_glyph_bitmap b;
+    const hwotf_result r = hwotf_get_glyph_bitmap(font, strike, glyph, &b);
+    if (r != hwotf_ok) return r;
+    if (b.format == hwotf_bitmap_png) return hwotf_unsupported;
+    const hwotf_size n = (hwotf_size)b.width * b.height;
+    if (required_size != HWOTF_NULL) *required_size = n;
+    if (out == HWOTF_NULL) return hwotf_ok;
+    if (cap < n) return hwotf_alloc;
+    for (hwotf_size i = 0; i < n; i++) out[i] = 0;
+    return hwotf__draw_glyph_bitmap(font, strike, glyph, out, b.width, b.height, 0, 0, 0);
 }
 
 #endif // HWOTF_IMPLEMENTATION_DONE
