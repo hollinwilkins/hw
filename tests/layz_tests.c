@@ -2212,6 +2212,45 @@ static void test_transforms(void)
     TEST_ASSERT_NULL(layz_hit(view, (layz_point){ -20, 95 }));
 }
 
+// seen from behind: turned half round about y (a mirror isn't; two half
+// turns aren't); a transform changed after a layout, placed again alone
+static void test_backface_and_placing_again(void)
+{
+    layz_node * const root = node(0);
+    root->width = fixed(200), root->height = fixed(200);
+    layz_node * const a = node(1);
+    a->width = fixed(50), a->height = fixed(50);
+    rotate_y(a, 180);
+    layz_node * const inner = node(2);
+    inner->width = fixed(20), inner->height = fixed(20);
+    rotate_y(inner, 180);
+    layz_node * const plain = node(3);
+    plain->width = fixed(10), plain->height = fixed(10);
+    layz_append_child(a, inner);
+    layz_append_child(a, plain);
+    layz_node * const mirror = node(4);
+    mirror->width = fixed(50), mirror->height = fixed(50);
+    scale_by(mirror, 1);
+    mirror->transform[0] = -1;
+    layz_append_child(root, a);
+    layz_append_child(root, mirror);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 200, 200, &word_size));
+    TEST_ASSERT_TRUE(layz_backface(a));
+    TEST_ASSERT_FALSE(layz_backface(inner));
+    TEST_ASSERT_TRUE(layz_backface(plain));
+    TEST_ASSERT_FALSE(layz_backface(mirror));
+    TEST_ASSERT_FALSE(layz_backface(root));
+    // (turned a quarter: its world again, its layout as it was)
+    const layz_bounds before = a->bounds;
+    rotate_z(mirror, 90);
+    mirror->origin = (layz_point){ 0, 0 }, mirror->origin_set = true;
+    TEST_ASSERT_EQUAL(layz_ok, layz_place_transforms(root, 200, 200));
+    layz_point at;
+    TEST_ASSERT_TRUE(layz_to_screen(mirror, (layz_point){ 60, 0 }, &at));
+    check_point(at, 50, 10);
+    TEST_ASSERT_EQUAL_FLOAT(before.min.x, a->bounds.min.x);
+}
+
 // a transformed node's events in its layout space: its position, its
 // press's, and a drag's move
 static layz_point heard_at, heard_origin, heard_delta;
@@ -2316,6 +2355,7 @@ int main(void)
     RUN_TEST(test_anchor_safety);
     RUN_TEST(test_transforms);
     RUN_TEST(test_transformed_events);
+    RUN_TEST(test_backface_and_placing_again);
     RUN_TEST(test_transform_safety);
     return UNITY_END();
 }

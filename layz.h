@@ -780,7 +780,8 @@ struct layz_node
         layz_u32 cell[4];
         layz_bounds clip;
         // its place on the screen (a homography by rows, from its layout
-        // space; LAYZ__WORLD in flags: not the identity)
+        // space; LAYZ__WORLD in flags: not the identity; LAYZ__BACK: seen
+        // from behind)
         float world[9];
         layz_u32 flags;
         layz_node * next_layer;
@@ -846,6 +847,13 @@ LAYZ_EXPORT layz_bool layz_world(const layz_node * node, float h[9]);
 // doesn't land on its plane, or behind its camera)
 LAYZ_EXPORT layz_bool layz_to_local(const layz_node * node, layz_point screen, layz_point * local);
 LAYZ_EXPORT layz_bool layz_to_screen(const layz_node * node, layz_point local, layz_point * screen);
+// whether node's seen from behind (its plane's front turned away from the
+// viewer, by its 3D transforms; a mirror isn't)
+LAYZ_EXPORT layz_bool layz_backface(const layz_node * node);
+// transforms changed since a layout of root in a width by height area
+// (layout unchanged): each node's world and visible again (layz_layout
+// does this itself)
+LAYZ_EXPORT layz_result layz_place_transforms(layz_node * root, float width, float height);
 
 // A scroll container's (clipping) scroll range from its last layout: scroll
 // goes from the returned (0 or negative, its content past its size) to 0.
@@ -987,6 +995,8 @@ LAYZ_EXPORT void layz_scroll_into_view(layz_node * node, void * userdata);
 #define LAYZ__PLACING 2u
 // (its world isn't the identity: it or a node above it transformed)
 #define LAYZ__WORLD 4u
+// (its plane's front away from the viewer)
+#define LAYZ__BACK 8u
 #define LAYZ__CELLED 4u
 #define LAYZ__HUGE 3.0e38f
 
@@ -2458,33 +2468,22 @@ static layz_bool layz__apply3(const float * const h, const layz_point p, layz_po
     return layz_true;
 }
 
-// a node's world (its parent's placed first): its parent's, times its
-// transform about its origin seen through its parent's perspective,
-// flattened onto its parent's plane (z 0: a 4x4's x, y and w rows and
-// columns)
-static void layz__place_world(layz_node * const n)
+// a node's own 4x4 (row by row): its transform about its origin, seen
+// through its parent's perspective about its perspective origin
+static void layz__local4(const layz_node * const n, float * const c)
 {
     const layz_node * const p = n->parent;
-    const layz_bool above = p != LAYZ_NULL && (p->layz__.flags & LAYZ__WORLD) != 0u;
-    n->layz__.flags &= ~LAYZ__WORLD;
-    if (!n->transformed)
+    for (int i = 0; i < 16; i++) c[i] = i % 5 == 0 ? 1.0f : 0.0f;
+    if (n->transformed)
     {
-        if (above)
-        {
-            LAYZ_MEMCPY(n->layz__.world, p->layz__.world, sizeof(n->layz__.world));
-            n->layz__.flags |= LAYZ__WORLD;
-        }
-        return;
+        const float w = n->layz__.size[0], h = n->layz__.size[1];
+        const layz_point o = n->origin_set ? n->origin : layz__anchored(n) ? n->rect.pivot : layz__point(0.5f, 0.5f);
+        const float ox = n->bounds.min.x + w * o.x, oy = n->bounds.min.y + h * o.y;
+        for (int r = 0; r < 4; r++) for (int k = 0; k < 4; k++) c[r * 4 + k] = n->transform[k * 4 + r];
+        // about its origin: T(o) M T(-o)
+        for (int r = 0; r < 4; r++) c[r * 4 + 3] -= c[r * 4 + 0] * ox + c[r * 4 + 1] * oy;
+        for (int k = 0; k < 4; k++) c[0 * 4 + k] += ox * c[3 * 4 + k], c[1 * 4 + k] += oy * c[3 * 4 + k];
     }
-    // (row by row: c[r][k], from the column by column transform)
-    const float w = n->layz__.size[0], h = n->layz__.size[1];
-    const layz_point o = n->origin_set ? n->origin : layz__anchored(n) ? n->rect.pivot : layz__point(0.5f, 0.5f);
-    const float ox = n->bounds.min.x + w * o.x, oy = n->bounds.min.y + h * o.y;
-    float c[16];
-    for (int r = 0; r < 4; r++) for (int k = 0; k < 4; k++) c[r * 4 + k] = n->transform[k * 4 + r];
-    // about its origin: T(o) M T(-o)
-    for (int r = 0; r < 4; r++) c[r * 4 + 3] -= c[r * 4 + 0] * ox + c[r * 4 + 1] * oy;
-    for (int k = 0; k < 4; k++) c[0 * 4 + k] += ox * c[3 * 4 + k], c[1 * 4 + k] += oy * c[3 * 4 + k];
     // its parent's perspective about its perspective origin: T(q) P T(-q),
     // P's w row (0, 0, -1/d, 1)
     if (p != LAYZ_NULL && p->perspective > 0.0f)
@@ -2495,10 +2494,40 @@ static void layz__place_world(layz_node * const n)
         for (int k = 0; k < 4; k++) c[3 * 4 + k] -= c[2 * 4 + k] / p->perspective;
         for (int k = 0; k < 4; k++) c[0 * 4 + k] += qx * c[3 * 4 + k], c[1 * 4 + k] += qy * c[3 * 4 + k];
     }
-    const float local[9] = { c[0], c[1], c[3], c[4], c[5], c[7], c[12], c[13], c[15] };
-    if (above) layz__mul3(p->layz__.world, local, n->layz__.world);
-    else LAYZ_MEMCPY(n->layz__.world, local, sizeof(local));
+}
+
+// a node's world (its parent's placed first): its own 4x4 flattened onto
+// its parent's plane (z 0: the x, y and w rows and columns), after its
+// parent's world; and whether it's seen from behind (its 4x4's normal
+// turned away, or its parent's)
+static void layz__place_world(layz_node * const n)
+{
+    const layz_node * const p = n->parent;
+    n->layz__.flags &= ~(LAYZ__WORLD | LAYZ__BACK);
+    if (!n->transformed)
+    {
+        // (on its parent's plane, as its parent)
+        if (p != LAYZ_NULL && (p->layz__.flags & LAYZ__WORLD) != 0u)
+        {
+            LAYZ_MEMCPY(n->layz__.world, p->layz__.world, sizeof(n->layz__.world));
+            n->layz__.flags |= p->layz__.flags & (LAYZ__WORLD | LAYZ__BACK);
+        }
+        return;
+    }
+    float acc[16];
+    layz__local4(n, acc);
+    const layz_node * const base = p;
+    const float flat[9] = { acc[0], acc[1], acc[3], acc[4], acc[5], acc[7], acc[12], acc[13], acc[15] };
+    if (base != LAYZ_NULL && (base->layz__.flags & LAYZ__WORLD) != 0u) layz__mul3(base->layz__.world, flat, n->layz__.world);
+    else LAYZ_MEMCPY(n->layz__.world, flat, sizeof(flat));
     n->layz__.flags |= LAYZ__WORLD;
+    // (its normal's z: the linear part's cofactor over its determinant)
+    const float nz = acc[0] * acc[5] - acc[1] * acc[4];
+    const float det = acc[0] * (acc[5] * acc[10] - acc[6] * acc[9]) - acc[1] * (acc[4] * acc[10] - acc[6] * acc[8]) +
+        acc[2] * (acc[4] * acc[9] - acc[5] * acc[8]);
+    const layz_bool away = nz * det < 0.0f;
+    const layz_bool base_away = base != LAYZ_NULL && (base->layz__.flags & LAYZ__BACK) != 0u;
+    if (away != base_away) n->layz__.flags |= LAYZ__BACK;
 }
 
 // (a box's bounds on the screen through a homography: in front of the
@@ -2516,6 +2545,11 @@ static layz_bounds layz__world_bounds(const float * const h, const layz_bounds b
         r.max.x = layz__max(r.max.x, q.x), r.max.y = layz__max(r.max.y, q.y);
     }
     return r;
+}
+
+LAYZ_EXPORT layz_bool layz_backface(const layz_node * const node)
+{
+    return node != LAYZ_NULL && (node->layz__.flags & LAYZ__BACK) != 0u;
 }
 
 LAYZ_EXPORT layz_bool layz_world(const layz_node * const node, float h[9])
@@ -2739,6 +2773,12 @@ LAYZ_EXPORT layz_result layz_layout(layz_node * const root, const float width, c
         if (r != layz_ok) return r;
     }
 
+    return layz_place_transforms(root, width, height);
+}
+
+LAYZ_EXPORT layz_result layz_place_transforms(layz_node * const root, const float width, const float height)
+{
+    if (root == LAYZ_NULL || !layz__good(width) || !layz__good(height)) return layz_error;
     // what's visible: inside the area and the clips around (a floating
     // node: the area's alone, unless it's floating_clipped)
     layz_bounds area;
