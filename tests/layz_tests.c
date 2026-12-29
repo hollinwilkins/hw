@@ -16,11 +16,27 @@ static layz_node nodes[N];
 // the measure functions' userdata
 static float word_size = 10.0f;
 
+// (each node's optional parts, kept here: zeroed with it)
+static layz_cell cells[N];
+static layz_rect rects[N];
+static layz_transform transforms[N];
+static layz_float floats[N];
+static layz_scrollbar bars[N];
+
 static layz_node * node(const int i)
 {
     layz_node_init(&nodes[i], NULL);
+    memset(&cells[i], 0, sizeof(cells[i])), memset(&rects[i], 0, sizeof(rects[i]));
+    memset(&transforms[i], 0, sizeof(transforms[i])), memset(&floats[i], 0, sizeof(floats[i])), memset(&bars[i], 0, sizeof(bars[i]));
     return &nodes[i];
 }
+
+// (a node's parts, it pointed at them)
+static layz_cell * cell(layz_node * const n) { return n->cell = &cells[n - nodes]; }
+static layz_rect * rect(layz_node * const n) { return n->rect = &rects[n - nodes]; }
+static layz_transform * tf(layz_node * const n) { return n->transform = &transforms[n - nodes]; }
+static layz_float * flt(layz_node * const n) { return n->floating = &floats[n - nodes]; }
+static layz_scrollbar * sbar(layz_node * const n) { return n->scrollbar = &bars[n - nodes]; }
 
 static layz_sizing fixed(const float v) { return (layz_sizing){ .kind = layz_sizing_fixed, .value = v }; }
 static layz_sizing grow(void) { return (layz_sizing){ .kind = layz_sizing_grow }; }
@@ -239,21 +255,21 @@ static void test_floating(void)
     layz_node * const badge = node(4);
     // a menu under the button (out of the flow: the row is the button's)
     menu->width = fixed(60), menu->height = fixed(150);
-    menu->floating = layz_floating_parent;
-    menu->anchor = layz_anchor_top_left;
-    menu->target_anchor = layz_anchor_bottom_left;
+    flt(menu)->kind = layz_floating_parent;
+    flt(menu)->anchor = layz_anchor_top_left;
+    flt(menu)->target_anchor = layz_anchor_bottom_left;
     // a tip at the menu's right (the menu comes later in the tree)
     tip->width = fixed(30), tip->height = fixed(10);
-    tip->floating = layz_floating_node;
-    tip->attach_to = menu;
-    tip->anchor = layz_anchor_left;
-    tip->target_anchor = layz_anchor_right;
-    tip->offset = (layz_point){ 2, 0 };
+    flt(tip)->kind = layz_floating_node;
+    flt(tip)->attach_to = menu;
+    flt(tip)->anchor = layz_anchor_left;
+    flt(tip)->target_anchor = layz_anchor_right;
+    flt(tip)->offset = (layz_point){ 2, 0 };
     // a badge at the root's bottom right
     badge->width = fixed(10), badge->height = fixed(10);
-    badge->floating = layz_floating_root;
-    badge->anchor = layz_anchor_bottom_right;
-    badge->target_anchor = layz_anchor_bottom_right;
+    flt(badge)->kind = layz_floating_root;
+    flt(badge)->anchor = layz_anchor_bottom_right;
+    flt(badge)->target_anchor = layz_anchor_bottom_right;
     layz_append_child(root, tip);
     layz_append_child(root, button);
     layz_append_child(button, menu);
@@ -267,10 +283,10 @@ static void test_floating(void)
     TEST_ASSERT_EQUAL_FLOAT(170, menu->visible.max.y);
 
     // attached to each other, or to nothing: errors
-    menu->floating = layz_floating_node;
-    menu->attach_to = tip;
+    flt(menu)->kind = layz_floating_node;
+    flt(menu)->attach_to = tip;
     TEST_ASSERT_EQUAL(layz_error, layz_layout(root, 300, 300, &word_size));
-    menu->attach_to = NULL;
+    flt(menu)->attach_to = NULL;
     TEST_ASSERT_EQUAL(layz_error, layz_layout(root, 300, 300, &word_size));
 }
 
@@ -322,19 +338,19 @@ static void layered_tree(void)
     b->width = fixed(40), b->height = fixed(40);
     layz_node * const menu = node(3);
     menu->width = fixed(30), menu->height = fixed(50);
-    menu->floating = layz_floating_parent;
-    menu->target_anchor = layz_anchor_bottom_left;
+    flt(menu)->kind = layz_floating_parent;
+    flt(menu)->target_anchor = layz_anchor_bottom_left;
     layz_node * const item = node(4);
     item->width = fixed(30), item->height = fixed(10);
     layz_node * const sub = node(5);
     sub->width = fixed(20), sub->height = fixed(20);
-    sub->floating = layz_floating_node;
-    sub->attach_to = item;
-    sub->target_anchor = layz_anchor_right;
+    flt(sub)->kind = layz_floating_node;
+    flt(sub)->attach_to = item;
+    flt(sub)->target_anchor = layz_anchor_right;
     layz_node * const tip = node(6);
     tip->width = fixed(10), tip->height = fixed(10);
-    tip->floating = layz_floating_root;
-    tip->order = -1;
+    flt(tip)->kind = layz_floating_root;
+    flt(tip)->order = -1;
     layz_append_child(root, sub);
     layz_append_child(root, a);
     layz_append_child(root, b);
@@ -361,7 +377,7 @@ static void test_paint_order(void)
     TEST_ASSERT_EQUAL(7, i);
 
     // a higher order paints the tip last
-    nodes[6].order = 1;
+    flt(&nodes[6])->order = 1;
     TEST_ASSERT_EQUAL(layz_ok, layz_layout(&nodes[0], 100, 100, &word_size));
     layz_iter_init(&it, &nodes[0]);
     layz_node * last = NULL;
@@ -454,14 +470,14 @@ static void test_floating_clipped(void)
     view->clip = layz_clip_x | layz_clip_y;
     layz_node * const menu = node(2);
     menu->width = fixed(40), menu->height = fixed(40);
-    menu->floating = layz_floating_parent;
-    menu->offset = (layz_point){ 30, 30 };
+    flt(menu)->kind = layz_floating_parent;
+    flt(menu)->offset = (layz_point){ 30, 30 };
     layz_append_child(root, view);
     layz_append_child(view, menu);
     TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 100, 100, &word_size));
     // escaping the view's clip
     TEST_ASSERT_EQUAL_FLOAT(70, menu->visible.max.x);
-    menu->floating_clipped = layz_true;
+    flt(menu)->clipped = layz_true;
     TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 100, 100, &word_size));
     TEST_ASSERT_EQUAL_FLOAT(30, menu->visible.min.x);
     TEST_ASSERT_EQUAL_FLOAT(50, menu->visible.max.x);
@@ -647,7 +663,7 @@ static void test_clicks(void)
     // a backdrop over everything that stops clicks, unhandled: nothing
     layz_node * const backdrop = node(4);
     backdrop->width = fixed(200), backdrop->height = fixed(200);
-    backdrop->floating = layz_floating_root;
+    flt(backdrop)->kind = layz_floating_root;
     backdrop->events = layz_events_click_stop;
     layz_append_child(root, backdrop);
     TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 200, 200, &word_size));
@@ -821,9 +837,9 @@ static void scrolled_view(const float scroll)
     layz_node * const bar = node(3);
     bar->id = 51;
     bar->width = fixed(10), bar->height = fixed(100);
-    bar->scrollbar_of = view;
-    bar->scrollbar_axis = layz_direction_column;
-    bar->thumb_min = 10;
+    sbar(bar)->of = view;
+    sbar(bar)->axis = layz_direction_column;
+    sbar(bar)->thumb_min = 10;
     layz_append_child(root, view);
     layz_append_child(view, tall);
     layz_append_child(root, bar);
@@ -1495,10 +1511,10 @@ static void test_grid(void)
     b->width = grow(), b->height = grow();
     c->width = fixed(10), c->height = fixed(10);
     // d: two columns wide, 30 tall (the second row's)
-    d->column_span = 2;
+    cell(d)->column_span = 2;
     d->width = grow(), d->height = fixed(30);
     // e: placed: the first column, row 2 (auto-placed d moves past it)
-    e->column = 1, e->row = 2;
+    cell(e)->column = 1, cell(e)->row = 2;
     e->width = fixed(5), e->height = fixed(5);
     layz_append_child(root, a);
     layz_append_child(root, b);
@@ -1599,10 +1615,10 @@ static void test_grid_placement(void)
     layz_node * const d = node(4);
     // a: 1 / -1 (all three); b: its end line -1, 1 wide: the third; c: column 5
     // (implicit: 4 and 5, 5 wide); d: auto
-    a->column = 1, a->column_end = -1;
+    cell(a)->column = 1, cell(a)->column_end = -1;
     a->width = grow();
-    b->column_end = -1, b->row = 2;
-    c->column = 5, c->row = 2;
+    cell(b)->column_end = -1, cell(b)->row = 2;
+    cell(c)->column = 5, cell(c)->row = 2;
     layz_append_child(root, a);
     layz_append_child(root, b);
     layz_append_child(root, c);
@@ -1622,7 +1638,7 @@ static void test_grid_placement(void)
     // after it, or (dense) into the first hole: row 1's fifth column
     layz_node * const e = node(5);
     layz_node * const f = node(6);
-    e->column_span = 3;
+    cell(e)->column_span = 3;
     layz_append_child(root, e);
     layz_append_child(root, f);
     TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
@@ -1671,7 +1687,7 @@ static void test_grid_alignment(void)
     a->width = (layz_sizing){ 0 };
     TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
     TEST_ASSERT_EQUAL_FLOAT(80, a->bounds.max.x - a->bounds.min.x);
-    a->justify_self = layz_self_end;
+    cell(a)->justify_self = layz_self_end;
     a->width = fixed(10);
     TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
     TEST_ASSERT_EQUAL_FLOAT(70, a->bounds.min.x);
@@ -1858,7 +1874,7 @@ static void test_row_repeats_and_definite(void)
     root->mode = layz_layout_grid;
     layz_node * const a = node(1);
     // a: the last row (-2 / -1)
-    a->row = -2, a->row_end = -1;
+    cell(a)->row = -2, cell(a)->row_end = -1;
     layz_append_child(root, a);
     TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
     TEST_ASSERT_EQUAL_UINT32(4, grid.row_repeats);
@@ -1935,21 +1951,21 @@ static void test_anchor(void)
     root->mode = layz_layout_anchor;
     // (content: 180 by 80 at 10, 10)
     layz_node * const a = node(1);
-    layz_rect * const a_rect = &a->rect;
+    layz_rect * const a_rect = rect(a);
     a_rect->anchor_max = (layz_point){ 1, 1 };
     a_rect->offset_min = (layz_point){ 5, 5 }, a_rect->offset_max = (layz_point){ -5, -5 };
     layz_node * const b = node(2);
-    layz_rect * const b_rect = &b->rect;
+    layz_rect * const b_rect = rect(b);
     b_rect->anchor_min = b_rect->anchor_max = (layz_point){ 1, 0 };
     b_rect->pivot = (layz_point){ 1, 0 };
     b->width = fixed(30), b->height = fixed(20);
     b_rect->offset_min = (layz_point){ -4, 6 };
     layz_node * const c = node(3);
-    layz_rect * const c_rect = &c->rect;
+    layz_rect * const c_rect = rect(c);
     c_rect->anchor_min = c_rect->anchor_max = c_rect->pivot = (layz_point){ 0.5f, 0.5f };
     c->width = fixed(40), c->height = fixed(10);
     layz_node * const d = node(4);
-    layz_rect * const d_rect = &d->rect;
+    layz_rect * const d_rect = rect(d);
     d_rect->anchor_min = (layz_point){ 0.25f, 1 }, d_rect->anchor_max = (layz_point){ 0.75f, 1 };
     d_rect->pivot = (layz_point){ 0, 1 };
     d_rect->offset_min = (layz_point){ -2, -3 }, d_rect->offset_max = (layz_point){ 2, 0 };
@@ -1957,14 +1973,14 @@ static void test_anchor(void)
     layz_node * const e = node(5);
     layz_node_init(e, &text_kind);
     layz_node * const f = node(6);
-    layz_rect * const f_rect = &f->rect;
+    layz_rect * const f_rect = rect(f);
     f->direction = layz_direction_column;
     f_rect->anchor_max = (layz_point){ 0.25f, 0 };
     layz_node * const words = node(7);
     layz_node_init(words, &text_kind);
     layz_append_child(f, words);
     layz_node * const g = node(8);
-    layz_rect * const g_rect = &g->rect;
+    layz_rect * const g_rect = rect(g);
     g_rect->anchor_min = (layz_point){ 1, 0 }, g_rect->anchor_max = (layz_point){ 1, 1 };
     g_rect->pivot = (layz_point){ 1, 0 };
     g->width = fixed(10);
@@ -1972,7 +1988,7 @@ static void test_anchor(void)
     half->width = fixed(4), half->height = (layz_sizing){ .kind = layz_sizing_percent, .value = 0.5f };
     layz_append_child(g, half);
     layz_node * const k = node(10);
-    layz_rect * const k_rect = &k->rect;
+    layz_rect * const k_rect = rect(k);
     k_rect->anchor_min = (layz_point){ 0, 1 }, k_rect->anchor_max = (layz_point){ 1, 1 };
     k_rect->pivot = (layz_point){ 0, 1 };
     k->width = (layz_sizing){ .kind = layz_sizing_fit, .max = 50 };
@@ -2021,11 +2037,11 @@ static void test_anchor_nested(void)
     panel->mode = layz_layout_anchor;
     panel->padding = (layz_padding){ 3, 3, 3, 3 };
     layz_node * const fill = node(3);
-    layz_rect * const fill_rect = &fill->rect;
+    layz_rect * const fill_rect = rect(fill);
     fill_rect->anchor_max = (layz_point){ 1, 1 };
     fill_rect->offset_max = (layz_point){ 20, 10 };
     layz_node * const row = node(4);
-    layz_rect * const row_rect = &row->rect;
+    layz_rect * const row_rect = rect(row);
     row_rect->anchor_min = row_rect->anchor_max = (layz_point){ 0, 0 };
     row_rect->offset_min = (layz_point){ 1, 2 };
     layz_node * const x = node(5);
@@ -2073,7 +2089,7 @@ static void test_anchor_safety(void)
     layz_node * const parent = node(0);
     parent->mode = layz_layout_anchor;
     layz_node * const child = node(1);
-    layz_rect * const child_rect = &child->rect;
+    layz_rect * const child_rect = rect(child);
     layz_append_child(parent, child);
     child_rect->anchor_max.x = NAN;
     TEST_ASSERT_EQUAL(layz_error, layz_layout(parent, 10, 10, &word_size));
@@ -2094,21 +2110,21 @@ static void rotate_z(layz_node * const n, const float degrees)
 {
     const float r = degrees * 3.14159265f / 180.0f, c = cosf(r), s = sinf(r);
     const float m[16] = { c, s, 0, 0, -s, c, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
-    memcpy(n->transform, m, sizeof(m));
-    n->transformed = true;
+    memcpy(tf(n)->matrix, m, sizeof(m));
+    tf(n)->transformed = true;
 }
 static void scale_by(layz_node * const n, const float k)
 {
     const float m[16] = { k, 0, 0, 0, 0, k, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
-    memcpy(n->transform, m, sizeof(m));
-    n->transformed = true;
+    memcpy(tf(n)->matrix, m, sizeof(m));
+    tf(n)->transformed = true;
 }
 static void rotate_y(layz_node * const n, const float degrees)
 {
     const float r = degrees * 3.14159265f / 180.0f, c = cosf(r), s = sinf(r);
     const float m[16] = { c, 0, -s, 0, 0, 1, 0, 0, s, 0, c, 0, 0, 0, 0, 1 };
-    memcpy(n->transform, m, sizeof(m));
-    n->transformed = true;
+    memcpy(tf(n)->matrix, m, sizeof(m));
+    tf(n)->transformed = true;
 }
 
 static void check_point(const layz_point p, const float x, const float y)
@@ -2127,10 +2143,10 @@ static void test_transforms(void)
     root->width = fixed(200), root->height = fixed(200);
     root->mode = layz_layout_anchor;
     layz_node * const box = node(1);
-    box->rect.offset_min = (layz_point){ 10, 10 };
+    rect(box)->offset_min = (layz_point){ 10, 10 };
     box->width = fixed(40), box->height = fixed(20);
     // (anchored: about its pivot, its top left, unless its origin's set)
-    box->origin = (layz_point){ 0.5f, 0.5f }, box->origin_set = true;
+    tf(box)->origin = (layz_point){ 0.5f, 0.5f }, tf(box)->origin_set = true;
     rotate_z(box, 90);
     layz_append_child(root, box);
     TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 200, 200, &word_size));
@@ -2150,17 +2166,17 @@ static void test_transforms(void)
     TEST_ASSERT_TRUE(layz_to_screen(box, (layz_point){ 15, 20 }, &at));
     check_point(at, 30, 5);
     // anchored, about its pivot: its top left
-    box->origin_set = false;
+    tf(box)->origin_set = false;
     TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 200, 200, &word_size));
     TEST_ASSERT_TRUE(layz_to_screen(box, (layz_point){ 50, 10 }, &at));
     check_point(at, 10, 50);
 
     // scaled by 2 about its top left: its child (at 5, 5 in it) with it
     layz_node * const big = node(2);
-    big->rect.offset_min = (layz_point){ 100, 100 };
+    rect(big)->offset_min = (layz_point){ 100, 100 };
     big->width = fixed(20), big->height = fixed(20);
     big->padding = (layz_padding){ 5, 5, 5, 5 };
-    big->origin = (layz_point){ 0, 0 }, big->origin_set = true;
+    tf(big)->origin = (layz_point){ 0, 0 }, tf(big)->origin_set = true;
     scale_by(big, 2);
     layz_node * const small = node(3);
     small->width = fixed(4), small->height = fixed(4);
@@ -2177,7 +2193,7 @@ static void test_transforms(void)
     // center where it was, narrower (about half), taller at its near edge
     layz_node * const stage = node(4);
     stage->width = fixed(200), stage->height = fixed(200);
-    stage->perspective = 500;
+    tf(stage)->perspective = 500;
     stage->align_x = stage->align_y = layz_align_center;
     layz_node * const card = node(5);
     card->width = fixed(100), card->height = fixed(60);
@@ -2231,7 +2247,7 @@ static void test_backface_and_placing_again(void)
     layz_node * const mirror = node(4);
     mirror->width = fixed(50), mirror->height = fixed(50);
     scale_by(mirror, 1);
-    mirror->transform[0] = -1;
+    tf(mirror)->matrix[0] = -1;
     layz_append_child(root, a);
     layz_append_child(root, mirror);
     TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 200, 200, &word_size));
@@ -2243,7 +2259,7 @@ static void test_backface_and_placing_again(void)
     // (turned a quarter: its world again, its layout as it was)
     const layz_bounds before = a->bounds;
     rotate_z(mirror, 90);
-    mirror->origin = (layz_point){ 0, 0 }, mirror->origin_set = true;
+    tf(mirror)->origin = (layz_point){ 0, 0 }, tf(mirror)->origin_set = true;
     TEST_ASSERT_EQUAL(layz_ok, layz_place_transforms(root, 200, 200));
     layz_point at;
     TEST_ASSERT_TRUE(layz_to_screen(mirror, (layz_point){ 60, 0 }, &at));
@@ -2271,7 +2287,7 @@ static void test_transformed_events(void)
     pad->events = layz_events_click | layz_events_drag;
     pad->width = fixed(100), pad->height = fixed(100);
     // (scaled by 2 about its top left: a screen pixel half of its)
-    pad->origin_set = true;
+    tf(pad)->origin_set = true;
     scale_by(pad, 2);
     layz_append_child(root, pad);
     TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 200, 200, &word_size));
@@ -2288,16 +2304,16 @@ static void test_transformed_events(void)
 static void test_transform_safety(void)
 {
     layz_node * const root = node(0);
-    root->transformed = true;
-    root->transform[0] = root->transform[5] = root->transform[10] = root->transform[15] = 1;
+    tf(root)->transformed = true;
+    tf(root)->matrix[0] = tf(root)->matrix[5] = tf(root)->matrix[10] = tf(root)->matrix[15] = 1;
     TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 10, 10, &word_size));
-    root->transform[3] = NAN;
+    tf(root)->matrix[3] = NAN;
     TEST_ASSERT_EQUAL(layz_error, layz_layout(root, 10, 10, &word_size));
-    root->transform[3] = 0;
-    root->perspective = -1;
+    tf(root)->matrix[3] = 0;
+    tf(root)->perspective = -1;
     TEST_ASSERT_EQUAL(layz_error, layz_layout(root, 10, 10, &word_size));
-    root->perspective = 0;
-    root->origin.x = INFINITY;
+    tf(root)->perspective = 0;
+    tf(root)->origin.x = INFINITY;
     TEST_ASSERT_EQUAL(layz_error, layz_layout(root, 10, 10, &word_size));
 }
 
