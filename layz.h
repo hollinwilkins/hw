@@ -76,6 +76,19 @@ USING IT
     attach_to, anchor, target_anchor and offset; they're painted after the
     flow, by order.
 
+    Modes: a node lays out its children as a flex row or column (mode flex,
+    the default), in a grid (mode grid, its grid's tracks), or each by its
+    own anchored rect (mode anchor, Unity UGUI's RectTransform): a child's
+    rect (layz_rect): anchor_min and anchor_max (fractions of its parent's
+    content box), its pivot (a fraction of its own size) and offset_min and
+    offset_max (pixels from its anchors). Along an axis its anchors apart, it's
+    stretched: as big as the room between them plus offset_max minus
+    offset_min (in its sizing's min and max), offset_min from its min
+    anchor; else its own sizing's size (fit: its content's), its pivot at
+    its anchor moved by offset_min. An anchor node's fit is its padding's
+    (it doesn't size from its children); they clip, scroll, paint and hit as
+    other children do.
+
     Input: give a node an id and an events mask (layz_events_click, _tap,
     _scroll, _hover, _drag, _pinch, and their _stop bits), and its kind a
     handle_event. Events bubble from the node under the pointer up through
@@ -576,6 +589,27 @@ typedef enum layz_floating_enum
 } layz_floating_enum;
 typedef layz_u32 layz_floating;
 
+// how a node lays out its children: a row or a column (flex), its grid's
+// cells (grid: its grid set), or each by its anchored rect (anchor)
+typedef enum layz_layout_mode_enum
+{
+    layz_layout_flex = 0,
+    layz_layout_grid = 1,
+    layz_layout_anchor = 2,
+} layz_layout_mode_enum;
+typedef layz_u32 layz_layout_mode;
+
+// A child's rect in its parent's anchor mode (UGUI's RectTransform): its
+// anchors (fractions of its parent's content box: 0 its left or top, 1 its
+// right or bottom), its pivot (a fraction of its own size), and its edges'
+// offsets from its anchors (pixels). An axis whose anchors differ is
+// stretched
+typedef struct layz_rect
+{
+    layz_point anchor_min, anchor_max, pivot;
+    layz_point offset_min, offset_max;
+} layz_rect;
+
 // a point of a box: x of left, center, right (0-2) + 3 times y of top,
 // center, bottom
 typedef enum layz_anchor_enum
@@ -638,10 +672,16 @@ struct layz_node
     // its children's heights guessed (their fixed heights, else measured at
     // the widths they ask for)
     layz_bool wrap;
+    // (clip_fits and floating_clipped: told of below; here, beside the
+    // bools above, as they pack)
+    layz_bool clip_fits;
+    layz_bool floating_clipped;
     float line_gap;
     layz_align align_lines;
-    // its children in a grid (NULL: a row or a column)
+    // a grid's tracks (set when its mode's grid, else NULL), and how it lays
+    // out its children (layz_layout_mode)
     layz_grid * grid;
+    layz_layout_mode mode;
     // in its parent's grid: its lines (from 1; negative from the end of
     // the grid's explicit tracks: -1 its last line; 0 none): a start and
     // end, or a start or end and a span (0: 1), or neither (auto-placed)
@@ -652,6 +692,9 @@ struct layz_node
     layz_sizing basis;
     // its own alignment horizontally in its parent grid's cells
     layz_self justify_self;
+    // in its parent's anchor mode: its rect (layz_rect; all 0: at its
+    // parent's content's top left, at its own size)
+    layz_rect rect;
 
     // children cut off at its bounds, and moved by scroll (a scroll view's
     // offset: negative to see further right or down). Along a clipped axis
@@ -659,7 +702,6 @@ struct layz_node
     // unless clip_fits: then they fit it as if it didn't clip, the rest
     // just cut off (CSS's overflow: hidden)
     layz_clip clip;
-    layz_bool clip_fits;
     layz_point scroll;
 
     // out of the flow (floating != none): its anchor at attach_to's (its
@@ -673,8 +715,7 @@ struct layz_node
     // order they're placed (a floating node after its target's)
     int order;
     // a floating node kept inside the clips around its parent (else it
-    // escapes them, into the area)
-    layz_bool floating_clipped;
+    // escapes them, into the area): floating_clipped (above)
 
     // who it is from frame to frame (0: no one; every event but scroll needs
     // one), and the input events it takes (layz_events)
@@ -938,6 +979,38 @@ LAYZ_INLINE float layz__clamp(const layz_sizing * const s, const float v)
 
 LAYZ_INLINE layz_bool layz__in_flow(const layz_node * const n) { return n->floating == layz_floating_none; }
 
+// where a box of size starts along an axis: its pivot (a fraction of it) at
+// a fraction (anchor) of a reference (from ref_min, ref_size long), moved
+// by offset. Anchored children's and floating nodes' place
+LAYZ_INLINE float layz__place_at(const float ref_min, const float ref_size, const float anchor, const float offset, const float size,
+    const float pivot)
+{
+    return ref_min + ref_size * anchor + offset - size * pivot;
+}
+
+// whether n is anchored by its parent (in flow, its parent's mode anchor)
+LAYZ_INLINE layz_bool layz__anchored(const layz_node * const n)
+{
+    return n->parent != LAYZ_NULL && n->parent->mode == layz_layout_anchor && n->floating == layz_floating_none;
+}
+
+// whether an anchored node is stretched along axis (its anchors apart)
+LAYZ_INLINE layz_bool layz__stretched(const layz_node * const n, const int axis)
+{
+    return layz__at(n->rect.anchor_min, axis) != layz__at(n->rect.anchor_max, axis);
+}
+
+// a stretched node's size along axis in its parent's content (room): the
+// room between its anchors, and its offsets', in its sizing's limits
+LAYZ_INLINE float layz__stretch_size(const layz_node * const n, const int axis, const float room)
+{
+    const layz_rect * const r = &n->rect;
+    const layz_sizing * const s = axis == 0 ? &n->width : &n->height;
+    const float v = room * (layz__at(r->anchor_max, axis) - layz__at(r->anchor_min, axis)) + layz__at(r->offset_max, axis) -
+        layz__at(r->offset_min, axis);
+    return layz__clamp(s, v > 0.0f ? v : 0.0f);
+}
+
 // its sizing's kind along axis: a height by aspect is fixed (by its width);
 // a fit with grow grows along its parent's flow
 LAYZ_INLINE layz_sizing_kind layz__kind(const layz_node * const n, const int axis)
@@ -945,9 +1018,9 @@ LAYZ_INLINE layz_sizing_kind layz__kind(const layz_node * const n, const int axi
     if (axis == 1 && n->aspect > 0.0f) return (layz_sizing_kind)layz_sizing_fixed;
     const layz_sizing_kind k = layz__sizing(n, axis)->kind;
     const layz_node * const p = n->parent;
-    if (k != layz_sizing_fit || p == LAYZ_NULL || n->floating != layz_floating_none) return k;
+    if (k != layz_sizing_fit || p == LAYZ_NULL || n->floating != layz_floating_none || p->mode == layz_layout_anchor) return k;
     // (grow along its parent's flow; stretched across it, or in its grid's
-    // cells)
+    // cells; an anchor parent's children their own)
     if (n->grow > 0.0f && p->grid == LAYZ_NULL && (int)p->direction == axis) return (layz_sizing_kind)layz_sizing_grow;
     const layz_self self = p->grid != LAYZ_NULL && axis == 0 ? n->justify_self : n->align_self;
     if ((axis == 0 ? p->align_x : p->align_y) == layz_align_stretch && (p->grid != LAYZ_NULL || (int)p->direction != axis) &&
@@ -965,7 +1038,7 @@ LAYZ_INLINE float layz__self_share(const layz_self a) { return a >= layz_self_st
 // whether c lines up its baseline in n (a row aligned by baseline)
 LAYZ_INLINE layz_bool layz__on_baseline(const layz_node * const n, const layz_node * const c)
 {
-    return n->grid == LAYZ_NULL && n->direction == layz_direction_row &&
+    return n->mode == layz_layout_flex && n->direction == layz_direction_row &&
         (c->align_self == layz_self_baseline || (c->align_self == layz_self_auto && n->align_y == layz_align_baseline));
 }
 
@@ -1501,7 +1574,8 @@ static float layz__guess_height(const layz_node * const n, void * const userdata
     {
         const layz_bool along = n->direction == layz_direction_column && n->grid == LAYZ_NULL;
         layz_u32 count = 0;
-        for (const layz_node * c = n->first_child; c != LAYZ_NULL; c = c->next)
+        // (an anchor node's: its padding's)
+        for (const layz_node * c = n->mode == layz_layout_anchor ? LAYZ_NULL : n->first_child; c != LAYZ_NULL; c = c->next)
         {
             if (!layz__in_flow(c)) continue;
             const float ch = layz__guess_height(c, userdata);
@@ -1530,6 +1604,10 @@ static void layz__fit(layz_node * const n, const int axis, void * const userdata
         {
             fit = min = n->vtable->measure_height(n, userdata, layz__max(n->layz__.size[0] - layz__pad(n, 0), 0.0f));
         }
+    }
+    else if (n->mode == layz_layout_anchor)
+    {
+        // (its padding's alone: its children don't size it)
     }
     else if (n->grid != LAYZ_NULL)
     {
@@ -1666,7 +1744,7 @@ static void layz__fit(layz_node * const n, const int axis, void * const userdata
         {
             b = n->padding.top + n->vtable->measure_baseline(n, userdata, layz__max(n->layz__.size[0] - layz__pad(n, 0), 0.0f));
         }
-        else if (!layz__measured(n) && n->grid == LAYZ_NULL && first != LAYZ_NULL)
+        else if (!layz__measured(n) && n->mode == layz_layout_flex && first != LAYZ_NULL)
         {
             float tall, asc = 0.0f;
             if (n->direction == layz_direction_row) layz__line_across(n, first, layz_false, &tall, &asc, LAYZ_NULL);
@@ -1697,9 +1775,10 @@ static float layz__ask(const layz_node * const c, const int axis, const float co
 {
     const layz_sizing * const s = layz__sizing(c, axis);
     const layz_sizing_kind k = layz__kind(c, axis);
-    if (k != layz_sizing_fixed && k != layz_sizing_percent && (c->basis.kind == layz_sizing_fixed || c->basis.kind == layz_sizing_percent))
+    const layz_sizing * const basis = &c->basis;
+    if (k != layz_sizing_fixed && k != layz_sizing_percent && (basis->kind == layz_sizing_fixed || basis->kind == layz_sizing_percent))
     {
-        const float b = c->basis.kind == layz_sizing_fixed ? c->basis.value : c->basis.value * content;
+        const float b = basis->kind == layz_sizing_fixed ? basis->value : basis->value * content;
         return layz__max(layz__clamp(s, b), c->layz__.min[axis]);
     }
     return k == layz_sizing_percent ? layz__clamp(s, s->value * content) : c->layz__.fit[axis];
@@ -1789,6 +1868,17 @@ static void layz__size_children(layz_node * const n, const int axis)
     const float content = layz__max(n->layz__.size[axis] - layz__pad(n, axis), 0.0f);
     // (a scroll view's children at the size they ask for; clip_fits' fit it)
     const layz_bool clips = layz__clips(n, axis) && !n->clip_fits;
+    if (n->mode == layz_layout_anchor)
+    {
+        // each child stretched between its anchors, else its own size
+        // (fit: what it asks for, not shrunk)
+        for (layz_node * c = n->first_child; c != LAYZ_NULL; c = c->next)
+        {
+            c->layz__.size[axis] = layz__in_flow(c) && layz__stretched(c, axis) ? layz__stretch_size(c, axis, content) :
+                layz__size_in(c, axis, content, layz_false);
+        }
+        return;
+    }
     if (n->grid != LAYZ_NULL)
     {
         // (its repeats, its width known: placed again if they changed)
@@ -1913,6 +2003,35 @@ static void layz__spread(const layz_align a, const float free, const layz_u32 co
 // content size
 static void layz__place_children(layz_node * const n)
 {
+    if (n->mode == layz_layout_anchor)
+    {
+        // each child at its anchors in the content box (a stretched axis
+        // from its min anchor; else its pivot at it), moved by offset_min;
+        // its content size the children's extent
+        float start[2], room[2], extent[2] = { 0.0f, 0.0f };
+        for (int a = 0; a < 2; a++)
+        {
+            start[a] = layz__at(n->bounds.min, a) + layz__pad_start(n, a) + layz__at(n->scroll, a);
+            room[a] = layz__max(n->layz__.size[a] - layz__pad(n, a), 0.0f);
+        }
+        for (layz_node * c = n->first_child; c != LAYZ_NULL; c = c->next)
+        {
+            if (!layz__in_flow(c)) continue;
+            float at[2];
+            const layz_rect * const r = &c->rect;
+            for (int a = 0; a < 2; a++)
+            {
+                const layz_bool stretched = layz__stretched(c, a);
+                at[a] = layz__place_at(start[a], room[a], layz__at(r->anchor_min, a), layz__at(r->offset_min, a), c->layz__.size[a],
+                    stretched ? 0.0f : layz__at(r->pivot, a));
+                extent[a] = layz__max(extent[a], at[a] + c->layz__.size[a] - start[a]);
+            }
+            layz__set_box(c, at[0], at[1]);
+        }
+        n->content_size.x = extent[0] + layz__pad(n, 0);
+        n->content_size.y = extent[1] + layz__pad(n, 1);
+        return;
+    }
     if (n->grid != LAYZ_NULL)
     {
         // each child in its cells, aligned in them (vertically: its own, else
@@ -2058,16 +2177,6 @@ static layz_node * layz__unplaced_above(layz_node * n)
     return LAYZ_NULL;
 }
 
-static layz_point layz__anchor_point(const layz_bounds b, const layz_anchor anchor)
-{
-    const float fx = 0.5f * (float)(anchor % 3u);
-    const float fy = 0.5f * (float)(anchor / 3u);
-    layz_point p;
-    p.x = b.min.x + (b.max.x - b.min.x) * fx;
-    p.y = b.min.y + (b.max.y - b.min.y) * fy;
-    return p;
-}
-
 // a floating node placed against its target (placed first), then its tree
 static layz_result layz__place_floating(layz_node * const n, layz_node * const root)
 {
@@ -2082,10 +2191,12 @@ static layz_result layz__place_floating(layz_node * const n, layz_node * const r
         const layz_result r = layz__place_floating(above, root);
         if (r != layz_ok) return r;
     }
-    const layz_point to = layz__anchor_point(target->bounds, n->target_anchor);
-    const float fx = 0.5f * (float)(n->anchor % 3u);
-    const float fy = 0.5f * (float)(n->anchor / 3u);
-    layz__set_box(n, to.x + n->offset.x - n->layz__.size[0] * fx, to.y + n->offset.y - n->layz__.size[1] * fy);
+    // (its anchor point at its target's, as an anchored child's pivot at
+    // its anchor)
+    const layz_bounds b = target->bounds;
+    layz__set_box(n,
+        layz__place_at(b.min.x, b.max.x - b.min.x, 0.5f * (float)(n->target_anchor % 3u), n->offset.x, n->layz__.size[0], 0.5f * (float)(n->anchor % 3u)),
+        layz__place_at(b.min.y, b.max.y - b.min.y, 0.5f * (float)(n->target_anchor / 3u), n->offset.y, n->layz__.size[1], 0.5f * (float)(n->anchor / 3u)));
     n->layz__.flags = (n->layz__.flags & ~LAYZ__PLACING) | LAYZ__PLACED;
     // into the layers: after the last whose order isn't above its own
     layz_node * after = root->layz__.prev_layer;
@@ -2297,10 +2408,24 @@ LAYZ_EXPORT void layz_clamp_scroll(layz_node * const node)
 // a size layout takes: a number, not negative (x >= 0 is false for NaN)
 LAYZ_INLINE layz_bool layz__good(const float x) { return x >= 0.0f && x <= LAYZ__HUGE; }
 
-static layz_bool layz__good_sizing(const layz_sizing * const s)
+// (a point's coordinates numbers, not infinite: offsets may be negative)
+LAYZ_INLINE layz_bool layz__finite(const layz_point p)
+{
+    return p.x >= -LAYZ__HUGE && p.x <= LAYZ__HUGE && p.y >= -LAYZ__HUGE && p.y <= LAYZ__HUGE;
+}
+
+// (a rect's numbers: read only in an anchor parent)
+LAYZ_INLINE layz_bool layz__good_rect(const layz_rect * const r)
+{
+    return layz__finite(r->anchor_min) && layz__finite(r->anchor_max) && layz__finite(r->pivot) && layz__finite(r->offset_min) &&
+        layz__finite(r->offset_max);
+}
+
+LAYZ_INLINE layz_bool layz__good_sizing(const layz_sizing * const s)
 {
     return s->kind <= layz_sizing_percent && layz__good(s->value) && layz__good(s->min) && layz__good(s->max);
 }
+
 
 static layz_bool layz__good_track(const layz_track * const t)
 {
@@ -2324,8 +2449,9 @@ static layz_bool layz__good_node(const layz_node * const n)
         layz__good(n->padding.left) && layz__good(n->padding.top) && layz__good(n->padding.right) && layz__good(n->padding.bottom) &&
         n->direction <= layz_direction_column && n->align_x <= layz_align_baseline && n->align_y <= layz_align_baseline &&
         n->align_self <= layz_self_baseline && layz__good(n->grow) && layz__good(n->line_gap) && n->align_lines <= layz_align_space_evenly &&
-        n->floating <= layz_floating_node && (n->grid == LAYZ_NULL || layz__good_grid(n->grid)) && n->justify_self <= layz_self_baseline &&
-        layz__good_sizing(&n->basis);
+        n->floating <= layz_floating_node && n->mode <= layz_layout_anchor && (n->mode == layz_layout_grid) == (n->grid != LAYZ_NULL) &&
+        (n->grid == LAYZ_NULL || layz__good_grid(n->grid)) && n->justify_self <= layz_self_baseline && layz__good_sizing(&n->basis) &&
+        (!layz__anchored(n) || layz__good_rect(&n->rect));
 }
 
 LAYZ_INLINE float layz__snap1(const float v, const float scale)
@@ -2375,8 +2501,10 @@ LAYZ_EXPORT layz_result layz_layout(layz_node * const root, const float width, c
         float d = -1.0f;
         if (n->aspect > 0.0f) {}
         else if (s->kind == layz_sizing_fixed) d = layz__clamp(s, s->value);
+        else if (room >= 0.0f && p != LAYZ_NULL && layz__anchored(n) && layz__stretched(n, 1)) d = layz__stretch_size(n, 1, room);
         else if (s->kind == layz_sizing_percent && room >= 0.0f) d = layz__clamp(s, s->value * room);
-        else if (room >= 0.0f && p != LAYZ_NULL && p->grid == LAYZ_NULL && layz__in_flow(n) && p->direction == layz_direction_row &&
+        else if (room >= 0.0f && p != LAYZ_NULL && layz__anchored(n) && s->kind == layz_sizing_grow) d = layz__clamp(s, room);
+        else if (room >= 0.0f && p != LAYZ_NULL && p->mode == layz_layout_flex && layz__in_flow(n) && p->direction == layz_direction_row &&
             layz__kind(n, 1) == layz_sizing_grow) d = layz__clamp(s, room);
         else if (room >= 0.0f && p == LAYZ_NULL && s->kind == layz_sizing_grow) d = layz__clamp(s, room);
         n->layz__.definite = d;

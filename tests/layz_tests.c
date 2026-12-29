@@ -25,6 +25,7 @@ static layz_node * node(const int i)
 static layz_sizing fixed(const float v) { return (layz_sizing){ .kind = layz_sizing_fixed, .value = v }; }
 static layz_sizing grow(void) { return (layz_sizing){ .kind = layz_sizing_grow }; }
 
+
 static void check_box(const layz_node * const n, const float x, const float y, const float w, const float h)
 {
     TEST_ASSERT_EQUAL_FLOAT(x, n->bounds.min.x);
@@ -1482,6 +1483,7 @@ static void test_grid(void)
     layz_node * const root = node(0);
     root->width = fixed(170);
     root->grid = &grid;
+    root->mode = layz_layout_grid;
     root->gap = 10, root->line_gap = 4;
     layz_node * const a = node(1);
     layz_node * const b = node(2);
@@ -1590,6 +1592,7 @@ static void test_grid_placement(void)
     };
     layz_node * const root = node(0);
     root->grid = &grid;
+    root->mode = layz_layout_grid;
     layz_node * const a = node(1);
     layz_node * const b = node(2);
     layz_node * const c = node(3);
@@ -1641,6 +1644,7 @@ static void test_grid_alignment(void)
     layz_node * const root = node(0);
     root->width = fixed(100), root->height = fixed(50);
     root->grid = &grid;
+    root->mode = layz_layout_grid;
     layz_node * const a = node(1);
     layz_node * const b = node(2);
     a->width = fixed(10), a->height = fixed(10);
@@ -1778,6 +1782,7 @@ static void test_auto_fill(void)
     root->width = fixed(120);
     root->gap = 5;
     root->grid = &grid;
+    root->mode = layz_layout_grid;
     layz_node * const a = node(1);
     layz_node * const b = node(2);
     layz_append_child(root, a);
@@ -1850,6 +1855,7 @@ static void test_row_repeats_and_definite(void)
     root->width = fixed(50), root->height = fixed(100);
     root->line_gap = 5;
     root->grid = &grid;
+    root->mode = layz_layout_grid;
     layz_node * const a = node(1);
     // a: the last row (-2 / -1)
     a->row = -2, a->row_end = -1;
@@ -1862,6 +1868,7 @@ static void test_row_repeats_and_definite(void)
     TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
     TEST_ASSERT_EQUAL_FLOAT(0, a->bounds.min.y);
     root->grid = NULL;
+    root->mode = layz_layout_flex;
 
     // a wrapping column 50% of a 100 tall parent: its lines by 50
     layz_node * const parent = node(2);
@@ -1898,6 +1905,7 @@ static void test_grid_baseline(void)
     layz_grid grid = { .columns = columns, .columns_n = 2, .auto_row = { layz_track_auto, 0, 0, 0 }, .sizes = sizes, .sizes_cap = 8 };
     layz_node * const root = node(0);
     root->grid = &grid;
+    root->mode = layz_layout_grid;
     root->align_y = layz_align_baseline;
     // a: text (baseline 8, 10 tall); b: text padded 12 above (baseline 20)
     layz_node * const a = &nodes[1];
@@ -1912,6 +1920,173 @@ static void test_grid_baseline(void)
     TEST_ASSERT_EQUAL_FLOAT(12, a->bounds.min.y);
     TEST_ASSERT_EQUAL_FLOAT(0, b->bounds.min.y);
     TEST_ASSERT_EQUAL_FLOAT(22, sizes[2].size);
+}
+
+// anchor mode (UGUI's RectTransform): children at their anchors in the
+// content box, stretched between them (plus their offsets, in their
+// limits) or their own size at their pivot; wrapped text in a stretched
+// column; a stretched height known to its children; the extent scrolled;
+// hit in tree order (the last on top)
+static void test_anchor(void)
+{
+    layz_node * const root = node(0);
+    root->width = fixed(200), root->height = fixed(100);
+    root->padding = (layz_padding){ 10, 10, 10, 10 };
+    root->mode = layz_layout_anchor;
+    // (content: 180 by 80 at 10, 10)
+    layz_node * const a = node(1);
+    layz_rect * const a_rect = &a->rect;
+    a_rect->anchor_max = (layz_point){ 1, 1 };
+    a_rect->offset_min = (layz_point){ 5, 5 }, a_rect->offset_max = (layz_point){ -5, -5 };
+    layz_node * const b = node(2);
+    layz_rect * const b_rect = &b->rect;
+    b_rect->anchor_min = b_rect->anchor_max = (layz_point){ 1, 0 };
+    b_rect->pivot = (layz_point){ 1, 0 };
+    b->width = fixed(30), b->height = fixed(20);
+    b_rect->offset_min = (layz_point){ -4, 6 };
+    layz_node * const c = node(3);
+    layz_rect * const c_rect = &c->rect;
+    c_rect->anchor_min = c_rect->anchor_max = c_rect->pivot = (layz_point){ 0.5f, 0.5f };
+    c->width = fixed(40), c->height = fixed(10);
+    layz_node * const d = node(4);
+    layz_rect * const d_rect = &d->rect;
+    d_rect->anchor_min = (layz_point){ 0.25f, 1 }, d_rect->anchor_max = (layz_point){ 0.75f, 1 };
+    d_rect->pivot = (layz_point){ 0, 1 };
+    d_rect->offset_min = (layz_point){ -2, -3 }, d_rect->offset_max = (layz_point){ 2, 0 };
+    d->height = fixed(12);
+    layz_node * const e = node(5);
+    layz_node_init(e, &text_kind);
+    layz_node * const f = node(6);
+    layz_rect * const f_rect = &f->rect;
+    f->direction = layz_direction_column;
+    f_rect->anchor_max = (layz_point){ 0.25f, 0 };
+    layz_node * const words = node(7);
+    layz_node_init(words, &text_kind);
+    layz_append_child(f, words);
+    layz_node * const g = node(8);
+    layz_rect * const g_rect = &g->rect;
+    g_rect->anchor_min = (layz_point){ 1, 0 }, g_rect->anchor_max = (layz_point){ 1, 1 };
+    g_rect->pivot = (layz_point){ 1, 0 };
+    g->width = fixed(10);
+    layz_node * const half = node(9);
+    half->width = fixed(4), half->height = (layz_sizing){ .kind = layz_sizing_percent, .value = 0.5f };
+    layz_append_child(g, half);
+    layz_node * const k = node(10);
+    layz_rect * const k_rect = &k->rect;
+    k_rect->anchor_min = (layz_point){ 0, 1 }, k_rect->anchor_max = (layz_point){ 1, 1 };
+    k_rect->pivot = (layz_point){ 0, 1 };
+    k->width = (layz_sizing){ .kind = layz_sizing_fit, .max = 50 };
+    k->height = fixed(5);
+    layz_node * const kids[] = { a, b, c, d, e, f, g, k };
+    for (int i = 0; i < 8; i++) layz_append_child(root, kids[i]);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    check_box(a, 15, 15, 170, 70);
+    check_box(b, 156, 16, 30, 20);
+    check_box(c, 80, 45, 40, 10);
+    // (stretched across: 90 and its offsets' 4; at its bottom by its pivot)
+    check_box(d, 53, 75, 94, 12);
+    // (its own size: fit)
+    check_box(e, 10, 10, 60, 10);
+    // (45 wide: its text in two lines)
+    check_box(f, 10, 10, 45, 20);
+    check_box(words, 10, 10, 45, 20);
+    check_box(g, 180, 10, 10, 80);
+    check_box(half, 180, 10, 4, 40);
+    TEST_ASSERT_EQUAL_FLOAT(80, g->layz__.definite);
+    // (stretched, but no wider than its max)
+    check_box(k, 10, 85, 50, 5);
+    // its extent (g's right, a's and k's bottoms) and padding
+    TEST_ASSERT_EQUAL_FLOAT(200, root->content_size.x);
+    TEST_ASSERT_EQUAL_FLOAT(100, root->content_size.y);
+    // the last child under a point on top; the deepest
+    TEST_ASSERT_EQUAL_PTR(c, layz_hit(root, (layz_point){ 100, 50 }));
+    TEST_ASSERT_EQUAL_PTR(a, layz_hit(root, (layz_point){ 100, 30 }));
+    TEST_ASSERT_EQUAL_PTR(words, layz_hit(root, (layz_point){ 30, 25 }));
+    // scrolled: all of them moved
+    root->scroll = (layz_point){ -10, -5 };
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    check_box(b, 146, 11, 30, 20);
+    check_box(d, 43, 70, 94, 12);
+}
+
+// anchor and flex nest: an anchor node in a row (its fit its padding's, its
+// children's no part of it; grown, they stretch with it) and a row in it
+static void test_anchor_nested(void)
+{
+    layz_node * const root = node(0);
+    root->width = fixed(300), root->height = fixed(100);
+    layz_node * const side = node(1);
+    side->width = fixed(50), side->height = fixed(50);
+    layz_node * const panel = node(2);
+    panel->mode = layz_layout_anchor;
+    panel->padding = (layz_padding){ 3, 3, 3, 3 };
+    layz_node * const fill = node(3);
+    layz_rect * const fill_rect = &fill->rect;
+    fill_rect->anchor_max = (layz_point){ 1, 1 };
+    fill_rect->offset_max = (layz_point){ 20, 10 };
+    layz_node * const row = node(4);
+    layz_rect * const row_rect = &row->rect;
+    row_rect->anchor_min = row_rect->anchor_max = (layz_point){ 0, 0 };
+    row_rect->offset_min = (layz_point){ 1, 2 };
+    layz_node * const x = node(5);
+    layz_node * const y = node(6);
+    x->width = fixed(7), x->height = fixed(4);
+    y->width = fixed(9), y->height = fixed(6);
+    layz_append_child(row, x);
+    layz_append_child(row, y);
+    layz_append_child(root, side);
+    layz_append_child(root, panel);
+    layz_append_child(panel, fill);
+    layz_append_child(panel, row);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    check_box(panel, 50, 0, 6, 6);
+    check_box(fill, 53, 3, 20, 10);
+    TEST_ASSERT_EQUAL_FLOAT(26, panel->content_size.x);
+    // (a row of its own: its children in it)
+    check_box(row, 54, 5, 16, 6);
+    check_box(x, 54, 5, 7, 4);
+    check_box(y, 61, 5, 9, 6);
+    // grown: its stretched child with it
+    panel->grow = 1;
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(root, 500, 500, &word_size));
+    check_box(panel, 50, 0, 250, 6);
+    check_box(fill, 53, 3, 264, 10);
+}
+
+// a mode that's not one, a grid's tracks without its mode (or its mode
+// without them), a rect's anchor or offset not a number: layz_error; a
+// rect in a row: not read
+static void test_anchor_safety(void)
+{
+    layz_grid grid = { 0 };
+    layz_track_size sizes[4];
+    grid.sizes = sizes, grid.sizes_cap = 4;
+    layz_node * const root = node(0);
+    root->mode = 3;
+    TEST_ASSERT_EQUAL(layz_error, layz_layout(root, 10, 10, &word_size));
+    node(0)->grid = &grid;
+    TEST_ASSERT_EQUAL(layz_error, layz_layout(&nodes[0], 10, 10, &word_size));
+    nodes[0].mode = layz_layout_grid;
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(&nodes[0], 10, 10, &word_size));
+    node(0)->mode = layz_layout_grid;
+    TEST_ASSERT_EQUAL(layz_error, layz_layout(&nodes[0], 10, 10, &word_size));
+    layz_node * const parent = node(0);
+    parent->mode = layz_layout_anchor;
+    layz_node * const child = node(1);
+    layz_rect * const child_rect = &child->rect;
+    layz_append_child(parent, child);
+    child_rect->anchor_max.x = NAN;
+    TEST_ASSERT_EQUAL(layz_error, layz_layout(parent, 10, 10, &word_size));
+    child_rect->anchor_max.x = 1;
+    child_rect->offset_min.y = -INFINITY;
+    TEST_ASSERT_EQUAL(layz_error, layz_layout(parent, 10, 10, &word_size));
+    child_rect->offset_min.y = -4;
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(parent, 10, 10, &word_size));
+    // a rect in a row: not read (flexed)
+    parent->mode = layz_layout_flex;
+    child->width = fixed(2), child->height = fixed(3);
+    TEST_ASSERT_EQUAL(layz_ok, layz_layout(parent, 10, 10, &word_size));
+    check_box(child, 0, 0, 2, 3);
 }
 
 int main(void)
@@ -1963,5 +2138,8 @@ int main(void)
     RUN_TEST(test_wrap_column_width);
     RUN_TEST(test_row_repeats_and_definite);
     RUN_TEST(test_grid_baseline);
+    RUN_TEST(test_anchor);
+    RUN_TEST(test_anchor_nested);
+    RUN_TEST(test_anchor_safety);
     return UNITY_END();
 }
