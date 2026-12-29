@@ -284,6 +284,10 @@ SPRITEZ_EXPORT spritez_result spritez_place(const spritez_set * set, spritez_u32
 // (a trimmed one's: its rect as it is)
 SPRITEZ_EXPORT spritez_size spritez_nine_slice(const spritez_set * set, spritez_u32 sprite, float x, float y, float w, float h,
     spritez_piece * out, spritez_size cap);
+// the same with its fill given (CSS's border-image: tile, stretch, round),
+// and its centre only when center (CSS's fill keyword)
+SPRITEZ_EXPORT spritez_size spritez_nine_slice_with(const spritez_set * set, spritez_u32 sprite, float x, float y, float w, float h,
+    spritez_fill fill, spritez_bool center, spritez_piece * out, spritez_size cap);
 
 #ifdef MEMS_H
 SPRITEZ_EXPORT spritez_result spritez_set_init_alloc(spritez_set ** set, const spritez_set_options * options, const mems_allocator * allocator);
@@ -637,7 +641,15 @@ SPRITEZ_EXPORT spritez_size spritez_nine_slice(const spritez_set * const set, co
     const float w, const float h, spritez_piece * const out, const spritez_size cap)
 {
     const spritez_sprite * const s = spritez_get_sprite(set, sprite);
-    if (s == SPRITEZ_NULL || !(w > 0.0f) || !(h > 0.0f)) return 0;
+    if (s == SPRITEZ_NULL) return 0;
+    return spritez_nine_slice_with(set, sprite, x, y, w, h, (spritez_fill)s->fill, 1, out, cap);
+}
+
+SPRITEZ_EXPORT spritez_size spritez_nine_slice_with(const spritez_set * const set, const spritez_u32 sprite, const float x, const float y,
+    const float w, const float h, const spritez_fill fill, const spritez_bool center, spritez_piece * const out, const spritez_size cap)
+{
+    const spritez_sprite * const s = spritez_get_sprite(set, sprite);
+    if (s == SPRITEZ_NULL || !(w > 0.0f) || !(h > 0.0f) || (spritez_u32)fill > spritez_fill_round) return 0;
     spritez__pieces p = { out, out != SPRITEZ_NULL ? cap : 0u, 0, s->image };
     const float sx = s->rect.x, sy = s->rect.y, sw = s->rect.w, sh = s->rect.h;
     // its insets, shrunk (in proportion) where the rect's smaller than them
@@ -652,12 +664,13 @@ SPRITEZ_EXPORT spritez_size spritez_nine_slice(const spritez_set * const set, co
     spritez__piece(&p, sx + sw - r, sy + sh - b, r, b, x + w - dr, y + h - db, dr, db);
     // edges and centre, each axis spanned by its fill
     spritez__span xs[256], ys[256];
-    const spritez_size nx = spritez__fill_axis(s->fill, sx + l, cs, x + dl, cw, xs, 256);
-    const spritez_size ny = spritez__fill_axis(s->fill, sy + t, cts, y + dt, ch, ys, 256);
+    const spritez_u8 f = (spritez_u8)fill;
+    const spritez_size nx = spritez__fill_axis(f, sx + l, cs, x + dl, cw, xs, 256);
+    const spritez_size ny = spritez__fill_axis(f, sy + t, cts, y + dt, ch, ys, 256);
     if (nx > 256u || ny > 256u)
     {
         // (more tiles than a span holds: counted, not kept)
-        return p.n + 2u * nx + 2u * ny + nx * ny;
+        return p.n + 2u * nx + 2u * ny + (center ? nx * ny : 0u);
     }
     for (spritez_size i = 0; i < nx; i++)
     {
@@ -669,7 +682,7 @@ SPRITEZ_EXPORT spritez_size spritez_nine_slice(const spritez_set * const set, co
         spritez__piece(&p, sx, ys[j].s, l, ys[j].sl, x, ys[j].d, dl, ys[j].dl);
         spritez__piece(&p, sx + sw - r, ys[j].s, r, ys[j].sl, x + w - dr, ys[j].d, dr, ys[j].dl);
     }
-    for (spritez_size j = 0; j < ny; j++)
+    for (spritez_size j = 0; j < ny && center; j++)
     {
         for (spritez_size i = 0; i < nx; i++) spritez__piece(&p, xs[i].s, ys[j].s, xs[i].sl, ys[j].sl, xs[i].d, ys[j].d, xs[i].dl, ys[j].dl);
     }

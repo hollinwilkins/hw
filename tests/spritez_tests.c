@@ -146,6 +146,13 @@ static void test_nine_slice(void)
     n = spritez_nine_slice(set, plain, 0, 0, 40, 40, p, 256);
     check_cover(p, n, 0, 0, 40, 40);
     TEST_ASSERT_EQUAL_UINT32(9, n);
+    // its fill given, without its centre (CSS's border-image without fill):
+    // the frame's ring only, stretched
+    n = spritez_nine_slice_with(set, tile, 0, 0, 44, 24, spritez_fill_stretch, 0, p, 256);
+    TEST_ASSERT_EQUAL_UINT32(8, n);
+    double ring = 0.0;
+    for (spritez_size i = 0; i < n; i++) ring += (double)p[i].dw * p[i].dh;
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 44.0f * 24.0f - 28.0f * 8.0f, (float)ring);
     // counted past cap
     TEST_ASSERT_EQUAL_UINT32(9, spritez_nine_slice(set, plain, 0, 0, 40, 40, p, 2));
     TEST_ASSERT_EQUAL_UINT32(9, spritez_nine_slice(set, plain, 0, 0, 40, 40, NULL, 0));
