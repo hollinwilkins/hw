@@ -1607,6 +1607,14 @@ SCRIPZ_EXPORT scripz_result scripz_fonts_add_font(
     scripz_size ttf_len,
     const void * ttf
 );
+// the same under family (CSS's @font-face font-family: its faces that
+// family's whatever their name tables say; NULL: theirs)
+SCRIPZ_EXPORT scripz_result scripz_fonts_add_font_as(
+    scripz_fonts * fonts,
+    scripz_size ttf_len,
+    const void * ttf,
+    const char * family
+);
 
 #ifndef SCRIPZ_NO_CRT
 
@@ -4217,6 +4225,16 @@ SCRIPZ_EXPORT scripz_result scripz_fonts_add_font(
     const void * const ttf
 )
 {
+    return scripz_fonts_add_font_as(fonts, ttf_len, ttf, SCRIPZ_NULL);
+}
+
+SCRIPZ_EXPORT scripz_result scripz_fonts_add_font_as(
+    scripz_fonts * const fonts,
+    const scripz_size ttf_len,
+    const void * const ttf,
+    const char * const family
+)
+{
     static scripz_u8 FAMILY_NAME[1024];
     scripz_result result = scripz_ok;
     const scripz__fonts old_fonts = fonts->fonts;
@@ -4255,9 +4273,10 @@ SCRIPZ_EXPORT scripz_result scripz_fonts_add_font(
             result = scripz_error;
             goto fail;
         }
-        scripz_size family_name_len;
-        const char * const family_name = scripz__extract_family_name(&font->otf, 1023, FAMILY_NAME, &family_name_len);
-        if (family_name == SCRIPZ_NULL)
+        scripz_size family_name_len = family != SCRIPZ_NULL ? (scripz_size)SCRIPZ_STRLEN(family) : 0;
+        const char * const family_name = family != SCRIPZ_NULL ? family :
+            scripz__extract_family_name(&font->otf, 1023, FAMILY_NAME, &family_name_len);
+        if (family_name == SCRIPZ_NULL || family_name_len == 0)
         {
             fonts->fonts.len--;
             continue;

@@ -531,6 +531,39 @@ static void test_pixel_grid_outline_font(void)
     TEST_ASSERT_EQUAL_FLOAT(1.0f, l.underline_size);
 }
 
+// a font added under a family of its own (CSS's @font-face): found by that
+// name, its faces the same as by its own
+static float width_in(const char * const family)
+{
+    scripz_text * const text = text_new();
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_begin(sz, text));
+    scripz_set_family(sz, family);
+    scripz_write(sz, "Wdth mono");
+    finish(text);
+    float w = 0.0f, h = 0.0f;
+    scripz_text_measure(text, &w, &h);
+    scripz_text_deinit_alloc(text, &mems_system_allocator);
+    return w;
+}
+
+static void test_font_added_as(void)
+{
+    FILE * fp = fopen(PLEX_REGULAR, "rb");
+    TEST_ASSERT_NOT_NULL(fp);
+    fseek(fp, 0, SEEK_END);
+    const long size = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    void * data = malloc((size_t)size);
+    TEST_ASSERT_EQUAL(1, fread(data, (size_t)size, 1, fp));
+    fclose(fp);
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_fonts_add_font_as(fonts, (scripz_size)size, data, "Code Alias"));
+    free(data);
+    const float alias = width_in("Code Alias"), own = width_in("IBM Plex Mono"), other = width_in("Open Sans");
+    TEST_ASSERT_GREATER_THAN_FLOAT(0.0f, alias);
+    TEST_ASSERT_EQUAL_FLOAT(own, alias);
+    TEST_ASSERT_TRUE(alias != other);
+}
+
 int main(void)
 {
     scripz_fonts_options fonts_options = { .capacity = (scripz_size)64 << 20 };
@@ -550,6 +583,7 @@ int main(void)
     UNITY_BEGIN();
     RUN_TEST(test_variations_vary_shaping_and_outlines);
     RUN_TEST(test_family_lists);
+    RUN_TEST(test_font_added_as);
     RUN_TEST(test_variation_coordinates);
     RUN_TEST(test_static_fonts_have_no_coordinates);
     RUN_TEST(test_paragraphs);
