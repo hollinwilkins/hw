@@ -780,6 +780,9 @@ struct layz_node
     // them, by its children's heights guessed (their fixed heights, else
     // measured at the widths they ask for)
     layz_bool wrap;
+    // hits pass through it (CSS's pointer-events: none): layz_hit finds
+    // what's under it, as if it weren't there (its children for themselves)
+    layz_bool pass_through;
 
     // layout's: its box; its children's extent (for scroll limits); and
     // what's visible of it, inside the clips around it (empty: none)
@@ -2655,7 +2658,7 @@ LAYZ_EXPORT layz_node * layz_hit(layz_node * const root, const layz_point point)
     {
         for (layz_node * n = layz__last_in_layer(top, top, root); n != LAYZ_NULL; n = layz__prev_in_layer(n, top, root))
         {
-            if (layz__hits(n, point)) return n;
+            if (!n->pass_through && layz__hits(n, point)) return n;
         }
         top = top == root ? LAYZ_NULL : top->layz__.prev_layer;
     }

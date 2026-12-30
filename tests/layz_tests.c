@@ -399,6 +399,17 @@ static void test_hit(void)
     TEST_ASSERT_EQUAL_PTR(&nodes[0], layz_hit(&nodes[0], (layz_point){ 90, 90 }));
     TEST_ASSERT_NULL(layz_hit(&nodes[0], (layz_point){ 150, 10 }));
 
+    // passed through (pointer-events: none): what's under it, its children
+    // for themselves; the root passed through too: nothing
+    nodes[4].pass_through = layz_true;
+    TEST_ASSERT_EQUAL_PTR(&nodes[3], layz_hit(&nodes[0], (layz_point){ 45, 45 }));
+    nodes[3].pass_through = layz_true;
+    TEST_ASSERT_EQUAL_PTR(&nodes[0], layz_hit(&nodes[0], (layz_point){ 45, 45 }));
+    TEST_ASSERT_EQUAL_PTR(&nodes[5], layz_hit(&nodes[0], (layz_point){ 75, 45 }));
+    nodes[0].pass_through = layz_true;
+    TEST_ASSERT_NULL(layz_hit(&nodes[0], (layz_point){ 90, 90 }));
+    nodes[0].pass_through = nodes[3].pass_through = nodes[4].pass_through = layz_false;
+
     // clipped away: not hit where it isn't visible
     layz_node * const root = node(0);
     root->width = fixed(50), root->height = fixed(50);
